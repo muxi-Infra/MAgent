@@ -75,6 +75,7 @@ type ToolExecutor func(ctx context.Context, call ToolCallRequest) (ToolResult, e
 
 // ToolMiddleware 围绕一次工具执行做横切增强（Schema 校验、超时、输出截断、观测等）。
 // 它只负责围绕 Execute 的横切增强，拦截放行与循环终止决策统一由后续 Interceptor 承担。
+// 若需改写 Arguments，应在调用 next 前完成；Runner 会校验改写后的参数。
 type ToolMiddleware func(next ToolExecutor) ToolExecutor
 
 // ApplyToolMiddleware 按声明顺序组合中间件：middlewares[0] 在最外层先执行。

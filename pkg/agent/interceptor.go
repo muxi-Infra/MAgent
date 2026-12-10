@@ -40,6 +40,7 @@ type TurnPatch struct {
 // 多拦截器的合并与短路规则统一收敛在 Chain 中，循环调用点直接依赖单一 Interceptor 即可。
 type Interceptor interface {
 	// BeforeToolCall 在参数校验通过后、工具执行前调用。
+	// call 及其参数是只读的；要改写参数，应在校验前使用 ToolMiddleware。
 	BeforeToolCall(ctx context.Context, call *ToolCallRequest) (Decision, error)
 	// AfterToolCall 在工具执行返回后、生成 ToolResultMessage 前调用，可整体改写结果。
 	AfterToolCall(ctx context.Context, call *ToolCallRequest, res ToolResult) (ToolResult, error)
@@ -97,10 +98,19 @@ type chainInterceptor struct {
 }
 
 func (c chainInterceptor) BeforeToolCall(ctx context.Context, call *ToolCallRequest) (Decision, error) {
+	if len(c.interceptors) == 0 {
+		return Decision{}, nil
+	}
+	// 记录校验通过的字节，避免参数改写后继续放行或交给后续拦截器。
+	validated := string(call.Validated)
+	toolName := call.ToolName
 	terminate := false
 	for _, interceptor := range c.interceptors {
 		d, err := interceptor.BeforeToolCall(ctx, call)
 		terminate = terminate || d.Terminate
+		if validated != "" && (call.ToolName != toolName || string(call.Arguments) != validated || string(call.Validated) != validated) {
+			return Decision{Block: true, Reason: "agent: BeforeToolCall 修改了已校验的工具调用", Terminate: terminate}, nil
+		}
 		if err != nil {
 			if d.Reason == "" {
 				return Decision{Block: true, Reason: err.Error(), Terminate: terminate}, err

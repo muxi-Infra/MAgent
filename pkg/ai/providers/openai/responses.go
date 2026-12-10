@@ -31,7 +31,7 @@ func streamResponses(
 
 	reqOpts := append(append([]option.RequestOption{}, baseOpts...), extraOpts...)
 	stream := client.Responses.NewStreaming(ctx, params, reqOpts...)
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 
 	var (
 		usage     ai.Usage

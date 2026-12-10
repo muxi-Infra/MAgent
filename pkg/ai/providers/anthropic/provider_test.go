@@ -132,7 +132,7 @@ func TestAnthropicStreamThinkingTextToolAndCost(t *testing.T) {
 
 func TestAnthropicMidStreamErrorPreservesPartialAndCost(t *testing.T) {
 	client := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 			var sb strings.Builder
 			sb.WriteString("event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"usage":{"input_tokens":1000,"output_tokens":0}}}` + "\n\n")
 			sb.WriteString("event: content_block_start\ndata: " + `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n")

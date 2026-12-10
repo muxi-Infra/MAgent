@@ -59,7 +59,7 @@ func (p *Provider) Stream(ctx context.Context, req ai.Request) iter.Seq2[ai.Stre
 
 		client := sdk.NewClient(p.buildRequestOptions(req)...)
 		stream := client.Messages.NewStreaming(ctx, params)
-		defer stream.Close()
+		defer func() { _ = stream.Close() }()
 
 		var (
 			usage   ai.Usage

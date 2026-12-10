@@ -23,6 +23,9 @@ const defaultMaxTurns = 16
 // ErrMaxTurnsExceeded 表示本次运行已达到轮次预算上限。
 var ErrMaxTurnsExceeded = errors.New("agent: max turns exceeded")
 
+// ErrNilToolCall 表示 RunToolCall 收到了空的调用请求。
+var ErrNilToolCall = errors.New("agent: nil tool call")
+
 // MessageQueue 供循环在安全点拉取中途插话或追加任务。
 type MessageQueue interface {
 	DrainSteering(ctx context.Context) ([]ai.Message, error)
@@ -76,143 +79,153 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) iter.Seq2[Event, error
 		defer cancel()
 
 		em := &emitter{yield: yield}
-		state := &runState{
-			model:    req.Model,
-			system:   req.System,
-			tools:    slices.Clone(req.Tools),
-			messages: slices.Clone(req.Messages),
-		}
-		maxTurns := req.MaxTurns
-		if maxTurns <= 0 {
-			maxTurns = defaultMaxTurns
-		}
-
-		if !em.emit(StartEvent{}) {
-			return
-		}
-		if !state.addAll(em, req.NewMessages) {
-			return
-		}
-
-		var pending []ai.Message
-		turn := 0
-
-	outer:
-		for {
-			for {
-				if err := ctx.Err(); err != nil {
-					// 已取出的消息归本次运行所有，即使不再发起模型请求也要交给消费者。
-					if state.addAll(em, pending) {
-						em.fail(err)
-					}
-					return
-				}
-				if patch, err := r.chain.BeforeTurn(ctx, state.snapshot(turn)); err == nil && patch != nil {
-					state.applyPatch(patch)
-				}
-				if !state.addAll(em, pending) || em.failIfCanceled(ctx) {
-					return
-				}
-
-				if !em.emit(TurnStartEvent{TurnIndex: turn}) {
-					return
-				}
-
-				modelReq := state.modelRequest(req)
-				if next, err := r.chain.BeforeRequest(ctx, &modelReq); err == nil && next != nil {
-					modelReq = *next
-				}
-
-				assistant, stopped, err := r.streamTurn(ctx, em, modelReq)
-				if stopped {
-					return
-				}
-				if err != nil {
-					if !em.emit(TurnEndEvent{TurnIndex: turn, Assistant: assistant}) {
-						return
-					}
-					em.fail(err)
-					return
-				}
-
-				state.append(assistant)
-
-				calls := toolCallsOf(assistant)
-				var results []*ai.ToolResultMessage
-				allTerminate := false
-				if len(calls) > 0 {
-					outcomes, ok := r.resolveBatch(ctx, em, state.tools, assistant, calls, req)
-					if !ok {
-						return
-					}
-
-					results = make([]*ai.ToolResultMessage, 0, len(calls))
-					allTerminate = true
-					for i, call := range calls {
-						msg := toolResultMessage(call, outcomes[i])
-						results = append(results, msg)
-						if !outcomes[i].result.Terminate {
-							allTerminate = false
-						}
-						if !state.add(em, msg) {
-							return
-						}
-					}
-				}
-
-				if !em.emit(TurnEndEvent{TurnIndex: turn, Assistant: assistant, ToolResults: results}) || em.failIfCanceled(ctx) {
-					return
-				}
-				if d, err := r.chain.FinishTurn(ctx, state.snapshot(turn)); err == nil && d.End {
-					break outer
-				}
-				if em.failIfCanceled(ctx) {
-					return
-				}
-				turn++
-				hasMore := len(calls) > 0 && !allTerminate
-				if turn >= maxTurns {
-					// 没有可用的下一轮；把尚未取出的消息留给后续运行。
-					if hasMore {
-						em.fail(ErrMaxTurnsExceeded)
-						return
-					}
-					break outer
-				}
-
-				pending, err = drainSteering(ctx, req.Queue)
-				if err != nil {
-					em.fail(fmt.Errorf("agent: drain steering: %w", err))
-					return
-				}
-				if !hasMore && len(pending) == 0 {
-					break
-				}
-			}
-
-			if em.failIfCanceled(ctx) {
-				return
-			}
-			followUp, err := drainFollowUp(ctx, req.Queue)
-			if err != nil {
-				em.fail(fmt.Errorf("agent: drain follow-up: %w", err))
-				return
-			}
-			if len(followUp) == 0 {
-				break
-			}
-			pending = followUp
-		}
-
-		if !em.failIfCanceled(ctx) {
-			em.emit(EndEvent{NewMessages: slices.Clone(state.added)})
+		if err := r.run(ctx, em, req); err != nil {
+			em.fail(err)
 		}
 	}
 }
 
+type turnOutcome struct {
+	hasMore bool
+	end     bool
+}
+
+func (r *Runner) run(ctx context.Context, em *emitter, req RunRequest) error {
+	state := newRunState(req)
+	maxTurns := req.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = defaultMaxTurns
+	}
+
+	if !em.emit(StartEvent{}) || !state.addAll(em, req.NewMessages) {
+		return nil
+	}
+
+	var pending []ai.Message
+	for turn := 0; ; turn++ {
+		outcome, err := r.runTurn(ctx, em, state, req, turn, pending)
+		if err != nil || em.stopped {
+			return err
+		}
+		if outcome.end {
+			break
+		}
+		if turn+1 >= maxTurns {
+			// 没有可用的下一轮；把尚未取出的消息留给后续运行。
+			if outcome.hasMore {
+				return ErrMaxTurnsExceeded
+			}
+			break
+		}
+
+		pending, err = nextPending(ctx, req.Queue, outcome.hasMore)
+		if err != nil {
+			return err
+		}
+		if !outcome.hasMore && len(pending) == 0 {
+			break
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	em.emit(EndEvent{NewMessages: slices.Clone(state.added)})
+	return nil
+}
+
+// runTurn 执行单个推理与工具调用轮次。
+func (r *Runner) runTurn(ctx context.Context, em *emitter, state *runState, req RunRequest, turn int, pending []ai.Message) (turnOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		// 已取出的消息归本次运行所有，即使不再发起模型请求也要交给消费者。
+		state.addAll(em, pending)
+		return turnOutcome{}, err
+	}
+	// 先执行 BeforeTurn（例如轮间压缩旧历史），再将本轮新取出的 pending 消息纳入上下文。
+	// r.chain 已对 BeforeTurn / BeforeRequest / FinishTurn 做 fail-open，此处忽略 err。
+	if patch, err := r.chain.BeforeTurn(ctx, state.snapshot(turn)); err == nil && patch != nil {
+		state.applyPatch(patch)
+	}
+	if !state.addAll(em, pending) {
+		return turnOutcome{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return turnOutcome{}, err
+	}
+
+	if !em.emit(TurnStartEvent{TurnIndex: turn}) {
+		return turnOutcome{}, nil
+	}
+
+	modelReq := state.modelRequest(req)
+	if next, err := r.chain.BeforeRequest(ctx, &modelReq); err == nil && next != nil {
+		modelReq = *next
+	}
+
+	assistant, err := r.streamTurn(ctx, em, modelReq)
+	if em.stopped {
+		return turnOutcome{}, nil
+	}
+	if err != nil {
+		em.emit(TurnEndEvent{TurnIndex: turn, Assistant: assistant})
+		return turnOutcome{}, err
+	}
+
+	state.append(assistant)
+
+	results, hasMore := r.runTurnTools(ctx, em, state, assistant, req)
+	if em.stopped {
+		return turnOutcome{}, nil
+	}
+	if !em.emit(TurnEndEvent{TurnIndex: turn, Assistant: assistant, ToolResults: results}) {
+		return turnOutcome{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return turnOutcome{}, err
+	}
+
+	if d, err := r.chain.FinishTurn(ctx, state.snapshot(turn)); err == nil && d.End {
+		return turnOutcome{end: true}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return turnOutcome{}, err
+	}
+	return turnOutcome{hasMore: hasMore}, nil
+}
+
+// runTurnTools 执行本轮助手消息中的工具调用，并按声明顺序写回结果。
+// 只要存在任一未标记 Terminate 的工具调用，hasMore 即为 true。
+func (r *Runner) runTurnTools(ctx context.Context, em *emitter, state *runState, assistant *ai.AssistantMessage, req RunRequest) ([]*ai.ToolResultMessage, bool) {
+	calls := toolCallsOf(assistant)
+	if len(calls) == 0 {
+		return nil, false
+	}
+	outcomes, ok := r.resolveBatch(ctx, em, state.tools, assistant, calls, req)
+	if !ok {
+		return nil, false
+	}
+
+	results := make([]*ai.ToolResultMessage, 0, len(calls))
+	hasMore := false
+	for i, call := range calls {
+		msg := toolResultMessage(call, outcomes[i])
+		results = append(results, msg)
+		if !outcomes[i].result.Terminate {
+			hasMore = true
+		}
+		if !state.add(em, msg) {
+			return nil, false
+		}
+	}
+	return results, hasMore
+}
+
 // RunToolCall 用与模型发起的调用相同的中间件与拦截链执行一次工具调用，不产生事件。
-// call 不可为 nil；未知工具返回 ErrToolNotFound，被拦截或工具失败返回 IsError 结果。
+// call 为 nil 返回 ErrNilToolCall；未知工具返回 ErrToolNotFound，被拦截或工具失败返回 IsError 结果。
 func (r *Runner) RunToolCall(ctx context.Context, tools []Tool, call *ToolCallRequest) (ToolResult, error) {
+	if call == nil {
+		return ToolResult{}, ErrNilToolCall
+	}
 	tool := findTool(tools, call.ToolName)
 	if tool == nil {
 		return ToolResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, call.ToolName)
@@ -221,15 +234,15 @@ func (r *Runner) RunToolCall(ctx context.Context, tools []Tool, call *ToolCallRe
 }
 
 // streamTurn 消费一次模型流，产出配对的 MessageStartEvent / MessageEndEvent 与流式更新事件。
-// 出错时返回半成品消息（没有半成品时为占位消息）；stopped 为 true 表示消费方已提前退出。
-func (r *Runner) streamTurn(ctx context.Context, em *emitter, modelReq ai.Request) (msg *ai.AssistantMessage, stopped bool, err error) {
+// 出错时返回半成品消息（没有半成品时为占位消息）；消费方提前退出时 em.stopped 会被置为 true。
+func (r *Runner) streamTurn(ctx context.Context, em *emitter, modelReq ai.Request) (*ai.AssistantMessage, error) {
 	placeholder := &ai.AssistantMessage{
 		API:      modelReq.Model.API,
 		Provider: modelReq.Model.Provider,
 		Model:    modelReq.Model.ID,
 	}
 	if !em.emit(MessageStartEvent{Message: placeholder}) {
-		return nil, true, nil
+		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return endAssistant(em, nil, placeholder, err)
@@ -250,7 +263,7 @@ func (r *Runner) streamTurn(ctx context.Context, em *emitter, modelReq ai.Reques
 			partial = e.Partial
 		default:
 			if !em.emit(MessageUpdateEvent{StreamEvent: ev}) {
-				return nil, true, nil
+				return nil, nil
 			}
 		}
 	}
@@ -263,14 +276,14 @@ func (r *Runner) streamTurn(ctx context.Context, em *emitter, modelReq ai.Reques
 		return endAssistant(em, partial, placeholder, err)
 	}
 	if !em.emit(MessageEndEvent{Message: final}) {
-		return nil, true, nil
+		return nil, nil
 	}
-	return final, false, nil
+	return final, nil
 }
 
 // endAssistant 产出与 MessageStartEvent 配对的 MessageEndEvent；没有半成品时用占位消息兜底，
 // 并按错误类型补齐终止原因，避免上层把空消息当成正常回复落盘。
-func endAssistant(em *emitter, partial, placeholder *ai.AssistantMessage, err error) (*ai.AssistantMessage, bool, error) {
+func endAssistant(em *emitter, partial, placeholder *ai.AssistantMessage, err error) (*ai.AssistantMessage, error) {
 	msg := partial
 	if msg == nil {
 		msg = placeholder
@@ -282,9 +295,9 @@ func endAssistant(em *emitter, partial, placeholder *ai.AssistantMessage, err er
 		msg.At = time.Now()
 	}
 	if !em.emit(MessageEndEvent{Message: msg}) {
-		return nil, true, nil
+		return nil, nil
 	}
-	return msg, false, err
+	return msg, err
 }
 
 // resolveBatch 决定一批工具调用是真实执行还是合成错误结果，并保证每个调用都有配对的执行事件。
@@ -519,20 +532,21 @@ func (e *emitter) fail(err error) {
 	e.yield(nil, err)
 }
 
-func (e *emitter) failIfCanceled(ctx context.Context) bool {
-	if err := ctx.Err(); err != nil {
-		e.fail(err)
-		return true
-	}
-	return false
-}
-
 type runState struct {
 	model    ai.ModelSpec
 	system   string
 	tools    []Tool
 	messages []ai.Message
 	added    []ai.Message
+}
+
+func newRunState(req RunRequest) *runState {
+	return &runState{
+		model:    req.Model,
+		system:   req.System,
+		tools:    slices.Clone(req.Tools),
+		messages: slices.Clone(req.Messages),
+	}
 }
 
 func (s *runState) append(m ai.Message) {
@@ -686,16 +700,25 @@ func blockedResult(d Decision) ToolResult {
 	}
 }
 
-func drainSteering(ctx context.Context, q MessageQueue) ([]ai.Message, error) {
+// nextPending 在轮次结束后按优先级拉取待注入消息：
+// 优先拉取 Steering；仅当本轮无需继续且无 Steering 时，再拉取 FollowUp。
+func nextPending(ctx context.Context, q MessageQueue, hasMore bool) ([]ai.Message, error) {
 	if q == nil {
 		return nil, nil
 	}
-	return q.DrainSteering(ctx)
-}
-
-func drainFollowUp(ctx context.Context, q MessageQueue) ([]ai.Message, error) {
-	if q == nil {
-		return nil, nil
+	steering, err := q.DrainSteering(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("agent: drain steering: %w", err)
 	}
-	return q.DrainFollowUp(ctx)
+	if hasMore || len(steering) > 0 {
+		return steering, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	followUp, err := q.DrainFollowUp(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("agent: drain follow-up: %w", err)
+	}
+	return followUp, nil
 }

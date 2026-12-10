@@ -776,6 +776,17 @@ func TestRunnerRunToolCall(t *testing.T) {
 		}
 	})
 
+	t.Run("call 为 nil 时返回 ErrNilToolCall", func(t *testing.T) {
+		runner := agent.NewRunner(nil, nil, nil)
+		res, err := runner.RunToolCall(context.Background(), []agent.Tool{&fakeTool{name: "tool_a"}}, nil)
+		if !errors.Is(err, agent.ErrNilToolCall) {
+			t.Fatalf("错误 = %v，期望 ErrNilToolCall", err)
+		}
+		if res.IsError || len(res.Content) != 0 {
+			t.Fatalf("结果 = %+v，期望零值结果", res)
+		}
+	})
+
 	t.Run("被拦截时返回 IsError 结果且不执行工具", func(t *testing.T) {
 		tool := &fakeTool{name: "tool_a"}
 		ic := funcInterceptor{beforeToolCall: func(context.Context, *agent.ToolCallRequest) (agent.Decision, error) {

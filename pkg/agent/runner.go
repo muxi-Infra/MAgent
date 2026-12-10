@@ -284,9 +284,9 @@ func (r *Runner) resolveBatch(ctx context.Context, em *emitter, tools []Tool, as
 	var reason string
 	switch assistant.StopReason {
 	case ai.StopLength:
-		reason = "agent: 模型输出因长度上限被截断，工具调用未执行"
+		reason = "agent: model output was truncated by the length limit; tool call not executed"
 	case ai.StopAborted, ai.StopError:
-		reason = "agent: 模型回复异常或已中止，工具调用未执行"
+		reason = "agent: model reply was aborted or failed; tool call not executed"
 	}
 	if reason == "" {
 		return r.runBatch(ctx, em, tools, calls, req)
@@ -435,8 +435,8 @@ func (r *Runner) executeCall(ctx context.Context, plan toolPlan, sink func(Event
 func (r *Runner) executeTool(ctx context.Context, tool Tool, call ToolCallRequest, validator ToolMiddleware) (res ToolResult) {
 	defer func() {
 		if p := recover(); p != nil {
-			slog.ErrorContext(ctx, "agent: 工具调用 panic", "tool", call.ToolName, "panic", p, "stack", string(debug.Stack()))
-			res = errorResult(fmt.Errorf("agent: 工具 %q 执行 panic: %v", call.ToolName, p))
+			slog.ErrorContext(ctx, "agent: tool call panicked", "tool", call.ToolName, "panic", p, "stack", string(debug.Stack()))
+			res = errorResult(fmt.Errorf("agent: tool %q panicked: %v", call.ToolName, p))
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -609,9 +609,9 @@ func planToolCall(tools []Tool, call ai.ToolCallBlock) toolPlan {
 	}}
 	switch {
 	case call.ArgumentsError != "":
-		plan.err = fmt.Errorf("agent: 工具 %q 的参数非法: %s", call.Name, call.ArgumentsError)
+		plan.err = fmt.Errorf("agent: tool %q has invalid arguments: %s", call.Name, call.ArgumentsError)
 	case len(call.Arguments) > 0 && !json.Valid(call.Arguments):
-		plan.err = fmt.Errorf("agent: 工具 %q 的参数不是合法 JSON", call.Name)
+		plan.err = fmt.Errorf("agent: tool %q arguments are not valid JSON", call.Name)
 	default:
 		plan.tool = findTool(tools, call.Name)
 		if plan.tool == nil {
@@ -681,7 +681,7 @@ func errorResult(err error) ToolResult {
 func blockedResult(d Decision) ToolResult {
 	reason := d.Reason
 	if reason == "" {
-		reason = "agent: 工具调用被拦截"
+		reason = "agent: tool call blocked"
 	}
 	return ToolResult{
 		Content:   []ai.Block{ai.TextBlock{Text: reason}},

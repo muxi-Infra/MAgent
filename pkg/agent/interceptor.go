@@ -109,7 +109,7 @@ func (c chainInterceptor) BeforeToolCall(ctx context.Context, call *ToolCallRequ
 		d, err := interceptor.BeforeToolCall(ctx, call)
 		terminate = terminate || d.Terminate
 		if validated != "" && (call.ToolName != toolName || string(call.Arguments) != validated || string(call.Validated) != validated) {
-			return Decision{Block: true, Reason: "agent: BeforeToolCall 修改了已校验的工具调用", Terminate: terminate}, nil
+			return Decision{Block: true, Reason: "agent: before_tool_call modified the validated tool call", Terminate: terminate}, nil
 		}
 		if err != nil {
 			if d.Reason == "" {

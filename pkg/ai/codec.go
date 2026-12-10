@@ -3,7 +3,6 @@ package ai
 import (
 	"encoding/json"
 	"fmt"
-	"time"
 )
 
 // Blocks 让 []Block 能按 type 解码
@@ -113,14 +112,27 @@ func (b ImageBlock) MarshalJSON() ([]byte, error) {
 
 // MarshalJSON 实现 json.Marshaler
 func (b ToolCallBlock) MarshalJSON() ([]byte, error) {
+	args := b.Arguments
+	errMsg := b.ArgumentsError
+	if len(args) == 0 {
+		// 统一把空切片与 nil 归一化，避免空切片触发 json.Marshal 报错
+		args = nil
+	} else if !json.Valid(args) {
+		// 非法 JSON 参数不阻断消息持久化，保留诊断信息后丢弃非法字节
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("invalid json arguments: %s", string(args))
+		}
+		args = nil
+	}
+
 	return json.Marshal(struct {
 		Type             BlockType       `json:"type"`
 		ID               string          `json:"id"`
 		Name             string          `json:"name"`
-		Arguments        json.RawMessage `json:"arguments"`
+		Arguments        json.RawMessage `json:"arguments,omitempty"`
 		ArgumentsError   string          `json:"arguments_error,omitempty"`
 		ThoughtSignature string          `json:"thought_signature,omitempty"`
-	}{BlockTypeToolCall, b.ID, b.Name, b.Arguments, b.ArgumentsError, b.ThoughtSignature})
+	}{BlockTypeToolCall, b.ID, b.Name, args, errMsg, b.ThoughtSignature})
 }
 
 // Messages 让 []Message 能按 role 解码
@@ -172,84 +184,69 @@ func unmarshalMessage(raw []byte) (Message, error) {
 	}
 	switch head.Role {
 	case RoleUser:
-		var env struct {
-			Content Blocks    `json:"content"`
-			At      time.Time `json:"timestamp"`
-		}
+		var msg UserMessage
+		type alias UserMessage
+		env := struct {
+			*alias
+			Content Blocks `json:"content"`
+		}{alias: (*alias)(&msg)}
 		if err := json.Unmarshal(raw, &env); err != nil {
 			return nil, err
 		}
-		return &UserMessage{Content: env.Content, At: env.At}, nil
+		msg.Content = env.Content
+		return &msg, nil
 	case RoleAssistant:
-		var env struct {
-			Content       Blocks        `json:"content"`
-			API           APIKind       `json:"api"`
-			Provider      string        `json:"provider"`
-			Model         string        `json:"model"`
-			ResponseModel string        `json:"response_model,omitempty"`
-			ResponseID    string        `json:"response_id,omitempty"`
-			ThinkingLevel ThinkingLevel `json:"thinking_level,omitempty"`
-			Usage         Usage         `json:"usage"`
-			StopReason    StopReason    `json:"stop_reason"`
-			RawStopReason string        `json:"raw_stop_reason,omitempty"`
-			ErrorMessage  string        `json:"error_message,omitempty"`
-			Duration      Millis        `json:"duration_ms,omitempty"`
-			At            time.Time     `json:"timestamp"`
-		}
+		var msg AssistantMessage
+		type alias AssistantMessage
+		env := struct {
+			*alias
+			Content Blocks `json:"content"`
+		}{alias: (*alias)(&msg)}
 		if err := json.Unmarshal(raw, &env); err != nil {
 			return nil, err
 		}
-		return &AssistantMessage{
-			Content: env.Content, API: env.API, Provider: env.Provider, Model: env.Model,
-			ResponseModel: env.ResponseModel, ResponseID: env.ResponseID, ThinkingLevel: env.ThinkingLevel,
-			Usage: env.Usage, StopReason: env.StopReason, RawStopReason: env.RawStopReason,
-			ErrorMessage: env.ErrorMessage, Duration: env.Duration, At: env.At,
-		}, nil
+		msg.Content = env.Content
+		return &msg, nil
 	case RoleToolResult:
-		var env struct {
-			ToolCallID string          `json:"tool_call_id"`
-			ToolName   string          `json:"tool_name"`
-			Content    Blocks          `json:"content"`
-			Details    json.RawMessage `json:"details,omitempty"`
-			IsError    bool            `json:"is_error,omitempty"`
-			Duration   Millis          `json:"duration_ms,omitempty"`
-			At         time.Time       `json:"timestamp"`
-		}
+		var msg ToolResultMessage
+		type alias ToolResultMessage
+		env := struct {
+			*alias
+			Content Blocks `json:"content"`
+		}{alias: (*alias)(&msg)}
 		if err := json.Unmarshal(raw, &env); err != nil {
 			return nil, err
 		}
-		return &ToolResultMessage{
-			ToolCallID: env.ToolCallID, ToolName: env.ToolName, Content: env.Content,
-			Details: env.Details, IsError: env.IsError, Duration: env.Duration, At: env.At,
-		}, nil
+		msg.Content = env.Content
+		return &msg, nil
 	default:
 		return nil, fmt.Errorf("ai: unknown message role %q", head.Role)
 	}
 }
 
 // MarshalJSON 实现 json.Marshaler
-func (m *UserMessage) MarshalJSON() ([]byte, error) {
+func (m UserMessage) MarshalJSON() ([]byte, error) {
 	type alias UserMessage
 	return json.Marshal(struct {
 		Role Role `json:"role"`
-		*alias
-	}{RoleUser, (*alias)(m)})
+		alias
+	}{RoleUser, alias(m)})
 }
 
 // MarshalJSON 实现 json.Marshaler
-func (m *AssistantMessage) MarshalJSON() ([]byte, error) {
+func (m AssistantMessage) MarshalJSON() ([]byte, error) {
 	type alias AssistantMessage
 	return json.Marshal(struct {
 		Role Role `json:"role"`
-		*alias
-	}{RoleAssistant, (*alias)(m)})
+		alias
+	}{RoleAssistant, alias(m)})
 }
 
 // MarshalJSON 实现 json.Marshaler
-func (m *ToolResultMessage) MarshalJSON() ([]byte, error) {
+func (m ToolResultMessage) MarshalJSON() ([]byte, error) {
 	type alias ToolResultMessage
 	return json.Marshal(struct {
 		Role Role `json:"role"`
-		*alias
-	}{RoleToolResult, (*alias)(m)})
+		alias
+	}{RoleToolResult, alias(m)})
 }

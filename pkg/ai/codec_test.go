@@ -206,3 +206,119 @@ func TestUnmarshalMessageDispatchesByRole(t *testing.T) {
 		t.Error("未知内容块类型应当报错")
 	}
 }
+
+func TestToolCallBlockMarshalHandlesEmptyAndInvalidArguments(t *testing.T) {
+	cases := []struct {
+		name         string
+		block        ai.ToolCallBlock
+		wantErrField string
+	}{
+		{
+			name: "空切片参数应安全序列化",
+			block: ai.ToolCallBlock{
+				ID:        "call_empty",
+				Name:      "read_skill",
+				Arguments: json.RawMessage{},
+			},
+		},
+		{
+			name: "非法JSON且无诊断信息时应兜底序列化并补全错误",
+			block: ai.ToolCallBlock{
+				ID:        "call_bad",
+				Name:      "read_skill",
+				Arguments: json.RawMessage(`{"city":"bei`),
+			},
+			wantErrField: `invalid json arguments: {"city":"bei`,
+		},
+		{
+			name: "非法JSON且已有诊断信息时应保留原诊断信息",
+			block: ai.ToolCallBlock{
+				ID:             "call_bad_with_err",
+				Name:           "read_skill",
+				Arguments:      json.RawMessage(`{bad`),
+				ArgumentsError: "unexpected EOF",
+			},
+			wantErrField: "unexpected EOF",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := ai.MarshalBlock(tc.block)
+			if err != nil {
+				t.Fatalf("序列化失败: %v", err)
+			}
+
+			got, err := ai.UnmarshalBlock(data)
+			if err != nil {
+				t.Fatalf("反序列化失败: %v", err)
+			}
+			call, ok := got.(ai.ToolCallBlock)
+			if !ok {
+				t.Fatalf("解码类型 = %T，期望 ai.ToolCallBlock", got)
+			}
+			if call.Arguments != nil {
+				t.Errorf("兜底后 Arguments 应为 nil，实际 %q", call.Arguments)
+			}
+			if call.ArgumentsError != tc.wantErrField {
+				t.Errorf("ArgumentsError = %q，期望 %q", call.ArgumentsError, tc.wantErrField)
+			}
+		})
+	}
+}
+
+func TestMarshalMessageByValueIncludesRole(t *testing.T) {
+	cases := []struct {
+		name     string
+		value    any
+		wantRole ai.Role
+	}{
+		{
+			name: "UserMessage 值序列化应携带 role",
+			value: ai.UserMessage{
+				Content: []ai.Block{ai.TextBlock{Text: "hi"}},
+				At:      at,
+			},
+			wantRole: ai.RoleUser,
+		},
+		{
+			name: "AssistantMessage 值序列化应携带 role",
+			value: ai.AssistantMessage{
+				Content:    []ai.Block{ai.TextBlock{Text: "hello"}},
+				API:        ai.APIOpenAICompletions,
+				Provider:   "openai-compat",
+				Model:      "deepseek-chat",
+				StopReason: ai.StopNormal,
+				At:         at,
+			},
+			wantRole: ai.RoleAssistant,
+		},
+		{
+			name: "ToolResultMessage 值序列化应携带 role",
+			value: ai.ToolResultMessage{
+				ToolCallID: "call_1",
+				ToolName:   "read_skill",
+				Content:    []ai.Block{ai.TextBlock{Text: "ok"}},
+				At:         at,
+			},
+			wantRole: ai.RoleToolResult,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.value)
+			if err != nil {
+				t.Fatalf("值序列化失败: %v", err)
+			}
+
+			got, err := ai.UnmarshalMessage(data)
+			if err != nil {
+				t.Fatalf("反序列化失败: %v", err)
+			}
+			if got.Role() != tc.wantRole {
+				t.Errorf("Role = %q，期望 %q", got.Role(), tc.wantRole)
+			}
+		})
+	}
+}

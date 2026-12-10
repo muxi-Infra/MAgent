@@ -2,6 +2,7 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"iter"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -81,17 +82,21 @@ type ProviderMiddleware func(next Provider) Provider
 
 // Complete 完成模型调用流，返回最终消息。
 func Complete(ctx context.Context, p Provider, req ai.Request) (*ai.AssistantMessage, error) {
-	var final *ai.AssistantMessage
+	var final, partial *ai.AssistantMessage
 	for ev, err := range p.Stream(ctx, req) {
+		if ee, ok := ev.(ErrorEvent); ok && ee.Partial != nil {
+			partial = ee.Partial
+		}
 		if err != nil {
-			if ee, ok := ev.(ErrorEvent); ok && ee.Partial != nil {
-				return ee.Partial, err
-			}
-			return nil, err
+			return partial, err
 		}
 		if done, ok := ev.(DoneEvent); ok {
 			final = done.Message
 		}
+	}
+	if final == nil {
+		// 避免流提前结束时返回 (nil, nil) 导致调用方空指针解引用
+		return partial, errors.New("stream: ended without done message")
 	}
 	return final, nil
 }

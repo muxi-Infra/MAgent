@@ -7,16 +7,16 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-// AgentEvent 是 Runner.Run 向调用方（如 pkg/session、CLI、SSE 服务端）推送的只读生命周期事件。
+// Event 是 Runner.Run 向调用方（如 pkg/session、CLI、SSE 服务端）推送的只读生命周期事件。
 // 事件仅用于观察与持久化，不承载控制流或拦截决策。
-type AgentEvent interface{ isAgentEvent() }
+type Event interface{ isEvent() }
 
 type (
-	// AgentStartEvent 表示一次 Runner.Run 执行开始。
-	AgentStartEvent struct{}
+	// StartEvent 表示一次 Runner.Run 执行开始。
+	StartEvent struct{}
 
-	// AgentEndEvent 表示一次 Runner.Run 执行结束，携带本轮新产生的全部对话消息。
-	AgentEndEvent struct {
+	// EndEvent 表示一次 Runner.Run 执行结束，携带本轮新产生的全部对话消息。
+	EndEvent struct {
 		NewMessages []ai.Message
 	}
 
@@ -70,13 +70,13 @@ type (
 	}
 )
 
-func (AgentStartEvent) isAgentEvent()     {}
-func (AgentEndEvent) isAgentEvent()       {}
-func (TurnStartEvent) isAgentEvent()      {}
-func (TurnEndEvent) isAgentEvent()        {}
-func (MessageStartEvent) isAgentEvent()   {}
-func (MessageUpdateEvent) isAgentEvent()  {}
-func (MessageEndEvent) isAgentEvent()     {}
-func (ToolExecStartEvent) isAgentEvent()  {}
-func (ToolExecUpdateEvent) isAgentEvent() {}
-func (ToolExecEndEvent) isAgentEvent()    {}
+func (StartEvent) isEvent()          {}
+func (EndEvent) isEvent()            {}
+func (TurnStartEvent) isEvent()      {}
+func (TurnEndEvent) isEvent()        {}
+func (MessageStartEvent) isEvent()   {}
+func (MessageUpdateEvent) isEvent()  {}
+func (MessageEndEvent) isEvent()     {}
+func (ToolExecStartEvent) isEvent()  {}
+func (ToolExecUpdateEvent) isEvent() {}
+func (ToolExecEndEvent) isEvent()    {}

@@ -115,6 +115,42 @@ func TestSchemaValidatorInvalidReturnsErrorToolResult(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("非法 Schema 编译失败", func(t *testing.T) {
+		broken := &schemaStubTool{
+			name:   "broken",
+			schema: json.RawMessage(`{"type":123}`),
+		}
+		brokenReg, err := agent.NewToolRegistry(broken)
+		if err != nil {
+			t.Fatalf("创建注册表失败: %v", err)
+		}
+
+		nextCalled := false
+		base := func(_ context.Context, _ agent.ToolCallRequest) (agent.ToolResult, error) {
+			nextCalled = true
+			return agent.ToolResult{}, nil
+		}
+		exec := agent.ApplyToolMiddleware(base, agent.NewSchemaValidator(brokenReg.Get))
+		res, err := exec(context.Background(), agent.ToolCallRequest{
+			ToolCallID: "c-broken",
+			ToolName:   "broken",
+			Arguments:  json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("Schema 编译失败应编码为 ToolResult 而非 Go error，实际: %v", err)
+		}
+		if nextCalled {
+			t.Fatal("Schema 编译失败时不应调用下游执行器")
+		}
+		if !res.IsError || len(res.Content) == 0 {
+			t.Fatalf("Schema 编译失败应返回 IsError=true 且含可读提示，实际: %+v", res)
+		}
+		tb, ok := res.Content[0].(ai.TextBlock)
+		if !ok || strings.TrimSpace(tb.Text) == "" {
+			t.Fatalf("错误内容应为非空 TextBlock，实际: %#v", res.Content[0])
+		}
+	})
 }
 
 func TestSchemaValidatorEmptySchemaAndConcurrency(t *testing.T) {
@@ -140,10 +176,16 @@ func TestSchemaValidatorEmptySchemaAndConcurrency(t *testing.T) {
 			t.Fatalf("空 Schema 应填充 Validated，实际: %s", gotValidated)
 		}
 
-		// 未找到工具及 lookup == nil 时均安全透传
+		// 未找到工具、lookup == nil 或 lookup 返回 (nil, true) 时均安全透传
 		execNil := agent.ApplyToolMiddleware(base, agent.NewSchemaValidator(nil))
 		if _, err := execNil(context.Background(), agent.ToolCallRequest{ToolName: "missing"}); err != nil {
 			t.Fatalf("nil lookup 透传失败: %v", err)
+		}
+		execNilTool := agent.ApplyToolMiddleware(base, agent.NewSchemaValidator(func(string) (agent.Tool, bool) {
+			return nil, true
+		}))
+		if _, err := execNilTool(context.Background(), agent.ToolCallRequest{ToolName: "nil-tool"}); err != nil {
+			t.Fatalf("lookup 返回 nil tool 时透传失败: %v", err)
 		}
 		if _, err := exec(context.Background(), agent.ToolCallRequest{ToolName: "missing"}); err != nil {
 			t.Fatalf("未知工具透传失败: %v", err)
@@ -206,12 +248,13 @@ func TestTimeoutAndTruncateUTF8Safe(t *testing.T) {
 
 	for _, maxBytes := range []int{10, 11, 13, 20} {
 		t.Run(fmt.Sprintf("maxBytes=%d", maxBytes), func(t *testing.T) {
+			origContent := []ai.Block{
+				ai.TextBlock{Text: longText},
+				img,
+			}
 			base := func(_ context.Context, _ agent.ToolCallRequest) (agent.ToolResult, error) {
 				return agent.ToolResult{
-					Content: []ai.Block{
-						ai.TextBlock{Text: longText},
-						img,
-					},
+					Content: origContent,
 				}, nil
 			}
 
@@ -239,6 +282,9 @@ func TestTimeoutAndTruncateUTF8Safe(t *testing.T) {
 			gotImg, ok := res.Content[1].(ai.ImageBlock)
 			if !ok || gotImg != img {
 				t.Fatalf("非文本 ImageBlock 不应被修改: %#v", res.Content[1])
+			}
+			if origContent[0].(ai.TextBlock).Text != longText {
+				t.Fatal("原 Content 切片不应被原地篡改")
 			}
 		})
 	}

@@ -27,7 +27,7 @@ func NewSchemaValidator(lookup ToolLookup) ToolMiddleware {
 				return next(ctx, call)
 			}
 			tool, ok := lookup(call.ToolName)
-			if !ok {
+			if !ok || tool == nil {
 				return next(ctx, call)
 			}
 			params := bytes.TrimSpace(tool.Decl().Parameters)

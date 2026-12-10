@@ -212,6 +212,17 @@ func resultText(tr *ai.ToolResultMessage) string {
 	return tb.Text
 }
 
+func lookupOf(tools ...agent.Tool) agent.ToolLookup {
+	return func(name string) (agent.Tool, bool) {
+		for _, t := range tools {
+			if t.Decl().Name == name {
+				return t, true
+			}
+		}
+		return nil, false
+	}
+}
+
 func userTexts(req ai.Request) []string {
 	var out []string
 	for _, m := range req.Messages {
@@ -896,7 +907,7 @@ func TestRunnerSchemaValidation(t *testing.T) {
 			toolCallReply(ai.StopToolUse, toolCall("call_a", "tool_a", `{}`)),
 			textReply("done"),
 		)
-		runner := agent.NewRunner(provider, nil, nil)
+		runner := agent.NewRunner(provider, []agent.ToolMiddleware{agent.NewSchemaValidator(lookupOf(tool))}, nil)
 
 		if _, err := collect(runner.Run(context.Background(), agent.RunRequest{
 			Model: ai.ModelSpec{ID: "m"},
@@ -920,7 +931,7 @@ func TestRunnerSchemaValidation(t *testing.T) {
 			return agent.Decision{}, nil
 		}}
 		tool := &fakeTool{name: "tool_a", params: strictParams}
-		runner := agent.NewRunner(nil, nil, []agent.Interceptor{ic})
+		runner := agent.NewRunner(nil, []agent.ToolMiddleware{agent.NewSchemaValidator(lookupOf(tool))}, []agent.Interceptor{ic})
 
 		if _, err := runner.RunToolCall(context.Background(), []agent.Tool{tool}, &agent.ToolCallRequest{
 			ToolName:  "tool_a",
@@ -935,7 +946,7 @@ func TestRunnerSchemaValidation(t *testing.T) {
 
 	t.Run("工具未声明 Schema 时跳过校验", func(t *testing.T) {
 		tool := &schemaLessTool{name: "tool_a"}
-		runner := agent.NewRunner(nil, nil, nil)
+		runner := agent.NewRunner(nil, []agent.ToolMiddleware{agent.NewSchemaValidator(lookupOf(tool))}, nil)
 
 		res, err := runner.RunToolCall(context.Background(), []agent.Tool{tool}, &agent.ToolCallRequest{
 			ToolName:  "tool_a",
@@ -948,6 +959,63 @@ func TestRunnerSchemaValidation(t *testing.T) {
 			t.Fatalf("结果 = %+v，执行次数 = %d，期望正常执行一次", res, tool.runs.Load())
 		}
 	})
+}
+
+func TestRunnerMiddlewareSeesExecutionError(t *testing.T) {
+	wantErr := errors.New("tool exploded")
+	var seenErr error
+	observer := func(next agent.ToolExecutor) agent.ToolExecutor {
+		return func(ctx context.Context, call agent.ToolCallRequest) (agent.ToolResult, error) {
+			res, err := next(ctx, call)
+			seenErr = err
+			return res, err
+		}
+	}
+	tool := &fakeTool{name: "tool_a", exec: func(context.Context, agent.ToolCallRequest) (agent.ToolResult, error) {
+		return agent.ToolResult{}, wantErr
+	}}
+	runner := agent.NewRunner(nil, []agent.ToolMiddleware{observer}, nil)
+
+	res, err := runner.RunToolCall(context.Background(), []agent.Tool{tool}, &agent.ToolCallRequest{
+		ToolName:  "tool_a",
+		Arguments: json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("工具失败应由 Runner 折叠为结果，实际返回错误: %v", err)
+	}
+	if !errors.Is(seenErr, wantErr) {
+		t.Fatalf("外层中间件看到的错误 = %v，期望 %v", seenErr, wantErr)
+	}
+	if !res.IsError {
+		t.Fatalf("结果 = %+v，期望 IsError", res)
+	}
+}
+
+func TestRunnerEarlyStreamFailurePlaceholder(t *testing.T) {
+	wantErr := errors.New("upstream boom")
+	provider := &fakeProvider{stream: func(context.Context, int, ai.Request) iter.Seq2[ai.StreamEvent, error] {
+		return func(yield func(ai.StreamEvent, error) bool) {
+			yield(nil, wantErr)
+		}
+	}}
+	runner := agent.NewRunner(provider, nil, nil)
+
+	events, err := collect(runner.Run(context.Background(), agent.RunRequest{Model: ai.ModelSpec{ID: "m"}}))
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("错误 = %v，期望 %v", err, wantErr)
+	}
+
+	msgEnd, ok := events[len(events)-2].(agent.MessageEndEvent)
+	if !ok {
+		t.Fatalf("倒数第二个事件应为 MessageEndEvent，实际: %T", events[len(events)-2])
+	}
+	assistant, ok := msgEnd.Message.(*ai.AssistantMessage)
+	if !ok {
+		t.Fatalf("MessageEndEvent 消息类型 = %T，期望 *ai.AssistantMessage", msgEnd.Message)
+	}
+	if assistant.StopReason != ai.StopError || assistant.ErrorMessage != wantErr.Error() || assistant.At.IsZero() {
+		t.Fatalf("占位消息 = %+v，期望 StopError、ErrorMessage 与非零时间戳", assistant)
+	}
 }
 
 func TestRunnerBeforeRequestRewrite(t *testing.T) {
@@ -1284,7 +1352,9 @@ func TestRunnerValidatesMiddlewareArgumentsWithoutChangingTranscript(t *testing.
 		return agent.ToolResult{Terminate: true}, nil
 	}}
 	provider := scriptedProvider(toolCallReply(ai.StopToolUse, toolCall("id", "a", original)))
-	runner := agent.NewRunner(provider, []agent.ToolMiddleware{middleware}, []agent.Interceptor{authorize})
+	// 校验中间件放在改写中间件内层：改写后的参数会被重新校验。
+	middlewares := []agent.ToolMiddleware{middleware, agent.NewSchemaValidator(lookupOf(tool))}
+	runner := agent.NewRunner(provider, middlewares, []agent.Interceptor{authorize})
 	events, err := collect(runner.Run(context.Background(), agent.RunRequest{Tools: []agent.Tool{tool}}))
 	if err != nil {
 		t.Fatal(err)
@@ -1305,11 +1375,34 @@ func TestRunnerValidatesMiddlewareArgumentsWithoutChangingTranscript(t *testing.
 
 func TestRunnerBlocksInterceptorArgumentRewrite(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		mutate func(*agent.ToolCallRequest)
+		name        string
+		mutate      func(*agent.ToolCallRequest)
+		middlewares func(tool agent.Tool) []agent.ToolMiddleware
 	}{
-		{"替换参数", func(call *agent.ToolCallRequest) { call.Arguments = json.RawMessage(`[]`) }},
-		{"原地修改", func(call *agent.ToolCallRequest) { call.Validated[0] = '[' }},
+		{
+			name:   "替换参数",
+			mutate: func(call *agent.ToolCallRequest) { call.Arguments = json.RawMessage(`[]`) },
+			middlewares: func(tool agent.Tool) []agent.ToolMiddleware {
+				return []agent.ToolMiddleware{agent.NewSchemaValidator(lookupOf(tool))}
+			},
+		},
+		{
+			name:   "原地修改",
+			mutate: func(call *agent.ToolCallRequest) { call.Validated[0] = '[' },
+			middlewares: func(tool agent.Tool) []agent.ToolMiddleware {
+				return []agent.ToolMiddleware{agent.NewSchemaValidator(lookupOf(tool))}
+			},
+		},
+		{
+			name:        "无校验中间件时替换参数",
+			mutate:      func(call *agent.ToolCallRequest) { call.Arguments = json.RawMessage(`[]`) },
+			middlewares: func(agent.Tool) []agent.ToolMiddleware { return nil },
+		},
+		{
+			name:        "改写工具名",
+			mutate:      func(call *agent.ToolCallRequest) { call.ToolName = "other" },
+			middlewares: func(agent.Tool) []agent.ToolMiddleware { return nil },
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			mutate := funcInterceptor{beforeToolCall: func(_ context.Context, call *agent.ToolCallRequest) (agent.Decision, error) {
@@ -1321,7 +1414,7 @@ func TestRunnerBlocksInterceptorArgumentRewrite(t *testing.T) {
 				return agent.Decision{}, nil
 			}}
 			tool := &fakeTool{name: "a"}
-			runner := agent.NewRunner(nil, nil, []agent.Interceptor{mutate, authorize})
+			runner := agent.NewRunner(nil, tt.middlewares(tool), []agent.Interceptor{mutate, authorize})
 			call := &agent.ToolCallRequest{ToolName: "a", Arguments: json.RawMessage(`{}`)}
 			res, err := runner.RunToolCall(context.Background(), []agent.Tool{tool}, call)
 			if err != nil || !res.IsError || tool.runs.Load() != 0 || string(call.Arguments) != `{}` {

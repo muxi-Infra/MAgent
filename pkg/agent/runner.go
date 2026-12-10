@@ -56,6 +56,7 @@ type Runner struct {
 }
 
 // NewRunner 创建 Runner；拦截器按注册顺序折叠，中间件按声明顺序从外到内包裹工具执行。
+// 入参 Schema 校验由调用方通过 NewSchemaValidator 装入 toolMiddlewares，Runner 只做 JSON 合法性预检。
 func NewRunner(provider ai.Provider, toolMiddlewares []ToolMiddleware, interceptors []Interceptor) *Runner {
 	return &Runner{
 		provider:        provider,
@@ -216,7 +217,7 @@ func (r *Runner) RunToolCall(ctx context.Context, tools []Tool, call *ToolCallRe
 	if tool == nil {
 		return ToolResult{}, fmt.Errorf("%w: %s", ErrToolNotFound, call.ToolName)
 	}
-	return r.executeTool(ctx, tool, *call, NewSchemaValidator(toolLookup(tools))), nil
+	return r.executeTool(ctx, tool, *call), nil
 }
 
 // streamTurn 消费一次模型流，产出配对的 MessageStartEvent / MessageEndEvent 与流式更新事件。
@@ -267,11 +268,18 @@ func (r *Runner) streamTurn(ctx context.Context, em *emitter, modelReq ai.Reques
 	return final, false, nil
 }
 
-// endAssistant 产出与 MessageStartEvent 配对的 MessageEndEvent，没有半成品时用占位消息兜底。
+// endAssistant 产出与 MessageStartEvent 配对的 MessageEndEvent；没有半成品时用占位消息兜底，
+// 并按错误类型补齐终止原因，避免上层把空消息当成正常回复落盘。
 func endAssistant(em *emitter, partial, placeholder *ai.AssistantMessage, err error) (*ai.AssistantMessage, bool, error) {
 	msg := partial
 	if msg == nil {
 		msg = placeholder
+		msg.StopReason = ai.StopError
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			msg.StopReason = ai.StopAborted
+		}
+		msg.ErrorMessage = err.Error()
+		msg.At = time.Now()
 	}
 	if !em.emit(MessageEndEvent{Message: msg}) {
 		return nil, true, nil
@@ -320,19 +328,11 @@ func (r *Runner) runBatch(ctx context.Context, em *emitter, tools []Tool, calls 
 	if sequential {
 		limit = 1
 	}
-	return r.runTools(ctx, em, plans, limit, NewSchemaValidator(toolLookup(tools)))
-}
-
-// toolLookup 按当前工具集解析工具，供参数校验中间件使用。
-func toolLookup(tools []Tool) ToolLookup {
-	return func(name string) (Tool, bool) {
-		tool := findTool(tools, name)
-		return tool, tool != nil
-	}
+	return r.runTools(ctx, em, plans, limit)
 }
 
 // runTools 用有界 worker 池执行工具，结果按声明下标回写；单 worker 时按声明顺序执行。
-func (r *Runner) runTools(ctx context.Context, em *emitter, plans []toolPlan, limit int, validator ToolMiddleware) ([]toolOutcome, bool) {
+func (r *Runner) runTools(ctx context.Context, em *emitter, plans []toolPlan, limit int) ([]toolOutcome, bool) {
 	ctx, cancel := context.WithCancel(ctx)
 	// 父 context 取消后仍向正在消费的调用方交付结束事件。
 	// 只有消费方退出，才停止发送并释放等待发送的 goroutine。
@@ -369,7 +369,7 @@ func (r *Runner) runTools(ctx context.Context, em *emitter, plans []toolPlan, li
 				if i >= len(plans) {
 					return
 				}
-				outcomes[i] = r.executeCall(ctx, plans[i], sink, validator)
+				outcomes[i] = r.executeCall(ctx, plans[i], sink)
 			}
 		})
 	}
@@ -387,7 +387,7 @@ func (r *Runner) runTools(ctx context.Context, em *emitter, plans []toolPlan, li
 }
 
 // executeCall 串行化同一调用的进度和结束事件；结束后丢弃工具异步汇报的进度。
-func (r *Runner) executeCall(ctx context.Context, plan toolPlan, sink func(Event), validator ToolMiddleware) (outcome toolOutcome) {
+func (r *Runner) executeCall(ctx context.Context, plan toolPlan, sink func(Event)) (outcome toolOutcome) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	started := time.Now()
@@ -428,11 +428,11 @@ func (r *Runner) executeCall(ctx context.Context, plan toolPlan, sink func(Event
 			sink(ToolExecUpdateEvent{ToolCallID: plan.call.ToolCallID, ToolName: plan.call.ToolName, Partial: partial})
 		}
 	}
-	return toolOutcome{result: r.executeTool(ctx, plan.tool, call, validator)}
+	return toolOutcome{result: r.executeTool(ctx, plan.tool, call)}
 }
 
 // executeTool 是两个执行入口共用的失败边界：错误与执行链中的 panic 都转为 IsError。
-func (r *Runner) executeTool(ctx context.Context, tool Tool, call ToolCallRequest, validator ToolMiddleware) (res ToolResult) {
+func (r *Runner) executeTool(ctx context.Context, tool Tool, call ToolCallRequest) (res ToolResult) {
 	defer func() {
 		if p := recover(); p != nil {
 			slog.ErrorContext(ctx, "agent: tool call panicked", "tool", call.ToolName, "panic", p, "stack", string(debug.Stack()))
@@ -443,14 +443,9 @@ func (r *Runner) executeTool(ctx context.Context, tool Tool, call ToolCallReques
 		return errorResult(err)
 	}
 
-	middlewares := make([]ToolMiddleware, 0, len(r.toolMiddlewares)+1)
-	middlewares = append(middlewares, r.toolMiddlewares...)
-	// 参数校验固定在最内层：中间件改写的参数会被重新校验，拦截器读到的 Validated 一定已通过校验。
-	middlewares = append(middlewares, validator)
-
 	exec := ApplyToolMiddleware(func(ctx context.Context, c ToolCallRequest) (ToolResult, error) {
 		return r.invokeTool(ctx, tool, c)
-	}, middlewares...)
+	}, r.toolMiddlewares...)
 
 	// 中间件可在校验前改写参数，但不得改动转录中的原始参数或调用方的缓冲区。
 	call.Arguments = bytes.Clone(call.Arguments)
@@ -474,9 +469,9 @@ func (r *Runner) invokeTool(ctx context.Context, tool Tool, call ToolCallRequest
 		return ToolResult{}, err
 	}
 
-	res, err := tool.Execute(ctx, call)
-	if err != nil {
-		res = withError(res, err)
+	res, execErr := tool.Execute(ctx, call)
+	if execErr != nil {
+		res = withError(res, execErr)
 	}
 
 	next, err := r.chain.AfterToolCall(ctx, &call, res)
@@ -485,7 +480,8 @@ func (r *Runner) invokeTool(ctx context.Context, tool Tool, call ToolCallRequest
 	}
 	// AfterToolCall 整体替换结果时不应抹掉 BeforeToolCall 的终止决策。
 	next.Terminate = next.Terminate || d.Terminate
-	return next, nil
+	// 执行错误继续向外层中间件暴露，由 executeTool 统一折叠成 IsError 结果。
+	return next, execErr
 }
 
 type toolPlan struct {

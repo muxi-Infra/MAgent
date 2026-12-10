@@ -101,21 +101,33 @@ func (c chainInterceptor) BeforeToolCall(ctx context.Context, call *ToolCallRequ
 	if len(c.interceptors) == 0 {
 		return Decision{}, nil
 	}
-	// 记录校验通过的字节，避免参数改写后继续放行或交给后续拦截器。
-	validated := string(call.Validated)
-	toolName := call.ToolName
+	// 拦截器只读：进入链时记录调用快照，链内任何改写都按拦截处理。
+	tracked := call != nil
+	var toolName, arguments, validated string
+	if tracked {
+		toolName = call.ToolName
+		arguments = string(call.Arguments)
+		validated = string(call.Validated)
+	}
+	tampered := func() bool {
+		return tracked && (call.ToolName != toolName ||
+			string(call.Arguments) != arguments ||
+			(validated != "" && string(call.Validated) != validated))
+	}
+
 	terminate := false
 	for _, interceptor := range c.interceptors {
 		d, err := interceptor.BeforeToolCall(ctx, call)
 		terminate = terminate || d.Terminate
-		if validated != "" && (call.ToolName != toolName || string(call.Arguments) != validated || string(call.Validated) != validated) {
-			return Decision{Block: true, Reason: "agent: before_tool_call modified the validated tool call", Terminate: terminate}, nil
-		}
 		if err != nil {
+			// 先保留原始错误，避免改写检查覆盖它。
 			if d.Reason == "" {
-				return Decision{Block: true, Reason: err.Error(), Terminate: terminate}, err
+				d.Reason = err.Error()
 			}
 			return Decision{Block: true, Reason: d.Reason, Terminate: terminate}, err
+		}
+		if tampered() {
+			return Decision{Block: true, Reason: "agent: before_tool_call modified the validated tool call", Terminate: terminate}, nil
 		}
 		if d.Block {
 			d.Terminate = terminate

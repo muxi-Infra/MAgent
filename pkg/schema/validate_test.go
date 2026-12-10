@@ -168,3 +168,45 @@ func TestValidateAndDecode(t *testing.T) {
 		t.Fatal("expected error for nil destination, got nil")
 	}
 }
+
+func TestCompile_RejectsNonObjectRoot(t *testing.T) {
+	for _, rawSchema := range []string{"true", "false", "null", "[]", "123", `"string"`} {
+		_, err := schema.Compile(json.RawMessage(rawSchema))
+		if !errors.Is(err, schema.ErrSchemaNotObject) {
+			t.Fatalf("Compile(%s) error = %v, want ErrSchemaNotObject", rawSchema, err)
+		}
+	}
+}
+
+func TestValidate_FormatAssertion(t *testing.T) {
+	s, err := schema.Compile(json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"email": { "type": "string", "format": "email" },
+			"start_time": { "type": "string", "format": "date-time" }
+		},
+		"required": ["email", "start_time"]
+	}`))
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	valid := json.RawMessage(`{"email": "dev@example.com", "start_time": "2026-12-10T19:30:00+08:00"}`)
+	if err := s.Validate(valid); err != nil {
+		t.Fatalf("expected valid format args to pass, got: %v", err)
+	}
+
+	invalid := json.RawMessage(`{"email": "not-an-email", "start_time": "yesterday"}`)
+	err = s.Validate(invalid)
+	if err == nil {
+		t.Fatal("expected format validation error, got nil")
+	}
+
+	var verr *schema.ValidationError
+	if !errors.As(err, &verr) {
+		t.Fatalf("expected *schema.ValidationError, got %T: %v", err, err)
+	}
+	if len(verr.Fields) < 2 {
+		t.Fatalf("expected at least 2 field errors, got %d: %+v", len(verr.Fields), verr.Fields)
+	}
+}

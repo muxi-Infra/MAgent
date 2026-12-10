@@ -15,6 +15,9 @@ const rootSchemaResourceURL = "urn:magent:schema:root.json"
 // ErrEmptySchema 表示传入的 JSON Schema 为空。
 var ErrEmptySchema = errors.New("schema: empty json schema")
 
+// ErrSchemaNotObject 表示传入的 JSON Schema 根节点不是 JSON 对象。
+var ErrSchemaNotObject = errors.New("schema: root schema must be a json object")
+
 // Schema 表示已编译的 JSON Schema 校验器，可并发安全复用。
 type Schema struct {
 	compiled *jsonschema.Schema
@@ -41,8 +44,13 @@ func Compile(raw json.RawMessage) (*Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("schema: invalid schema json: %w", err)
 	}
+	if _, ok := doc.(map[string]any); !ok {
+		return nil, ErrSchemaNotObject
+	}
 
 	compiler := jsonschema.NewCompiler()
+	// 显式开启 format 断言，确保 email、date-time 等格式约束在校验阶段生效。
+	compiler.AssertFormat()
 	compiler.UseLoader(rejectExternalLoader{})
 	if err := compiler.AddResource(rootSchemaResourceURL, doc); err != nil {
 		return nil, fmt.Errorf("schema: add resource failed: %w", err)

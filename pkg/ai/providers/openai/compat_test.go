@@ -8,7 +8,7 @@ import (
 )
 
 func TestResolveFillsDefaults(t *testing.T) {
-	got := openai.OpenAICompat{}.Resolve()
+	got := openai.Compat{}.Resolve()
 
 	if got.MaxTokensField != openai.MaxTokensFieldMaxTokens {
 		t.Errorf("MaxTokensField = %q，期望 %q", got.MaxTokensField, openai.MaxTokensFieldMaxTokens)
@@ -47,7 +47,7 @@ func TestResolveFillsDefaults(t *testing.T) {
 
 func TestResolveKeepsExplicitValues(t *testing.T) {
 	disabled := false
-	got := openai.OpenAICompat{
+	got := openai.Compat{
 		MaxTokensField:           openai.MaxTokensFieldMaxCompletionTokens,
 		SupportsUsageInStreaming: &disabled,
 		ThinkingFormat:           openai.ThinkingFormatDeepSeek,
@@ -65,7 +65,7 @@ func TestResolveKeepsExplicitValues(t *testing.T) {
 }
 
 func TestPartialConfigKeepsUnsetSwitchesNil(t *testing.T) {
-	var c openai.OpenAICompat
+	var c openai.Compat
 	if err := json.Unmarshal([]byte(`{"max_tokens_field":"max_completion_tokens"}`), &c); err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}

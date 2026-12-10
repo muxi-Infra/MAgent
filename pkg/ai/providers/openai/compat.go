@@ -34,9 +34,9 @@ const (
 	PromptCacheKeyDisabled PromptCacheKeyMode = "disabled"
 )
 
-// OpenAICompat 是 OpenAI 兼容端点的方言开关。
+// Compat 是 OpenAI 兼容端点的方言开关。
 // 开关为 nil、枚举为空串表示未配置，由 Resolve 填充默认值。
-type OpenAICompat struct {
+type Compat struct {
 	MaxTokensField                      MaxTokensField     `json:"max_tokens_field,omitempty" yaml:"max_tokens_field,omitempty"`
 	SupportsDeveloperRole               *bool              `json:"supports_developer_role,omitempty" yaml:"supports_developer_role,omitempty"`
 	SupportsUsageInStreaming            *bool              `json:"supports_usage_in_streaming,omitempty" yaml:"supports_usage_in_streaming,omitempty"`
@@ -52,7 +52,7 @@ type OpenAICompat struct {
 
 // Resolve 返回补齐默认值后的副本：未配置的字段取 OpenAI 官方端点的默认语义，
 // 返回后所有开关均非 nil，可直接解引用。
-func (c OpenAICompat) Resolve() OpenAICompat {
+func (c Compat) Resolve() Compat {
 	out := c
 	if out.MaxTokensField == "" {
 		out.MaxTokensField = MaxTokensFieldMaxTokens

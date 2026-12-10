@@ -1,16 +1,18 @@
-package ai
+package stream
 
 import (
 	"context"
 	"iter"
+
+	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-// StreamEvent 是模型调用流中的事件。
-type StreamEvent interface{ isStreamEvent() }
+// Event 是模型调用流中的事件。
+type Event interface{ isStreamEvent() }
 
 type (
-	// StreamStartEvent 表示流开始，携带半成品消息。
-	StreamStartEvent struct{ Partial *AssistantMessage }
+	// StartEvent 表示流开始，携带半成品消息。
+	StartEvent struct{ Partial *ai.AssistantMessage }
 	// TextStartEvent 表示正文块开始。
 	TextStartEvent struct{ Index int }
 	// TextDeltaEvent 表示正文增量。
@@ -48,15 +50,15 @@ type (
 	// ToolCallEndEvent 表示工具调用结束。
 	ToolCallEndEvent struct {
 		Index    int
-		ToolCall ToolCallBlock
+		ToolCall ai.ToolCallBlock
 	}
-	// StreamDoneEvent 表示流正常结束。
-	StreamDoneEvent struct{ Message *AssistantMessage }
-	// StreamErrorEvent 表示流异常结束。
-	StreamErrorEvent struct{ Partial *AssistantMessage }
+	// DoneEvent 表示流正常结束。
+	DoneEvent struct{ Message *ai.AssistantMessage }
+	// ErrorEvent 表示流异常结束。
+	ErrorEvent struct{ Partial *ai.AssistantMessage }
 )
 
-func (StreamStartEvent) isStreamEvent()   {}
+func (StartEvent) isStreamEvent()         {}
 func (TextStartEvent) isStreamEvent()     {}
 func (TextDeltaEvent) isStreamEvent()     {}
 func (TextEndEvent) isStreamEvent()       {}
@@ -66,28 +68,28 @@ func (ThinkingEndEvent) isStreamEvent()   {}
 func (ToolCallStartEvent) isStreamEvent() {}
 func (ToolCallDeltaEvent) isStreamEvent() {}
 func (ToolCallEndEvent) isStreamEvent()   {}
-func (StreamDoneEvent) isStreamEvent()    {}
-func (StreamErrorEvent) isStreamEvent()   {}
+func (DoneEvent) isStreamEvent()          {}
+func (ErrorEvent) isStreamEvent()         {}
 
 // Provider 是模型调用流的提供者。
 type Provider interface {
-	Stream(ctx context.Context, req Request) iter.Seq2[StreamEvent, error]
+	Stream(ctx context.Context, req ai.Request) iter.Seq2[Event, error]
 }
 
 // ProviderMiddleware 是模型调用流提供者的中间件。
 type ProviderMiddleware func(next Provider) Provider
 
 // Complete 完成模型调用流，返回最终消息。
-func Complete(ctx context.Context, p Provider, req Request) (*AssistantMessage, error) {
-	var final *AssistantMessage
+func Complete(ctx context.Context, p Provider, req ai.Request) (*ai.AssistantMessage, error) {
+	var final *ai.AssistantMessage
 	for ev, err := range p.Stream(ctx, req) {
 		if err != nil {
-			if ee, ok := ev.(StreamErrorEvent); ok && ee.Partial != nil {
+			if ee, ok := ev.(ErrorEvent); ok && ee.Partial != nil {
 				return ee.Partial, err
 			}
 			return nil, err
 		}
-		if done, ok := ev.(StreamDoneEvent); ok {
+		if done, ok := ev.(DoneEvent); ok {
 			final = done.Message
 		}
 	}

@@ -117,9 +117,12 @@ type ToolResultMessage struct {
 	ToolName   string          `json:"tool_name"`
 	Content    []Block         `json:"content"`
 	Details    json.RawMessage `json:"details,omitempty"` // 供 UI/日志消费，不发给模型
-	IsError    bool            `json:"is_error,omitempty"`
-	Duration   Millis          `json:"duration_ms,omitempty"`
-	At         time.Time       `json:"timestamp"`
+	// StructuredContent 与 Usage 仅供程序化消费与持久化，Provider 适配器不应把它们发给模型。
+	StructuredContent json.RawMessage `json:"structured_content,omitempty"`
+	Usage             *Usage          `json:"usage,omitempty"`
+	IsError           bool            `json:"is_error,omitempty"`
+	Duration          Millis          `json:"duration_ms,omitempty"`
+	At                time.Time       `json:"timestamp"`
 }
 
 // Role 返回消息角色。

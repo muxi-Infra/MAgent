@@ -143,3 +143,11 @@ func (m *ToolResultMessage) Timestamp() time.Time { return m.At }
 func (*UserMessage) isMessage()       {}
 func (*AssistantMessage) isMessage()  {}
 func (*ToolResultMessage) isMessage() {}
+
+// NewUserText 构造一条只含文本的用户消息。
+func NewUserText(text string) *UserMessage {
+	return &UserMessage{
+		Content: []Block{TextBlock{Text: text}},
+		At:      time.Now(),
+	}
+}

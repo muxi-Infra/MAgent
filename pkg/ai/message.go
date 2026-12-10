@@ -107,7 +107,7 @@ type AssistantMessage struct {
 	StopReason    StopReason    `json:"stop_reason"`
 	RawStopReason string        `json:"raw_stop_reason,omitempty"`
 	ErrorMessage  string        `json:"error_message,omitempty"`
-	Duration      time.Duration `json:"duration_ms,omitempty"`
+	Duration      Millis        `json:"duration_ms,omitempty"`
 	At            time.Time     `json:"timestamp"`
 }
 
@@ -118,7 +118,7 @@ type ToolResultMessage struct {
 	Content    []Block         `json:"content"`
 	Details    json.RawMessage `json:"details,omitempty"`
 	IsError    bool            `json:"is_error,omitempty"`
-	Duration   time.Duration   `json:"duration_ms,omitempty"`
+	Duration   Millis          `json:"duration_ms,omitempty"`
 	At         time.Time       `json:"timestamp"`
 }
 

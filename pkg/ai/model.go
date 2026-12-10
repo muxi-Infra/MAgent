@@ -1,5 +1,10 @@
 package ai
 
+import (
+	"encoding/json"
+	"time"
+)
+
 // 本文件承载 Model、Usage、StopReason
 
 // APIKind 是协议类型，决定用哪个适配器。
@@ -36,6 +41,24 @@ const (
 	StopAborted StopReason = "aborted"
 	StopError   StopReason = "error"
 )
+
+// Millis 是以毫秒为单位的时长，time.Duration默认是纳秒，这里转换为毫秒。
+type Millis time.Duration
+
+// MarshalJSON 实现 json.Marshaler，输出整数毫秒。
+func (m Millis) MarshalJSON() ([]byte, error) {
+	return json.Marshal(int64(time.Duration(m) / time.Millisecond))
+}
+
+// UnmarshalJSON 实现 json.Unmarshaler，读取整数毫秒。
+func (m *Millis) UnmarshalJSON(data []byte) error {
+	var v int64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*m = Millis(time.Duration(v) * time.Millisecond)
+	return nil
+}
 
 // CostRates 是四个方向的单价。
 type CostRates struct {

@@ -49,8 +49,8 @@ type ImageContent struct {
 type ToolCall struct {
 	ID               string          `json:"id"`
 	Name             string          `json:"name"`
-	Arguments        json.RawMessage `json:"arguments"`                 // 模型原始参数，不保证是合法 JSON 对象；ArgumentsError 非空时不可用
-	ArgumentsError   string          `json:"argumentsError,omitempty"`  // 非空时工具调用必须直接失败并把该错误交给模型
+	Arguments        json.RawMessage `json:"arguments"`                // 模型原始参数，不保证是合法 JSON 对象；ArgumentsError 非空时不可用
+	ArgumentsError   string          `json:"argumentsError,omitempty"` // 非空时工具调用必须直接失败并把该错误交给模型
 	Namespace        string          `json:"namespace,omitempty"`
 	ThoughtSignature string          `json:"thoughtSignature,omitempty"`
 }

@@ -222,7 +222,7 @@ func validateTextOrImageOnly(cs []Content, role Role) error {
 func (m *UserMessage) UnmarshalJSON(data []byte) error {
 	type alias UserMessage
 	var env struct {
-		Role    Role     `json:"role"`
+		Role Role `json:"role"`
 		*alias
 		Content Contents `json:"content"`
 	}
@@ -246,7 +246,7 @@ func (m *UserMessage) UnmarshalJSON(data []byte) error {
 func (m *AssistantMessage) UnmarshalJSON(data []byte) error {
 	type alias AssistantMessage
 	var env struct {
-		Role    Role     `json:"role"`
+		Role Role `json:"role"`
 		*alias
 		Content Contents `json:"content"`
 	}
@@ -267,7 +267,7 @@ func (m *AssistantMessage) UnmarshalJSON(data []byte) error {
 func (m *ToolResultMessage) UnmarshalJSON(data []byte) error {
 	type alias ToolResultMessage
 	var env struct {
-		Role    Role     `json:"role"`
+		Role Role `json:"role"`
 		*alias
 		Content Contents `json:"content"`
 	}

@@ -187,9 +187,9 @@ type BaseModel struct {
 // Model 描述一个对话模型的能力、思考映射、缓存与采样配置。
 type Model struct {
 	BaseModel        `yaml:",inline"`
-	ContextWindow    int               `json:"contextWindow" yaml:"contextWindow"`
-	MaxTokens        int               `json:"maxTokens" yaml:"maxTokens"`
-	Reasoning        bool              `json:"reasoning" yaml:"reasoning"`
+	ContextWindow    int                        `json:"contextWindow" yaml:"contextWindow"`
+	MaxTokens        int                        `json:"maxTokens" yaml:"maxTokens"`
+	Reasoning        bool                       `json:"reasoning" yaml:"reasoning"`
 	ThinkingLevelMap map[ThinkingLevel]*string  `json:"thinkingLevelMap,omitempty" yaml:"thinkingLevelMap,omitempty"`
 	PromptCache      ModelPromptCache           `json:"promptCache,omitempty" yaml:"promptCache,omitempty"`
 	SamplingParams   map[string]json.RawMessage `json:"samplingParams,omitempty" yaml:"samplingParams,omitempty"`

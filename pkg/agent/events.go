@@ -2,81 +2,107 @@ package agent
 
 import (
 	"encoding/json"
-	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-// Event 是 Runner.Run 向调用方（如 pkg/session、CLI、SSE 服务端）推送的只读生命周期事件。
-// 事件仅用于观察与持久化，不承载控制流或拦截决策。
-type Event interface{ isEvent() }
+// AgentEventType 标识 Agent 向会话层广播的 10 种固定生命周期事件类型。
+type AgentEventType string
+
+const (
+	EventAgentStart          AgentEventType = "agent_start"
+	EventAgentEnd            AgentEventType = "agent_end"
+	EventTurnStart           AgentEventType = "turn_start"
+	EventTurnEnd             AgentEventType = "turn_end"
+	EventMessageStart        AgentEventType = "message_start"
+	EventMessageUpdate       AgentEventType = "message_update"
+	EventMessageEnd          AgentEventType = "message_end"
+	EventToolExecutionStart  AgentEventType = "tool_execution_start"
+	EventToolExecutionUpdate AgentEventType = "tool_execution_update"
+	EventToolExecutionEnd    AgentEventType = "tool_execution_end"
+)
+
+// AgentEvent 是 Agent 向订阅者广播的只读生命周期事件。
+type AgentEvent interface {
+	Type() AgentEventType
+	isAgentEvent()
+}
 
 type (
-	// StartEvent 表示一次 Runner.Run 执行开始。
-	StartEvent struct{}
+	// AgentStart 表示一次 run 开始。
+	AgentStart struct{}
 
-	// EndEvent 表示一次 Runner.Run 执行结束，携带本轮新产生的全部对话消息。
-	EndEvent struct {
-		NewMessages []ai.Message
+	// AgentEnd 表示一次 run 结束，携带本次 run 新产生的消息切片。
+	AgentEnd struct {
+		Messages []AgentMessage
 	}
 
-	// TurnStartEvent 表示单轮推理开始。
-	TurnStartEvent struct {
+	// TurnStart 表示单轮推理开始。
+	TurnStart struct {
 		TurnIndex int
 	}
 
-	// TurnEndEvent 表示单轮助手回复与工具执行均已落定。
-	TurnEndEvent struct {
+	// TurnEnd 表示单轮助手回复与工具结果均已落定。
+	TurnEnd struct {
 		TurnIndex   int
-		Assistant   *ai.AssistantMessage
+		Message     *ai.AssistantMessage
 		ToolResults []*ai.ToolResultMessage
 	}
 
-	// MessageStartEvent 表示一条消息开始进入本次运行流。
-	MessageStartEvent struct {
-		Message ai.Message
+	// MessageStart 表示一条消息开始进入本次运行流。
+	MessageStart struct {
+		Message AgentMessage
 	}
 
-	// MessageUpdateEvent 透传模型流式增量事件，供 UI 逐字渲染。
-	MessageUpdateEvent struct {
-		StreamEvent ai.StreamEvent
+	// MessageUpdate 携带截至当前为止的完整助手消息快照，供消费方整体替换显示。
+	MessageUpdate struct {
+		Partial *ai.AssistantMessage
 	}
 
-	// MessageEndEvent 表示一条消息已完成产出，上层可在此事件节点追加持久化。
-	MessageEndEvent struct {
-		Message ai.Message
+	// MessageEnd 表示一条消息已完成产出，上层可在此事件节点持久化。
+	MessageEnd struct {
+		Message AgentMessage
 	}
 
-	// ToolExecStartEvent 表示单个工具调用开始执行。
-	ToolExecStartEvent struct {
+	// ToolExecutionStart 表示单个工具调用开始执行（携带模型原始未校验参数）。
+	ToolExecutionStart struct {
 		ToolCallID string
 		ToolName   string
-		Args       json.RawMessage
+		Arguments  json.RawMessage
 	}
 
-	// ToolExecUpdateEvent 透传工具执行期间通过 OnUpdate 汇报的局部进度。
-	ToolExecUpdateEvent struct {
+	// ToolExecutionUpdate 透传工具执行期间通过 onUpdate 汇报的局部进度。
+	ToolExecutionUpdate struct {
 		ToolCallID string
-		ToolName   string
-		Partial    ToolResult
+		Partial    PartialResult
 	}
 
-	// ToolExecEndEvent 表示单个工具调用结束，携带最终 ToolResult 与执行耗时。
-	ToolExecEndEvent struct {
+	// ToolExecutionEnd 表示单个工具调用结束。
+	ToolExecutionEnd struct {
 		ToolCallID string
 		ToolName   string
 		Result     ToolResult
-		Duration   time.Duration
 	}
 )
 
-func (StartEvent) isEvent()          {}
-func (EndEvent) isEvent()            {}
-func (TurnStartEvent) isEvent()      {}
-func (TurnEndEvent) isEvent()        {}
-func (MessageStartEvent) isEvent()   {}
-func (MessageUpdateEvent) isEvent()  {}
-func (MessageEndEvent) isEvent()     {}
-func (ToolExecStartEvent) isEvent()  {}
-func (ToolExecUpdateEvent) isEvent() {}
-func (ToolExecEndEvent) isEvent()    {}
+func (AgentStart) Type() AgentEventType          { return EventAgentStart }
+func (AgentEnd) Type() AgentEventType            { return EventAgentEnd }
+func (TurnStart) Type() AgentEventType           { return EventTurnStart }
+func (TurnEnd) Type() AgentEventType             { return EventTurnEnd }
+func (MessageStart) Type() AgentEventType        { return EventMessageStart }
+func (MessageUpdate) Type() AgentEventType       { return EventMessageUpdate }
+func (MessageEnd) Type() AgentEventType          { return EventMessageEnd }
+func (ToolExecutionStart) Type() AgentEventType  { return EventToolExecutionStart }
+func (ToolExecutionUpdate) Type() AgentEventType { return EventToolExecutionUpdate }
+func (ToolExecutionEnd) Type() AgentEventType    { return EventToolExecutionEnd }
+
+func (AgentStart) isAgentEvent()          {}
+func (AgentEnd) isAgentEvent()            {}
+func (TurnStart) isAgentEvent()           {}
+func (TurnEnd) isAgentEvent()             {}
+func (MessageStart) isAgentEvent()        {}
+func (MessageUpdate) isAgentEvent()       {}
+func (MessageEnd) isAgentEvent()          {}
+func (ToolExecutionStart) isAgentEvent()  {}
+func (ToolExecutionUpdate) isAgentEvent() {}
+func (ToolExecutionEnd) isAgentEvent()    {}

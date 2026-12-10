@@ -3,248 +3,277 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"reflect"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-type stubTool struct {
-	name string
-	desc string
-	mode agent.ExecutionMode
-	ann  agent.ToolAnnotations
+type testTool struct {
+	name       string
+	schema     json.RawMessage
+	sequential bool
+	prepare    func(json.RawMessage) (json.RawMessage, error)
+	exec       func(context.Context, agent.ToolCall, func(agent.PartialResult)) (agent.ToolResult, error)
 }
 
-func (s *stubTool) Decl() ai.ToolDecl {
-	return ai.ToolDecl{
-		Name:        s.name,
-		Description: s.desc,
-		Parameters:  json.RawMessage(`{"type":"object"}`),
+func (t *testTool) Declaration() ai.Tool {
+	return ai.Tool{
+		Name:       t.name,
+		Parameters: t.schema,
 	}
 }
 
-func (s *stubTool) ExecutionMode() agent.ExecutionMode {
-	return s.mode
+func (t *testTool) Execute(ctx context.Context, call agent.ToolCall, onUpdate func(agent.PartialResult)) (agent.ToolResult, error) {
+	return t.exec(ctx, call, onUpdate)
 }
 
-func (s *stubTool) Annotations() agent.ToolAnnotations {
-	return s.ann
+type testPrepTool struct {
+	*testTool
 }
 
-func (s *stubTool) Execute(_ context.Context, _ agent.ToolCallRequest) (agent.ToolResult, error) {
-	return agent.ToolResult{Content: []ai.Block{ai.TextBlock{Text: s.name}}}, nil
+func (t *testPrepTool) PrepareArguments(raw json.RawMessage) (json.RawMessage, error) {
+	return t.prepare(raw)
 }
 
-func TestApplyToolMiddlewareOrder(t *testing.T) {
-	t.Run("按声明顺序从外到内执行并透传返回值与错误", func(t *testing.T) {
-		var trace []string
-		wantErr := errors.New("boom")
+type testSeqTool struct {
+	*testTool
+}
 
-		makeMW := func(tag string) agent.ToolMiddleware {
-			return func(next agent.ToolExecutor) agent.ToolExecutor {
-				return func(ctx context.Context, call agent.ToolCallRequest) (agent.ToolResult, error) {
-					trace = append(trace, tag+":before")
-					res, err := next(ctx, call)
-					trace = append(trace, tag+":after")
-					return res, err
+func (t *testSeqTool) Sequential() bool {
+	return t.sequential
+}
+
+func TestToolFiveStepPipeline_PrepareValidateHooksAndLateUpdate(t *testing.T) {
+	var lateUpdateCalled atomic.Bool
+	var afterSawDetails any
+
+	tool := &testPrepTool{
+		testTool: &testTool{
+			name:   "echo",
+			schema: json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`),
+			prepare: func(raw json.RawMessage) (json.RawMessage, error) {
+				// 模拟修复模型传来的错误字段名 msg -> text
+				var m map[string]any
+				_ = json.Unmarshal(raw, &m)
+				if v, ok := m["msg"]; ok {
+					delete(m, "msg")
+					m["text"] = v
 				}
+				return json.Marshal(m)
+			},
+			exec: func(ctx context.Context, call agent.ToolCall, onUpdate func(agent.PartialResult)) (agent.ToolResult, error) {
+				onUpdate(agent.PartialResult{Content: []ai.Content{ai.TextContent{Text: "working"}}})
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					onUpdate(agent.PartialResult{Content: []ai.Content{ai.TextContent{Text: "late"}}})
+					lateUpdateCalled.Store(true)
+				}()
+				var args struct {
+					Text string `json:"text"`
+				}
+				_ = json.Unmarshal(call.Arguments, &args)
+				return agent.ToolResult{
+					Content:           []ai.Content{ai.TextContent{Text: "ok:" + args.Text}},
+					Details:           map[string]string{"raw": args.Text},
+					StructuredContent: map[string]int{"len": len(args.Text)},
+				}, nil
+			},
+		},
+	}
+
+	var round int
+	var gotUpdate []string
+	var gotToolResult *ai.ToolResultMessage
+
+	ag := agent.New(agent.AgentConfig{
+		Model: &ai.Model{BaseModel: ai.BaseModel{ID: "m", Provider: "p", API: "openai"}},
+		Tools: []agent.Tool{tool},
+		BeforeToolCall: func(ctx context.Context, call agent.ToolCall) (agent.ToolCallDecision, error) {
+			var args map[string]string
+			if err := json.Unmarshal(call.Arguments, &args); err != nil || args["text"] != "hello" {
+				t.Fatalf("BeforeToolCall 应收到 PrepareArguments 后的合法参数，实际为 %s", call.Arguments)
 			}
-		}
-
-		base := func(_ context.Context, call agent.ToolCallRequest) (agent.ToolResult, error) {
-			trace = append(trace, "base:"+call.ToolName)
-			return agent.ToolResult{
-				Content: []ai.Block{ai.TextBlock{Text: "ok"}},
-				IsError: true,
-			}, wantErr
-		}
-
-		exec := agent.ApplyToolMiddleware(base, nil, makeMW("mw1"), nil, makeMW("mw2"), nil)
-		gotRes, gotErr := exec(context.Background(), agent.ToolCallRequest{ToolName: "echo"})
-
-		wantTrace := []string{"mw1:before", "mw2:before", "base:echo", "mw2:after", "mw1:after"}
-		if !reflect.DeepEqual(trace, wantTrace) {
-			t.Fatalf("执行轨迹 = %v，期望 %v", trace, wantTrace)
-		}
-		if !errors.Is(gotErr, wantErr) {
-			t.Fatalf("返回错误 = %v，期望 %v", gotErr, wantErr)
-		}
-		if !gotRes.IsError || len(gotRes.Content) != 1 {
-			t.Fatalf("返回结果未完整透传: %+v", gotRes)
-		}
+			return agent.ToolCallDecision{}, nil
+		},
+		AfterToolCall: func(ctx context.Context, call agent.ToolCall, res agent.ToolResult) (agent.ToolResult, error) {
+			afterSawDetails = res.Details
+			res.Content = []ai.Content{ai.TextContent{Text: "after:" + res.Content[0].(ai.TextContent).Text}}
+			return res, nil
+		},
+		StreamFn: func(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+			s, sink := ai.NewAssistantMessageEventStream()
+			go func() {
+				defer sink.Close()
+				round++
+				if round == 1 {
+					sink.Done(&ai.AssistantMessage{
+						StopReason: ai.StopReasonToolUse,
+						Content: []ai.Content{
+							ai.ToolCall{ID: "tc1", Name: "echo", Arguments: json.RawMessage(`{"msg":"hello"}`)},
+						},
+					})
+					return
+				}
+				for _, m := range reqCtx.Messages {
+					if tr, ok := m.(*ai.ToolResultMessage); ok {
+						gotToolResult = tr
+					}
+				}
+				sink.Done(&ai.AssistantMessage{
+					StopReason: ai.StopReasonStop,
+					Content:    []ai.Content{ai.TextContent{Text: "done"}},
+				})
+			}()
+			return s
+		},
 	})
 
-	t.Run("空中间件列表直接透传基础执行器", func(t *testing.T) {
-		base := func(_ context.Context, call agent.ToolCallRequest) (agent.ToolResult, error) {
-			return agent.ToolResult{Content: []ai.Block{ai.TextBlock{Text: call.ToolCallID}}}, nil
+	unsub := ag.Subscribe(func(ctx context.Context, ev agent.AgentEvent) error {
+		if u, ok := ev.(agent.ToolExecutionUpdate); ok {
+			gotUpdate = append(gotUpdate, u.Partial.Content[0].(ai.TextContent).Text)
 		}
-
-		exec := agent.ApplyToolMiddleware(base)
-		res, err := exec(context.Background(), agent.ToolCallRequest{ToolCallID: "call-1"})
-		if err != nil {
-			t.Fatalf("期望无错误，实际: %v", err)
-		}
-		if len(res.Content) != 1 || res.Content[0].(ai.TextBlock).Text != "call-1" {
-			t.Fatalf("返回值不符合预期: %+v", res)
-		}
+		return nil
 	})
-}
+	defer unsub()
 
-func TestToolRegistryRegisterAndGet(t *testing.T) {
-	t.Run("合法注册、查询与未命中", func(t *testing.T) {
-		t1 := &stubTool{name: "read_file", desc: "read"}
-		t2 := &stubTool{name: "search", desc: "search"}
-
-		reg, err := agent.NewToolRegistry(t1)
-		if err != nil {
-			t.Fatalf("创建注册表失败: %v", err)
-		}
-		if err := reg.Register(t2); err != nil {
-			t.Fatalf("注册第二个工具失败: %v", err)
-		}
-
-		got, ok := reg.Get("read_file")
-		if !ok || got != t1 {
-			t.Fatalf("Get(read_file) = (%v, %v)，期望 (%v, true)", got, ok, t1)
-		}
-
-		missing, ok := reg.Get("unknown")
-		if ok || missing != nil {
-			t.Fatalf("未注册工具应返回 (nil, false)，实际 (%v, %v)", missing, ok)
-		}
-	})
-
-	t.Run("拒绝 nil 与空名称工具", func(t *testing.T) {
-		reg, err := agent.NewToolRegistry()
-		if err != nil {
-			t.Fatalf("创建空注册表失败: %v", err)
-		}
-
-		if err := reg.Register(nil); !errors.Is(err, agent.ErrInvalidTool) {
-			t.Fatalf("注册 nil 应返回 ErrInvalidTool，实际: %v", err)
-		}
-		if err := reg.Register(&stubTool{name: ""}); !errors.Is(err, agent.ErrInvalidTool) {
-			t.Fatalf("注册空名称应返回 ErrInvalidTool，实际: %v", err)
-		}
-		if _, err := agent.NewToolRegistry(&stubTool{name: ""}); !errors.Is(err, agent.ErrInvalidTool) {
-			t.Fatalf("NewToolRegistry 传入非法工具应返回 ErrInvalidTool，实际: %v", err)
-		}
-	})
-
-	t.Run("拒绝重名工具且不破坏已有注册", func(t *testing.T) {
-		first := &stubTool{name: "dup", desc: "first"}
-		second := &stubTool{name: "dup", desc: "second"}
-
-		reg, err := agent.NewToolRegistry(first)
-		if err != nil {
-			t.Fatalf("创建注册表失败: %v", err)
-		}
-		if err := reg.Register(second); !errors.Is(err, agent.ErrDuplicateTool) {
-			t.Fatalf("重复注册应返回 ErrDuplicateTool，实际: %v", err)
-		}
-
-		got, ok := reg.Get("dup")
-		if !ok || got != first {
-			t.Fatalf("重名失败后原有工具被污染: (%v, %v)", got, ok)
-		}
-
-		if _, err := agent.NewToolRegistry(first, second); !errors.Is(err, agent.ErrDuplicateTool) {
-			t.Fatalf("NewToolRegistry 传入重名工具应返回 ErrDuplicateTool，实际: %v", err)
-		}
-	})
-}
-
-func TestToolRegistryOrderStabilityAndIsolation(t *testing.T) {
-	const total = 12
-	var wantNames []string
-	var initial []agent.Tool
-	for i := range total {
-		name := fmt.Sprintf("tool_%02d", i)
-		wantNames = append(wantNames, name)
-		initial = append(initial, &stubTool{name: name, desc: name})
+	if err := ag.Prompt(agent.UserText("hi")); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
 	}
-
-	reg, err := agent.NewToolRegistry(initial[:6]...)
-	if err != nil {
-		t.Fatalf("初始化注册表失败: %v", err)
+	if err := ag.WaitForIdle(context.Background()); err != nil {
+		t.Fatalf("WaitForIdle failed: %v", err)
 	}
-	for _, tl := range initial[6:] {
-		if err := reg.Register(tl); err != nil {
-			t.Fatalf("增量注册失败: %v", err)
-		}
+	time.Sleep(40 * time.Millisecond)
+
+	if !lateUpdateCalled.Load() {
+		t.Fatalf("expected late goroutine to run")
 	}
-
-	// 多次读取均须保持严格一致的注册顺序，保证模型 Prompt Cache 稳定。
-	for round := range 5 {
-		list := reg.List()
-		if len(list) != total {
-			t.Fatalf("第 %d 次 List() 长度 = %d，期望 %d", round, len(list), total)
-		}
-		for i, tl := range list {
-			if tl.Decl().Name != wantNames[i] {
-				t.Fatalf("第 %d 次 List()[%d] = %q，期望 %q", round, i, tl.Decl().Name, wantNames[i])
-			}
-		}
-
-		decls := reg.Decls()
-		if len(decls) != total {
-			t.Fatalf("第 %d 次 Decls() 长度 = %d，期望 %d", round, len(decls), total)
-		}
-		for i, d := range decls {
-			if d.Name != wantNames[i] {
-				t.Fatalf("第 %d 次 Decls()[%d] = %q，期望 %q", round, i, d.Name, wantNames[i])
-			}
-		}
+	if len(gotUpdate) != 1 || gotUpdate[0] != "working" {
+		t.Fatalf("预期仅收到一次 working 进度且丢弃晚到更新，实际 %v", gotUpdate)
 	}
-
-	// 篡改返回切片不应影响注册表内部状态。
-	listCopy := reg.List()
-	listCopy[0] = nil
-	_ = append(listCopy, &stubTool{name: "extra"})
-	if got := reg.List(); got[0] == nil || got[0].Decl().Name != wantNames[0] || len(got) != total {
-		t.Fatalf("修改 List() 返回切片影响了注册表内部状态")
+	if afterSawDetails == nil {
+		t.Fatalf("AfterToolCall 应看到原始 Details")
 	}
-
-	declsCopy := reg.Decls()
-	declsCopy[0].Name = "tampered"
-	if got := reg.Decls(); got[0].Name != wantNames[0] || len(got) != total {
-		t.Fatalf("修改 Decls() 返回切片影响了注册表内部状态")
+	if gotToolResult == nil || gotToolResult.Content[0].(ai.TextContent).Text != "after:ok:hello" {
+		t.Fatalf("模型收到的工具结果不符合预期: %+v", gotToolResult)
 	}
 }
 
-func TestToolRegistryConcurrentAccess(t *testing.T) {
-	reg, err := agent.NewToolRegistry(&stubTool{name: "seed"})
-	if err != nil {
-		t.Fatalf("初始化注册表失败: %v", err)
+func TestToolSchemaValidationAndPanicRecovery(t *testing.T) {
+	panicTool := &testTool{
+		name:   "boom",
+		schema: json.RawMessage(`{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}`),
+		exec: func(ctx context.Context, call agent.ToolCall, onUpdate func(agent.PartialResult)) (agent.ToolResult, error) {
+			panic("tool exploded")
+		},
 	}
 
-	const workers = 16
-	const opsPerWorker = 20
+	var round int
+	var toolResults []*ai.ToolResultMessage
 
-	var wg sync.WaitGroup
-	for w := range workers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for i := range opsPerWorker {
-				name := fmt.Sprintf("w%d_t%d", id, i)
-				_ = reg.Register(&stubTool{name: name})
-				_, _ = reg.Get("seed")
-				_, _ = reg.Get(name)
-				_ = reg.List()
-				_ = reg.Decls()
-			}
-		}(w)
+	ag := agent.New(agent.AgentConfig{
+		Model: &ai.Model{BaseModel: ai.BaseModel{ID: "m"}},
+		Tools: []agent.Tool{panicTool},
+		StreamFn: func(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+			s, sink := ai.NewAssistantMessageEventStream()
+			go func() {
+				defer sink.Close()
+				round++
+				if round == 1 {
+					// 一次非法参数，一次合法参数触发 panic
+					sink.Done(&ai.AssistantMessage{
+						StopReason: ai.StopReasonToolUse,
+						Content: []ai.Content{
+							ai.ToolCall{ID: "bad", Name: "boom", Arguments: json.RawMessage(`{"n":"not-int"}`)},
+							ai.ToolCall{ID: "good", Name: "boom", Arguments: json.RawMessage(`{"n":1}`)},
+						},
+					})
+					return
+				}
+				for _, m := range reqCtx.Messages {
+					if tr, ok := m.(*ai.ToolResultMessage); ok {
+						toolResults = append(toolResults, tr)
+					}
+				}
+				sink.Done(&ai.AssistantMessage{StopReason: ai.StopReasonStop, Content: []ai.Content{ai.TextContent{Text: "recovered"}}})
+			}()
+			return s
+		},
+	})
+
+	if err := ag.Prompt(agent.UserText("run")); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
 	}
-	wg.Wait()
+	if err := ag.WaitForIdle(context.Background()); err != nil {
+		t.Fatalf("WaitForIdle failed: %v", err)
+	}
+	if len(toolResults) != 2 {
+		t.Fatalf("期望两条错误工具结果进入下一轮，实际 %d", len(toolResults))
+	}
+	if !toolResults[0].IsError || !toolResults[1].IsError {
+		t.Fatalf("期望校验失败与 panic 均转为 IsError 结果: %+v", toolResults)
+	}
+}
 
-	wantCount := 1 + workers*opsPerWorker
-	if got := len(reg.List()); got != wantCount {
-		t.Fatalf("并发注册后工具总数 = %d，期望 %d", got, wantCount)
+func TestSequentialToolDegradesBatchToSerial(t *testing.T) {
+	var running atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	makeTool := func(name string, seq bool) agent.Tool {
+		return &testSeqTool{
+			testTool: &testTool{
+				name:       name,
+				sequential: seq,
+				exec: func(ctx context.Context, call agent.ToolCall, onUpdate func(agent.PartialResult)) (agent.ToolResult, error) {
+					cur := running.Add(1)
+					for {
+						prev := maxConcurrent.Load()
+						if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					time.Sleep(15 * time.Millisecond)
+					running.Add(-1)
+					return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: name}}}, nil
+				},
+			},
+		}
+	}
+
+	var round int
+	ag := agent.New(agent.AgentConfig{
+		Model: &ai.Model{BaseModel: ai.BaseModel{ID: "m"}},
+		Tools: []agent.Tool{makeTool("fast", false), makeTool("write", true)},
+		StreamFn: func(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+			s, sink := ai.NewAssistantMessageEventStream()
+			go func() {
+				defer sink.Close()
+				round++
+				if round == 1 {
+					sink.Done(&ai.AssistantMessage{
+						StopReason: ai.StopReasonToolUse,
+						Content: []ai.Content{
+							ai.ToolCall{ID: "1", Name: "fast", Arguments: json.RawMessage(`{}`)},
+							ai.ToolCall{ID: "2", Name: "write", Arguments: json.RawMessage(`{}`)},
+						},
+					})
+					return
+				}
+				sink.Done(&ai.AssistantMessage{StopReason: ai.StopReasonStop, Content: []ai.Content{ai.TextContent{Text: "ok"}}})
+			}()
+			return s
+		},
+	})
+
+	if err := ag.Prompt(agent.UserText("go")); err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if err := ag.WaitForIdle(context.Background()); err != nil {
+		t.Fatalf("WaitForIdle failed: %v", err)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("批内包含 SequentialTool 时最大并发应为 1，实际为 %d", maxConcurrent.Load())
 	}
 }

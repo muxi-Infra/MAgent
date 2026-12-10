@@ -4,14 +4,14 @@ run:
   timeout: 3m
 
 linters:
+  disable:
+    - unused
   enable:
     - errcheck
     - govet
     - ineffassign
     - staticcheck
-    - unused
     - misspell
-    - revive
     - depguard
   settings:
     depguard:

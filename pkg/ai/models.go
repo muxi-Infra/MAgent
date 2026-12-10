@@ -13,7 +13,6 @@ const (
 	ModelsErrorProvider   ModelsErrorCode = "provider"
 	ModelsErrorStream     ModelsErrorCode = "stream"
 	ModelsErrorAuth       ModelsErrorCode = "auth"
-	ModelsErrorOAuth      ModelsErrorCode = "oauth"
 )
 
 // ModelsError 是模型层向调用方返回的结构化错误，携带重试判定与根因。
@@ -65,18 +64,21 @@ type Translator interface {
 // ModelsOptions 配置 Models 运行时注册表。
 type ModelsOptions struct {
 	Providers []Provider
+	Store     ModelsStore
 }
 
 // Models 是模型层的运行时注册表，按 provider 注册并分发模型调用请求。
 type Models struct {
 	order     []ProviderID
 	providers map[ProviderID]Provider
+	store     ModelsStore
 }
 
 // NewModels 创建 Models 运行时注册表。
 func NewModels(options ModelsOptions) *Models {
 	m := &Models{
 		providers: make(map[ProviderID]Provider, len(options.Providers)),
+		store:     options.Store,
 	}
 	for _, p := range options.Providers {
 		if p == nil {

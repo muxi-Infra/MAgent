@@ -125,3 +125,8 @@ func filterUserOrToolContent(in []Content) []Content {
 	}
 	return out
 }
+
+// EstimateTokens 估算消息列表的本地 token 占用（暂未实现，保留供 compaction 引用的占位签名）。
+func EstimateTokens(messages []Message) int {
+	return 0
+}

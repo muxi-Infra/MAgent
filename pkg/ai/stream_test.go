@@ -8,19 +8,19 @@ import (
 )
 
 type stubProvider struct {
-	id         ai.ProviderID
-	baseURL    string
-	models     []*ai.Model
-	headers    map[string]string
-	streamFn   func(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream
-	lastOpts   ai.StreamOptions
+	id       ai.ProviderID
+	baseURL  string
+	models   []*ai.Model
+	headers  map[string]string
+	streamFn func(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream
+	lastOpts ai.StreamOptions
 }
 
-func (s *stubProvider) ID() ai.ProviderID           { return s.id }
-func (s *stubProvider) Name() string                { return string(s.id) }
-func (s *stubProvider) BaseURL() string             { return s.baseURL }
-func (s *stubProvider) Headers() map[string]string  { return s.headers }
-func (s *stubProvider) ChatModels() []*ai.Model     { return s.models }
+func (s *stubProvider) ID() ai.ProviderID          { return s.id }
+func (s *stubProvider) Name() string               { return string(s.id) }
+func (s *stubProvider) BaseURL() string            { return s.baseURL }
+func (s *stubProvider) Headers() map[string]string { return s.headers }
+func (s *stubProvider) ChatModels() []*ai.Model    { return s.models }
 func (s *stubProvider) Stream(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
 	s.lastOpts = opts
 	return s.streamFn(model, ctx, opts)

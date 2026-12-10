@@ -37,7 +37,7 @@ func (s *StatusTracker) Code() int {
 
 // WrapHTTPClient 为底层 HTTP 客户端注入身份头、载荷/响应/SSE 事件回调、状态追踪与传输级重试。
 func WrapHTTPClient(base *http.Client, opts ai.StreamOptions, tracker *StatusTracker) *http.Client {
-	var transport http.RoundTripper = http.DefaultTransport
+	transport := http.DefaultTransport
 	var timeout time.Duration
 	if base != nil {
 		if base.Transport != nil {

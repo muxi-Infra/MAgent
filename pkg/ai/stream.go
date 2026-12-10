@@ -1,0 +1,95 @@
+package ai
+
+import (
+	"context"
+	"iter"
+)
+
+// StreamEvent 是模型调用流中的事件。
+type StreamEvent interface{ isStreamEvent() }
+
+type (
+	// StreamStartEvent 表示流开始，携带半成品消息。
+	StreamStartEvent struct{ Partial *AssistantMessage }
+	// TextStartEvent 表示正文块开始。
+	TextStartEvent struct{ Index int }
+	// TextDeltaEvent 表示正文增量。
+	TextDeltaEvent struct {
+		Index int
+		Delta string
+	}
+	// TextEndEvent 表示正文块结束。
+	TextEndEvent struct {
+		Index   int
+		Content string
+	}
+	// ThinkingStartEvent 表示思考块开始。
+	ThinkingStartEvent struct{ Index int }
+	// ThinkingDeltaEvent 表示思考增量。
+	ThinkingDeltaEvent struct {
+		Index int
+		Delta string
+	}
+	// ThinkingEndEvent 表示思考块结束。
+	ThinkingEndEvent struct {
+		Index   int
+		Content string
+	}
+	// ToolCallStartEvent 表示工具调用开始。
+	ToolCallStartEvent struct {
+		Index    int
+		ID, Name string
+	}
+	// ToolCallDeltaEvent 表示工具参数增量。
+	ToolCallDeltaEvent struct {
+		Index int
+		Delta string
+	}
+	// ToolCallEndEvent 表示工具调用结束。
+	ToolCallEndEvent struct {
+		Index    int
+		ToolCall ToolCallBlock
+	}
+	// StreamDoneEvent 表示流正常结束。
+	StreamDoneEvent struct{ Message *AssistantMessage }
+	// StreamErrorEvent 表示流异常结束。
+	StreamErrorEvent struct{ Partial *AssistantMessage }
+)
+
+func (StreamStartEvent) isStreamEvent()   {}
+func (TextStartEvent) isStreamEvent()     {}
+func (TextDeltaEvent) isStreamEvent()     {}
+func (TextEndEvent) isStreamEvent()       {}
+func (ThinkingStartEvent) isStreamEvent() {}
+func (ThinkingDeltaEvent) isStreamEvent() {}
+func (ThinkingEndEvent) isStreamEvent()   {}
+func (ToolCallStartEvent) isStreamEvent() {}
+func (ToolCallDeltaEvent) isStreamEvent() {}
+func (ToolCallEndEvent) isStreamEvent()   {}
+func (StreamDoneEvent) isStreamEvent()    {}
+func (StreamErrorEvent) isStreamEvent()   {}
+
+// Provider 是模型调用流的提供者。
+type Provider interface {
+	Stream(ctx context.Context, req Request) iter.Seq2[StreamEvent, error]
+}
+
+// ProviderMiddleware 是模型调用流提供者的中间件。
+type ProviderMiddleware func(next Provider) Provider
+
+// Complete 完成模型调用流，返回最终消息。
+func Complete(ctx context.Context, p Provider, req Request) (*AssistantMessage, error) {
+	var final *AssistantMessage
+	for ev, err := range p.Stream(ctx, req) {
+		if err != nil {
+			if ee, ok := ev.(StreamErrorEvent); ok && ee.Partial != nil {
+				return ee.Partial, err
+			}
+			return nil, err
+		}
+		if done, ok := ev.(StreamDoneEvent); ok {
+			final = done.Message
+		}
+	}
+	return final, nil
+}

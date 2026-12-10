@@ -2,74 +2,81 @@
 // 并将不同 Provider 的协议差异收口在这一层。
 package ai
 
-// 本文件承载消息与内容块类型定义
+// 本文件承载消息、内容块与 PromptSection 类型定义
 
 import (
 	"encoding/json"
 	"time"
 )
 
-// BlockType 是内容块的类型。
-type BlockType string
+// ContentType 是内容块的类型。
+type ContentType string
 
-// BlockTypeText 等是内容块的四种类型。
+// ContentTypeText 等是内容块的四种类型。
 const (
-	BlockTypeText     BlockType = "text"
-	BlockTypeThinking BlockType = "thinking"
-	BlockTypeImage    BlockType = "image"
-	BlockTypeToolCall BlockType = "tool_call"
+	ContentTypeText     ContentType = "text"
+	ContentTypeThinking ContentType = "thinking"
+	ContentTypeImage    ContentType = "image"
+	ContentTypeToolCall ContentType = "toolCall"
 )
 
-// Block 是消息内容的封闭接口，只有四种实现。
-type Block interface {
-	BlockType() BlockType
-	isBlock()
+// Content 是消息内容的封闭接口，只有四种实现。
+type Content interface {
+	Type() ContentType
+	isContent()
 }
 
-// TextBlock 是文本块。
-type TextBlock struct {
-	Text          string `json:"text"`
-	TextSignature string `json:"text_signature,omitempty"`
+// TextContent 是文本内容块。
+type TextContent struct {
+	Text      string `json:"text"`
+	Signature string `json:"signature,omitempty"` // provider 回放签名，不参与展示
 }
 
-// ThinkingBlock 是思考块。
-type ThinkingBlock struct {
-	Thinking          string `json:"thinking"`
-	ThinkingSignature string `json:"thinking_signature,omitempty"` // 供应商推理字段名或签名
-	Redacted          bool   `json:"redacted,omitempty"`
+// ThinkingContent 是思考内容块。
+type ThinkingContent struct {
+	Thinking  string `json:"thinking"`
+	Signature string `json:"signature,omitempty"`
+	Redacted  bool   `json:"redacted,omitempty"` // 为 true 时 Signature 保存加密载荷
 }
 
-// ImageBlock 是图片块。
-type ImageBlock struct {
-	Data     string `json:"data"`      // base64
-	MIMEType string `json:"mime_type"` // 例如 "image/png"
+// ImageContent 是图片内容块。
+type ImageContent struct {
+	Data     []byte `json:"data"` // JSON 中编码为 base64
+	MIMEType string `json:"mimeType"`
 }
 
-// ToolCallBlock 是工具调用块。
-type ToolCallBlock struct {
+// ToolCall 是工具调用内容块。
+type ToolCall struct {
 	ID               string          `json:"id"`
 	Name             string          `json:"name"`
-	Arguments        json.RawMessage `json:"arguments"`                 // JSON object
-	ArgumentsError   string          `json:"arguments_error,omitempty"` // 流结束时非法 JSON 诊断，供校验层显式报错
-	ThoughtSignature string          `json:"thought_signature,omitempty"`
+	Arguments        json.RawMessage `json:"arguments"`                 // 模型原始参数，不保证是合法 JSON 对象；ArgumentsError 非空时不可用
+	ArgumentsError   string          `json:"argumentsError,omitempty"`  // 非空时工具调用必须直接失败并把该错误交给模型
+	Namespace        string          `json:"namespace,omitempty"`
+	ThoughtSignature string          `json:"thoughtSignature,omitempty"`
 }
 
-// BlockType 返回块的类型。
-func (TextBlock) BlockType() BlockType { return BlockTypeText }
+// Type 返回内容块类型。
+func (TextContent) Type() ContentType { return ContentTypeText }
 
-// BlockType 返回块的类型。
-func (ThinkingBlock) BlockType() BlockType { return BlockTypeThinking }
+// Type 返回内容块类型。
+func (ThinkingContent) Type() ContentType { return ContentTypeThinking }
 
-// BlockType 返回块的类型。
-func (ImageBlock) BlockType() BlockType { return BlockTypeImage }
+// Type 返回内容块类型。
+func (ImageContent) Type() ContentType { return ContentTypeImage }
 
-// BlockType 返回块的类型。
-func (ToolCallBlock) BlockType() BlockType { return BlockTypeToolCall }
+// Type 返回内容块类型。
+func (ToolCall) Type() ContentType { return ContentTypeToolCall }
 
-func (TextBlock) isBlock()     {}
-func (ThinkingBlock) isBlock() {}
-func (ImageBlock) isBlock()    {}
-func (ToolCallBlock) isBlock() {}
+func (TextContent) isContent()     {}
+func (ThinkingContent) isContent() {}
+func (ImageContent) isContent()    {}
+func (ToolCall) isContent()        {}
+
+// PromptSection 是提示词分段（快照值类型，Text 为非指针 string）。
+type PromptSection struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+}
 
 // Role 是消息角色。
 type Role string
@@ -78,51 +85,50 @@ type Role string
 const (
 	RoleUser       Role = "user"
 	RoleAssistant  Role = "assistant"
-	RoleToolResult Role = "tool_result"
+	RoleToolResult Role = "toolResult"
 )
 
-// Message 是对话消息的封闭接口，只有三种实现。
+// Message 是对话消息的封闭接口，只有三种指针实现。
 type Message interface {
 	Role() Role
-	Timestamp() time.Time
 	isMessage()
 }
 
-// UserMessage 是用户消息。
+// UserMessage 表示用户输入的消息。
+// 契约只允许 TextContent / ImageContent；NormalizeContext 与 UnmarshalJSON 拒绝其余块。
 type UserMessage struct {
-	Content []Block   `json:"content"`
-	At      time.Time `json:"timestamp"`
+	Content   []Content `json:"content"`
+	Timestamp time.Time `json:"timestamp"`
 }
 
-// AssistantMessage 是模型回复，包含内容、用量与终止原因。
+// AssistantMessage 表示模型（LLM）返回的一条助手回复。
 type AssistantMessage struct {
-	Content       []Block       `json:"content"`
-	API           APIKind       `json:"api"`
-	Provider      string        `json:"provider"`
-	Model         string        `json:"model"`
-	ResponseModel string        `json:"response_model,omitempty"`
-	ResponseID    string        `json:"response_id,omitempty"`
-	ThinkingLevel ThinkingLevel `json:"thinking_level,omitempty"`
+	Content       []Content     `json:"content"`
+	API           API           `json:"api"`
+	Provider      ProviderID    `json:"provider"`
+	Model         ModelID       `json:"model"`
+	ResponseModel string        `json:"responseModel,omitempty"`
+	ResponseID    string        `json:"responseId,omitempty"`
 	Usage         Usage         `json:"usage"`
-	StopReason    StopReason    `json:"stop_reason"`
-	RawStopReason string        `json:"raw_stop_reason,omitempty"`
-	ErrorMessage  string        `json:"error_message,omitempty"`
-	Duration      Millis        `json:"duration_ms,omitempty"`
-	At            time.Time     `json:"timestamp"`
+	StopReason    StopReason    `json:"stopReason"`
+	ErrorMessage  string        `json:"errorMessage,omitempty"`
+	RawStopReason string        `json:"rawStopReason,omitempty"`
+	Diagnostics   []Diagnostic  `json:"diagnostics,omitempty"`
+	Timestamp     time.Time     `json:"timestamp"`
+	Duration      time.Duration `json:"duration,omitempty"`
 }
 
-// ToolResultMessage 是工具结果消息。
+// ToolResultMessage 表示工具执行完成后返回给模型的“工具执行结果”消息。
+// 契约只允许 TextContent / ImageContent；NormalizeContext 与 UnmarshalJSON 拒绝其余块。
 type ToolResultMessage struct {
-	ToolCallID string          `json:"tool_call_id"`
-	ToolName   string          `json:"tool_name"`
-	Content    []Block         `json:"content"`
-	Details    json.RawMessage `json:"details,omitempty"` // 供 UI/日志消费，不发给模型
-	// StructuredContent 与 Usage 仅供程序化消费与持久化，Provider 适配器不应把它们发给模型。
-	StructuredContent json.RawMessage `json:"structured_content,omitempty"`
-	Usage             *Usage          `json:"usage,omitempty"`
-	IsError           bool            `json:"is_error,omitempty"`
-	Duration          Millis          `json:"duration_ms,omitempty"`
-	At                time.Time       `json:"timestamp"`
+	ToolCallID string          `json:"toolCallId"`
+	ToolName   string          `json:"toolName"`
+	Content    []Content       `json:"content"`
+	Details    json.RawMessage `json:"details,omitempty"` // 只给产品消费，不进模型上下文
+	Usage      *Usage          `json:"usage,omitempty"`
+	IsError    bool            `json:"isError,omitempty"`
+	Timestamp  time.Time       `json:"timestamp"`
+	Duration   time.Duration   `json:"duration,omitempty"`
 }
 
 // Role 返回消息角色。
@@ -134,15 +140,6 @@ func (*AssistantMessage) Role() Role { return RoleAssistant }
 // Role 返回消息角色。
 func (*ToolResultMessage) Role() Role { return RoleToolResult }
 
-// Timestamp 返回消息的创建时间。
-func (m *UserMessage) Timestamp() time.Time { return m.At }
-
-// Timestamp 返回消息的创建时间。
-func (m *AssistantMessage) Timestamp() time.Time { return m.At }
-
-// Timestamp 返回消息的创建时间。
-func (m *ToolResultMessage) Timestamp() time.Time { return m.At }
-
 func (*UserMessage) isMessage()       {}
 func (*AssistantMessage) isMessage()  {}
 func (*ToolResultMessage) isMessage() {}
@@ -150,7 +147,7 @@ func (*ToolResultMessage) isMessage() {}
 // NewUserText 构造一条只含文本的用户消息。
 func NewUserText(text string) *UserMessage {
 	return &UserMessage{
-		Content: []Block{TextBlock{Text: text}},
-		At:      time.Now(),
+		Content:   []Content{TextContent{Text: text}},
+		Timestamp: time.Now(),
 	}
 }

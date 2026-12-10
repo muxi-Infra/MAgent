@@ -18,11 +18,11 @@ const (
 	kindThinking
 )
 
-// Emitter 维护单次流式响应的块状态机，保证 Start/Delta/End 事件严格配对，
+// Emitter 维护单次流式响应的内容块状态机，保证 Start/Delta/End 事件严格配对，
 // 并在结束或失败时统一计算耗时与成本明细。
 type Emitter struct {
-	yield   func(ai.StreamEvent, error) bool
-	req     ai.Request
+	sink    *ai.AssistantMessageEventSink
+	model   *ai.Model
 	started time.Time
 	partial *ai.AssistantMessage
 
@@ -38,6 +38,8 @@ type Emitter struct {
 
 	toolOrder []int
 	tools     map[int]*toolCallBuffer
+
+	statusTracker StatusTracker
 }
 
 type toolCallBuffer struct {
@@ -49,29 +51,37 @@ type toolCallBuffer struct {
 	closed   bool
 }
 
-// NewEmitter 创建绑定单次请求与 yield 回调的状态机。
-func NewEmitter(req ai.Request, yield func(ai.StreamEvent, error) bool) *Emitter {
+// NewEmitter 创建绑定单次调用模型与事件写入端的状态机。
+func NewEmitter(model *ai.Model, sink *ai.AssistantMessageEventSink) *Emitter {
 	now := time.Now()
+	var api ai.API
+	var provider ai.ProviderID
+	var modelID ai.ModelID
+	if model != nil {
+		api = model.API
+		provider = model.Provider
+		modelID = model.ID
+	}
 	return &Emitter{
-		yield:   yield,
-		req:     req,
+		sink:    sink,
+		model:   model,
 		started: now,
 		partial: &ai.AssistantMessage{
-			API:           req.Model.API,
-			Provider:      req.Model.Provider,
-			Model:         req.Model.ID,
-			ThinkingLevel: req.Thinking,
-			At:            now,
+			API:        api,
+			Provider:   provider,
+			Model:      modelID,
+			StopReason: ai.StopReasonPending,
+			Timestamp:  now,
 		},
 		tools: make(map[int]*toolCallBuffer),
 	}
 }
 
-func (e *Emitter) emit(ev ai.StreamEvent) bool {
+func (e *Emitter) emit(ev ai.AssistantMessageEvent) bool {
 	if e.stopped {
 		return false
 	}
-	if !e.yield(ev, nil) {
+	if !e.sink.Send(ev) {
 		e.stopped = true
 		return false
 	}
@@ -101,16 +111,16 @@ func (e *Emitter) closeActiveTextOrThinking() bool {
 	switch e.activeKind {
 	case kindText:
 		content := e.textBuf.String()
-		e.partial.Content = append(e.partial.Content, ai.TextBlock{Text: content})
+		e.partial.Content = append(e.partial.Content, ai.TextContent{Text: content})
 		e.activeKind = kindNone
 		e.textBuf.Reset()
 		return e.emit(ai.TextEndEvent{Index: e.activeIdx, Content: content})
 	case kindThinking:
 		content := e.thinkBuf.String()
-		e.partial.Content = append(e.partial.Content, ai.ThinkingBlock{
-			Thinking:          content,
-			ThinkingSignature: e.thinkSig,
-			Redacted:          e.redacted,
+		e.partial.Content = append(e.partial.Content, ai.ThinkingContent{
+			Thinking:  content,
+			Signature: e.thinkSig,
+			Redacted:  e.redacted,
 		})
 		e.activeKind = kindNone
 		e.thinkBuf.Reset()
@@ -219,7 +229,7 @@ func (e *Emitter) AddToolCall(id, name string, args json.RawMessage, thoughtSig 
 	if !e.emit(ai.ToolCallDeltaEvent{Index: blockIdx, Delta: rawArgs}) {
 		return false
 	}
-	blk := buildToolCallBlock(id, name, rawArgs, thoughtSig)
+	blk := buildToolCall(id, name, rawArgs, thoughtSig)
 	e.partial.Content = append(e.partial.Content, blk)
 	return e.emit(ai.ToolCallEndEvent{Index: blockIdx, ToolCall: blk})
 }
@@ -231,7 +241,7 @@ func (e *Emitter) closeToolCalls() bool {
 			continue
 		}
 		tb.closed = true
-		blk := buildToolCallBlock(tb.id, tb.name, tb.args.String(), tb.sig)
+		blk := buildToolCall(tb.id, tb.name, tb.args.String(), tb.sig)
 		e.partial.Content = append(e.partial.Content, blk)
 		if !e.emit(ai.ToolCallEndEvent{Index: tb.blockIdx, ToolCall: blk}) {
 			return false
@@ -240,12 +250,12 @@ func (e *Emitter) closeToolCalls() bool {
 	return true
 }
 
-func buildToolCallBlock(id, name, rawArgs, thoughtSig string) ai.ToolCallBlock {
+func buildToolCall(id, name, rawArgs, thoughtSig string) ai.ToolCall {
 	trimmed := strings.TrimSpace(rawArgs)
 	if trimmed == "" {
 		trimmed = "{}"
 	}
-	blk := ai.ToolCallBlock{
+	blk := ai.ToolCall{
 		ID:               id,
 		Name:             name,
 		Arguments:        json.RawMessage(trimmed),
@@ -263,8 +273,8 @@ func (e *Emitter) HasToolCalls() bool {
 	if len(e.toolOrder) > 0 {
 		return true
 	}
-	for _, b := range e.partial.Content {
-		if _, ok := b.(ai.ToolCallBlock); ok {
+	for _, c := range e.partial.Content {
+		if _, ok := c.(ai.ToolCall); ok {
 			return true
 		}
 	}
@@ -281,38 +291,57 @@ func (e *Emitter) Done(reason ai.StopReason, rawReason string, usage ai.Usage) {
 	}
 	e.partial.StopReason = reason
 	e.partial.RawStopReason = rawReason
-	e.partial.Usage = usage.WithCost(e.req.Model.Pricing)
-	e.partial.Duration = ai.Millis(time.Since(e.started))
-	e.emit(ai.StreamDoneEvent{Message: e.partial})
+	if e.model != nil {
+		e.partial.Usage = usage.WithCost(e.model.Cost)
+	} else {
+		e.partial.Usage = usage
+	}
+	e.partial.Duration = time.Since(e.started)
+	e.sink.Done(e.partial)
+	e.stopped = true
 }
 
-// Fail 关闭已产出块并按契约发送 StreamErrorEvent 后返回错误。
+// StatusTracker 返回绑定本次流调用的 HTTP 状态码追踪器。
+func (e *Emitter) StatusTracker() *StatusTracker {
+	return &e.statusTracker
+}
+
+// Fail 关闭已产出块并按契约发送 StreamErrorEvent，同时将错误归一化为 *ai.ModelsError。
 func (e *Emitter) Fail(ctx context.Context, err error, usage ai.Usage) {
 	if e.stopped {
 		return
 	}
 	_ = e.closeActiveTextOrThinking()
 	_ = e.closeToolCalls()
-	if ctx.Err() != nil {
-		e.partial.StopReason = ai.StopAborted
+	if ctx != nil && ctx.Err() != nil {
+		e.partial.StopReason = ai.StopReasonAborted
 	} else {
-		e.partial.StopReason = ai.StopError
+		e.partial.StopReason = ai.StopReasonError
 	}
-	e.partial.ErrorMessage = err.Error()
-	e.partial.Usage = usage.WithCost(e.req.Model.Pricing)
-	e.partial.Duration = ai.Millis(time.Since(e.started))
-	if e.yield(ai.StreamErrorEvent{Partial: e.partial}, nil) {
-		e.yield(nil, err)
+	wrapped := WrapError(ctx, err, e.statusTracker.Code())
+	if wrapped != nil {
+		e.partial.ErrorMessage = wrapped.Error()
+		e.partial.Diagnostics = append(e.partial.Diagnostics, ai.Diagnostic{
+			Code:    string(wrapped.Code),
+			Message: wrapped.Error(),
+		})
 	}
+	if e.model != nil {
+		e.partial.Usage = usage.WithCost(e.model.Cost)
+	} else {
+		e.partial.Usage = usage
+	}
+	e.partial.Duration = time.Since(e.started)
+	e.sink.Fail(e.partial, wrapped)
 	e.stopped = true
 }
 
-// JoinTextBlocks 拼接内容块列表中的所有文本块。
-func JoinTextBlocks(blocks []ai.Block) string {
+// JoinTextContents 拼接内容块列表中的所有文本块。
+func JoinTextContents(contents []ai.Content) string {
 	var b strings.Builder
-	for _, blk := range blocks {
-		if tb, ok := blk.(ai.TextBlock); ok {
-			b.WriteString(tb.Text)
+	for _, c := range contents {
+		if tc, ok := c.(ai.TextContent); ok {
+			b.WriteString(tc.Text)
 		}
 	}
 	return b.String()

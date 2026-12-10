@@ -1,32 +1,45 @@
 package ai_test
 
 import (
-	"context"
 	"errors"
-	"iter"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-type stubProvider func(ctx context.Context, req ai.Request) iter.Seq2[ai.StreamEvent, error]
-
-func (f stubProvider) Stream(ctx context.Context, req ai.Request) iter.Seq2[ai.StreamEvent, error] {
-	return f(ctx, req)
+type stubProvider struct {
+	id         ai.ProviderID
+	baseURL    string
+	models     []*ai.Model
+	headers    map[string]string
+	streamFn   func(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream
+	lastOpts   ai.StreamOptions
 }
 
-func TestCompleteReturnsDoneMessage(t *testing.T) {
-	want := &ai.AssistantMessage{Model: "deepseek-chat"}
-	p := stubProvider(func(context.Context, ai.Request) iter.Seq2[ai.StreamEvent, error] {
-		return func(yield func(ai.StreamEvent, error) bool) {
-			if !yield(ai.TextDeltaEvent{Index: 0, Delta: "hi"}, nil) {
-				return
-			}
-			yield(ai.StreamDoneEvent{Message: want}, nil)
-		}
-	})
+func (s *stubProvider) ID() ai.ProviderID           { return s.id }
+func (s *stubProvider) Name() string                { return string(s.id) }
+func (s *stubProvider) BaseURL() string             { return s.baseURL }
+func (s *stubProvider) Headers() map[string]string  { return s.headers }
+func (s *stubProvider) ChatModels() []*ai.Model     { return s.models }
+func (s *stubProvider) Stream(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+	s.lastOpts = opts
+	return s.streamFn(model, ctx, opts)
+}
+func (s *stubProvider) StreamSimple(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+	s.lastOpts = opts
+	return s.streamFn(model, ctx, opts)
+}
 
-	got, err := ai.Complete(context.Background(), p, ai.Request{})
+func TestStreamResultReturnsDoneMessage(t *testing.T) {
+	want := &ai.AssistantMessage{Model: "deepseek-chat", StopReason: ai.StopReasonStop}
+	s, sink := ai.NewAssistantMessageEventStream()
+	go func() {
+		defer sink.Close()
+		sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "hi"})
+		sink.Done(want)
+	}()
+
+	got, err := s.Result()
 	if err != nil {
 		t.Fatalf("期望无错误，实际: %v", err)
 	}
@@ -35,14 +48,14 @@ func TestCompleteReturnsDoneMessage(t *testing.T) {
 	}
 }
 
-func TestCompleteErrorsWhenStreamEndsWithoutDoneMessage(t *testing.T) {
-	p := stubProvider(func(context.Context, ai.Request) iter.Seq2[ai.StreamEvent, error] {
-		return func(yield func(ai.StreamEvent, error) bool) {
-			yield(ai.TextDeltaEvent{Index: 0, Delta: "half"}, nil)
-		}
-	})
+func TestStreamErrorsWhenClosedWithoutDoneMessage(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	go func() {
+		defer sink.Close()
+		sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "half"})
+	}()
 
-	got, err := ai.Complete(context.Background(), p, ai.Request{})
+	got, err := s.Result()
 	if !errors.Is(err, ai.ErrIncompleteStream) {
 		t.Fatalf("缺少 StreamDoneEvent 时应返回 ErrIncompleteStream，实际: %v", err)
 	}
@@ -51,43 +64,148 @@ func TestCompleteErrorsWhenStreamEndsWithoutDoneMessage(t *testing.T) {
 	}
 }
 
-func TestCompletePreservesPartialOnError(t *testing.T) {
-	wantPartial := &ai.AssistantMessage{Model: "deepseek-chat"}
-	wantErr := errors.New("network reset")
+func TestStreamPreservesPartialOnFail(t *testing.T) {
+	wantPartial := &ai.AssistantMessage{Model: "deepseek-chat", StopReason: ai.StopReasonError}
+	wantErr := &ai.ModelsError{Code: ai.ModelsErrorStream, Message: "network reset", Retryable: true}
 
-	cases := []struct {
-		name string
-		seq  func(yield func(ai.StreamEvent, error) bool)
-	}{
-		{
-			name: "StreamErrorEvent 与 err 同次产出",
-			seq: func(yield func(ai.StreamEvent, error) bool) {
-				yield(ai.StreamErrorEvent{Partial: wantPartial}, wantErr)
-			},
+	s, sink := ai.NewAssistantMessageEventStream()
+	go func() {
+		defer sink.Close()
+		sink.Fail(wantPartial, wantErr)
+	}()
+
+	got, err := s.Result()
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v，期望 %v", err, wantErr)
+	}
+	if got != wantPartial {
+		t.Fatalf("partial = %v，期望 %v", got, wantPartial)
+	}
+}
+
+func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
+	p := &stubProvider{
+		id:      "openai",
+		headers: map[string]string{"X-Provider": "1", "X-Drop": "default"},
+		streamFn: func(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+			s, sink := ai.NewAssistantMessageEventStream()
+			sink.Done(&ai.AssistantMessage{Model: model.ID, StopReason: ai.StopReasonStop})
+			return s
 		},
-		{
-			name: "StreamErrorEvent 先于 err 产出",
-			seq: func(yield func(ai.StreamEvent, error) bool) {
-				if !yield(ai.StreamErrorEvent{Partial: wantPartial}, nil) {
-					return
-				}
-				yield(nil, wantErr)
-			},
+	}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+
+	mdl := &ai.Model{
+		BaseModel: ai.BaseModel{
+			ID:       "gpt-5",
+			Provider: "openai",
+		},
+		MaxTokens: 4096,
+		Reasoning: true,
+		ThinkingLevelMap: map[ai.ThinkingLevel]*string{
+			ai.ThinkingXHigh: nil, // 明确不支持
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := stubProvider(func(context.Context, ai.Request) iter.Seq2[ai.StreamEvent, error] {
-				return tc.seq
-			})
-			got, err := ai.Complete(context.Background(), p, ai.Request{})
-			if !errors.Is(err, wantErr) {
-				t.Fatalf("err = %v，期望 %v", err, wantErr)
-			}
-			if got != wantPartial {
-				t.Fatalf("partial = %v，期望 %v", got, wantPartial)
-			}
-		})
+	s := models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
+		ThinkingLevel: ai.ThinkingXHigh,
+		Headers: map[string]*string{
+			"X-Drop": nil,
+		},
+	})
+	if _, err := s.Result(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.lastOpts.MaxTokens != 4096 {
+		t.Errorf("MaxTokens = %d, want 4096", p.lastOpts.MaxTokens)
+	}
+	if p.lastOpts.ThinkingLevel != ai.ThinkingHigh {
+		t.Errorf("ThinkingLevel = %q, want high (clamped down from unsupported xhigh)", p.lastOpts.ThinkingLevel)
+	}
+	if ptr, exists := p.lastOpts.Headers["X-Drop"]; !exists || ptr != nil {
+		t.Errorf("X-Drop should preserve nil tombstone in opts.Headers, got exists=%v ptr=%v", exists, ptr)
+	}
+	if v := p.lastOpts.Headers["X-Provider"]; v == nil || *v != "1" {
+		t.Errorf("X-Provider header missing or wrong: %v", v)
+	}
+}
+
+func TestModelsProviderBaseURLFallback(t *testing.T) {
+	var gotBaseURL string
+	p := &stubProvider{
+		id:      "openai",
+		baseURL: "https://provider.example.com/v1",
+		streamFn: func(model *ai.Model, _ ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
+			gotBaseURL = model.BaseURL
+			s, sink := ai.NewAssistantMessageEventStream()
+			sink.Done(&ai.AssistantMessage{Model: model.ID, StopReason: ai.StopReasonStop})
+			return s
+		},
+	}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+	mdl := &ai.Model{BaseModel: ai.BaseModel{ID: "gpt-5", Provider: "openai"}}
+	if _, err := models.Stream(mdl, ai.RequestContext{}, ai.StreamOptions{}).Result(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotBaseURL != "https://provider.example.com/v1" {
+		t.Fatalf("BaseURL = %q, want provider fallback", gotBaseURL)
+	}
+}
+
+func TestModelsStreamClearsThinkingAndMapsLevels(t *testing.T) {
+	var gotThinking ai.ThinkingLevel
+	p := &stubProvider{
+		id: "custom",
+		streamFn: func(model *ai.Model, ctx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+			gotThinking = opts.ThinkingLevel
+			s, sink := ai.NewAssistantMessageEventStream()
+			sink.Done(&ai.AssistantMessage{Model: model.ID, StopReason: ai.StopReasonStop})
+			return s
+		},
+	}
+	models := ai.NewModels(ai.ModelsOptions{
+		Providers: []ai.Provider{p},
+	})
+	mdl := &ai.Model{
+		BaseModel: ai.BaseModel{ID: "gpt-5", Provider: "custom", API: ai.APIOpenAICompletions},
+		MaxTokens: 2048,
+		Reasoning: true,
+	}
+
+	if _, err := models.Stream(mdl, ai.RequestContext{}, ai.StreamOptions{ThinkingLevel: ai.ThinkingHigh}).Result(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotThinking != "" {
+		t.Errorf("Models.Stream should not consume ThinkingLevel, got %q", gotThinking)
+	}
+
+	mapped := "medium"
+	mdl.ThinkingLevelMap = map[ai.ThinkingLevel]*string{ai.ThinkingHigh: &mapped}
+	if _, err := models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
+		ThinkingLevel: ai.ThinkingHigh,
+		MaxTokens:     99999,
+	}).Result(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotThinking != ai.ThinkingMedium {
+		t.Errorf("Models.StreamSimple mapped ThinkingLevel = %q, want medium", gotThinking)
+	}
+	if p.lastOpts.MaxTokens != 2048 {
+		t.Errorf("MaxTokens should clamp to 2048, got %d", p.lastOpts.MaxTokens)
+	}
+}
+
+func TestSystemStateFullText(t *testing.T) {
+	sys := ai.SystemState{
+		Text: "intro",
+		Sections: []ai.PromptSection{
+			{Name: "rules", Text: "follow rules"},
+			{Name: "empty", Text: "   "},
+			{Name: "skills", Text: "use skills"},
+		},
+	}
+	want := "intro\n\nfollow rules\n\nuse skills"
+	if got := sys.FullText(); got != want {
+		t.Fatalf("FullText() = %q, want %q", got, want)
 	}
 }

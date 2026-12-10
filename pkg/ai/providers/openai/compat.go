@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -82,22 +81,18 @@ func (c Compat) Resolve() Compat {
 }
 
 // ResolveCompat 解析并补齐最终生效的 Compat：
-// 1. 优先从 spec.ProviderOptions 解码显式配置；
-// 2. 对未显式指定的字段，按 spec.Provider / spec.BaseURL 做轻量厂商推断；
-// 3. 其余字段由 Compat.Resolve() 补齐 OpenAI 官方默认值。
-func ResolveCompat(spec ai.ModelSpec) (Compat, error) {
+// 按 model.Provider / model.BaseURL 做轻量厂商推断，并由 Compat.Resolve() 补齐 OpenAI 官方默认值。
+func ResolveCompat(model *ai.Model) (Compat, error) {
 	var c Compat
-	if len(spec.ProviderOptions) > 0 && string(spec.ProviderOptions) != "null" {
-		if err := json.Unmarshal(spec.ProviderOptions, &c); err != nil {
-			return Compat{}, err
-		}
+	if model == nil {
+		return c.Resolve(), nil
 	}
-	c = applyVendorDefaults(c, spec)
+	c = applyVendorDefaults(c, model)
 	return c.Resolve(), nil
 }
 
-func applyVendorDefaults(c Compat, spec ai.ModelSpec) Compat {
-	hint := strings.ToLower(spec.Provider + " " + spec.BaseURL)
+func applyVendorDefaults(c Compat, model *ai.Model) Compat {
+	hint := strings.ToLower(string(model.Provider) + " " + model.BaseURL)
 	switch {
 	case strings.Contains(hint, "deepseek"):
 		if c.ThinkingFormat == "" {

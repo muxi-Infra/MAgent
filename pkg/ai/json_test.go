@@ -12,33 +12,34 @@ import (
 
 var at = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-func TestBlocksRoundTrip(t *testing.T) {
-	blocks := ai.Blocks{
-		ai.TextBlock{Text: "你好", TextSignature: "sig-text"},
-		ai.ThinkingBlock{Thinking: "推理", ThinkingSignature: "sig-thinking", Redacted: true},
-		ai.ImageBlock{Data: "aGk=", MIMEType: "image/png"},
-		ai.ToolCallBlock{
+func TestContentsRoundTrip(t *testing.T) {
+	contents := ai.Contents{
+		ai.TextContent{Text: "你好", Signature: "sig-text"},
+		ai.ThinkingContent{Thinking: "推理", Signature: "sig-thinking", Redacted: true},
+		ai.ImageContent{Data: []byte("hi"), MIMEType: "image/png"},
+		ai.ToolCall{
 			ID:               "call_1",
 			Name:             "read_skill",
 			Arguments:        json.RawMessage(`{"name":"x"}`),
 			ArgumentsError:   "invalid json",
+			Namespace:        "core",
 			ThoughtSignature: "sig-thought",
 		},
 	}
-	wantTypes := []ai.BlockType{
-		ai.BlockTypeText,
-		ai.BlockTypeThinking,
-		ai.BlockTypeImage,
-		ai.BlockTypeToolCall,
+	wantTypes := []ai.ContentType{
+		ai.ContentTypeText,
+		ai.ContentTypeThinking,
+		ai.ContentTypeImage,
+		ai.ContentTypeToolCall,
 	}
 
-	data, err := json.Marshal(blocks)
+	data, err := json.Marshal(contents)
 	if err != nil {
 		t.Fatalf("编码内容块失败: %v", err)
 	}
 
 	var typed []struct {
-		Type ai.BlockType `json:"type"`
+		Type ai.ContentType `json:"type"`
 	}
 	if err := json.Unmarshal(data, &typed); err != nil {
 		t.Fatalf("解析 type 判别字段失败: %v", err)
@@ -51,45 +52,45 @@ func TestBlocksRoundTrip(t *testing.T) {
 			t.Errorf("第 %d 个内容块 type = %q，期望 %q", i, typed[i].Type, want)
 		}
 	}
-	if !strings.Contains(string(data), `"type":"tool_call"`) {
-		t.Errorf("工具调用块类型应为 snake_case: %s", data)
+	if !strings.Contains(string(data), `"type":"toolCall"`) {
+		t.Errorf("工具调用块类型应为 camelCase: %s", data)
 	}
 
-	var got ai.Blocks
+	var got ai.Contents
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatalf("解码内容块失败: %v", err)
 	}
-	if !reflect.DeepEqual(got, blocks) {
-		t.Errorf("内容块往返不一致:\n got %#v\nwant %#v", got, blocks)
+	if !reflect.DeepEqual(got, contents) {
+		t.Errorf("内容块往返不一致:\n got %#v\nwant %#v", got, contents)
 	}
 }
 
 func TestMessagesRoundTrip(t *testing.T) {
+	reasoning := 5
 	messages := ai.Messages{
 		&ai.UserMessage{
-			Content: []ai.Block{ai.TextBlock{Text: "hi"}, ai.ImageBlock{Data: "aGk=", MIMEType: "image/png"}},
-			At:      at,
+			Content:   []ai.Content{ai.TextContent{Text: "hi"}, ai.ImageContent{Data: []byte("hi"), MIMEType: "image/png"}},
+			Timestamp: at,
 		},
 		&ai.AssistantMessage{
-			Content: []ai.Block{
-				ai.ThinkingBlock{Thinking: "推理"},
-				ai.TextBlock{Text: "hello"},
-				ai.ToolCallBlock{ID: "call_1", Name: "read_skill", Arguments: json.RawMessage(`{}`)},
+			Content: []ai.Content{
+				ai.ThinkingContent{Thinking: "推理"},
+				ai.TextContent{Text: "hello"},
+				ai.ToolCall{ID: "call_1", Name: "read_skill", Arguments: json.RawMessage(`{}`)},
 			},
 			API:           ai.APIOpenAICompletions,
 			Provider:      "openai-compat",
 			Model:         "deepseek-chat",
 			ResponseModel: "deepseek-chat-0925",
 			ResponseID:    "resp_1",
-			ThinkingLevel: ai.ThinkingMedium,
 			Usage: ai.Usage{
-				Input:       10,
-				Output:      20,
-				CacheRead:   3,
-				CacheWrite:  4,
-				Reasoning:   5,
-				TotalTokens: 37,
-				Cost: ai.CostBreakdown{
+				Input:      10,
+				Output:     20,
+				CacheRead:  3,
+				CacheWrite: 4,
+				Reasoning:  &reasoning,
+				Total:      37,
+				Cost: ai.UsageCost{
 					Input:      0.1,
 					Output:     0.2,
 					CacheRead:  0.01,
@@ -97,19 +98,22 @@ func TestMessagesRoundTrip(t *testing.T) {
 					Total:      0.33,
 				},
 			},
-			StopReason:    ai.StopToolUse,
+			StopReason:    ai.StopReasonToolUse,
 			RawStopReason: "tool_calls",
-			Duration:      ai.Millis(1500 * time.Millisecond),
-			At:            at,
+			Diagnostics: []ai.Diagnostic{
+				{Code: "retry", Message: "retried once", Attempts: 2},
+			},
+			Duration:  1500 * time.Millisecond,
+			Timestamp: at,
 		},
 		&ai.ToolResultMessage{
 			ToolCallID: "call_1",
 			ToolName:   "read_skill",
-			Content:    []ai.Block{ai.TextBlock{Text: "ok"}},
+			Content:    []ai.Content{ai.TextContent{Text: "ok"}},
 			Details:    json.RawMessage(`{"bytes":12}`),
 			IsError:    true,
-			Duration:   ai.Millis(250 * time.Millisecond),
-			At:         at,
+			Duration:   250 * time.Millisecond,
+			Timestamp:  at,
 		},
 	}
 	wantRoles := []ai.Role{ai.RoleUser, ai.RoleAssistant, ai.RoleToolResult}
@@ -122,7 +126,7 @@ func TestMessagesRoundTrip(t *testing.T) {
 	var headers []struct {
 		Role    ai.Role `json:"role"`
 		Content []struct {
-			Type ai.BlockType `json:"type"`
+			Type ai.ContentType `json:"type"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(data, &headers); err != nil {
@@ -141,11 +145,11 @@ func TestMessagesRoundTrip(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(string(data), `"role":"tool_result"`) {
-		t.Errorf("工具结果角色应为 snake_case: %s", data)
+	if !strings.Contains(string(data), `"role":"toolResult"`) {
+		t.Errorf("工具结果角色应为 camelCase: %s", data)
 	}
-	if !strings.Contains(string(data), `"stop_reason":"tool_use"`) {
-		t.Errorf("终止原因应为 snake_case: %s", data)
+	if !strings.Contains(string(data), `"stopReason":"toolUse"`) {
+		t.Errorf("终止原因应为 camelCase: %s", data)
 	}
 
 	var got ai.Messages
@@ -157,27 +161,61 @@ func TestMessagesRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDurationSerializesAsMilliseconds(t *testing.T) {
-	data, err := json.Marshal(&ai.ToolResultMessage{
-		ToolCallID: "call_1",
-		ToolName:   "read_skill",
-		Content:    []ai.Block{ai.TextBlock{Text: "ok"}},
-		Duration:   ai.Millis(1500 * time.Millisecond),
-		At:         at,
-	})
-	if err != nil {
-		t.Fatalf("编码失败: %v", err)
+func TestUnmarshalRejectsDisallowedUserAndToolResultContent(t *testing.T) {
+	if _, err := ai.UnmarshalMessage([]byte(`{"role":"user","content":[{"type":"thinking","thinking":"x"}]}`)); err == nil {
+		t.Error("UserMessage 包含 thinking 块时 UnmarshalJSON 应当报错")
 	}
-	if !strings.Contains(string(data), `"duration_ms":1500`) {
-		t.Errorf("耗时未按毫秒序列化: %s", data)
+	if _, err := ai.UnmarshalMessage([]byte(`{"role":"toolResult","toolCallId":"1","toolName":"t","content":[{"type":"toolCall","id":"1","name":"t","arguments":{}}]}`)); err == nil {
+		t.Error("ToolResultMessage 包含 toolCall 块时 UnmarshalJSON 应当报错")
 	}
 
-	got, err := ai.UnmarshalMessage(data)
-	if err != nil {
-		t.Fatalf("解码失败: %v", err)
+	var u ai.UserMessage
+	if err := json.Unmarshal([]byte(`{"role":"user","content":[{"type":"thinking","thinking":"x"}]}`), &u); err == nil {
+		t.Error("直接反序列化 UserMessage 包含 thinking 块时应当报错")
 	}
-	if got.(*ai.ToolResultMessage).Duration != ai.Millis(1500*time.Millisecond) {
-		t.Errorf("耗时往返不一致: %v", got.(*ai.ToolResultMessage).Duration)
+	var tr ai.ToolResultMessage
+	if err := json.Unmarshal([]byte(`{"role":"toolResult","toolCallId":"1","toolName":"t","content":[{"type":"text","text":"ok"}]}`), &tr); err != nil {
+		t.Fatalf("直接反序列化合法 ToolResultMessage 失败: %v", err)
+	}
+	if len(tr.Content) != 1 || tr.Content[0].Type() != ai.ContentTypeText {
+		t.Fatalf("直接反序列化 ToolResultMessage 内容不匹配: %#v", tr.Content)
+	}
+}
+
+func TestNormalizeContextFiltersDisallowedContents(t *testing.T) {
+	sys := ai.SystemState{
+		Text:     "sys",
+		Sections: []ai.PromptSection{{Name: "base", Text: "b"}},
+		Tools:    []ai.Tool{{Name: "read"}},
+	}
+	msgs := []ai.Message{
+		&ai.UserMessage{
+			Content: []ai.Content{
+				ai.TextContent{Text: "hi"},
+				ai.ThinkingContent{Thinking: "should-strip"},
+			},
+		},
+		&ai.ToolResultMessage{
+			ToolCallID: "c1",
+			ToolName:   "read",
+			Content: []ai.Content{
+				ai.TextContent{Text: "ok"},
+				ai.ToolCall{ID: "c2", Name: "x"},
+			},
+		},
+	}
+
+	got := ai.NormalizeContext(sys, msgs)
+	if len(got.Messages) != 2 {
+		t.Fatalf("Messages len = %d, want 2", len(got.Messages))
+	}
+	u := got.Messages[0].(*ai.UserMessage)
+	if len(u.Content) != 1 || u.Content[0].Type() != ai.ContentTypeText {
+		t.Fatalf("UserMessage content not normalized: %#v", u.Content)
+	}
+	tr := got.Messages[1].(*ai.ToolResultMessage)
+	if len(tr.Content) != 1 || tr.Content[0].Type() != ai.ContentTypeText {
+		t.Fatalf("ToolResultMessage content not normalized: %#v", tr.Content)
 	}
 }
 
@@ -195,27 +233,27 @@ func TestUnmarshalMessageDispatchesByRole(t *testing.T) {
 	if !ok {
 		t.Fatalf("解码结果类型 = %T，期望 *ai.UserMessage", got)
 	}
-	if len(user.Content) != 1 || user.Content[0].BlockType() != ai.BlockTypeText {
+	if len(user.Content) != 1 || user.Content[0].Type() != ai.ContentTypeText {
 		t.Errorf("内容块不符合预期: %#v", user.Content)
 	}
 
 	if _, err := ai.UnmarshalMessage([]byte(`{"role":"system","content":[]}`)); err == nil {
 		t.Error("未知消息角色应当报错")
 	}
-	if _, err := ai.UnmarshalBlock([]byte(`{"type":"audio"}`)); err == nil {
+	if _, err := ai.UnmarshalContent([]byte(`{"type":"audio"}`)); err == nil {
 		t.Error("未知内容块类型应当报错")
 	}
 }
 
-func TestToolCallBlockMarshalHandlesEmptyAndInvalidArguments(t *testing.T) {
+func TestToolCallMarshalHandlesEmptyAndInvalidArguments(t *testing.T) {
 	cases := []struct {
 		name         string
-		block        ai.ToolCallBlock
+		block        ai.ToolCall
 		wantErrField string
 	}{
 		{
 			name: "空切片参数应安全序列化",
-			block: ai.ToolCallBlock{
+			block: ai.ToolCall{
 				ID:        "call_empty",
 				Name:      "read_skill",
 				Arguments: json.RawMessage{},
@@ -223,7 +261,7 @@ func TestToolCallBlockMarshalHandlesEmptyAndInvalidArguments(t *testing.T) {
 		},
 		{
 			name: "非法JSON且无诊断信息时应兜底序列化并补全错误",
-			block: ai.ToolCallBlock{
+			block: ai.ToolCall{
 				ID:        "call_bad",
 				Name:      "read_skill",
 				Arguments: json.RawMessage(`{"city":"bei`),
@@ -232,7 +270,7 @@ func TestToolCallBlockMarshalHandlesEmptyAndInvalidArguments(t *testing.T) {
 		},
 		{
 			name: "非法JSON且已有诊断信息时应保留原诊断信息",
-			block: ai.ToolCallBlock{
+			block: ai.ToolCall{
 				ID:             "call_bad_with_err",
 				Name:           "read_skill",
 				Arguments:      json.RawMessage(`{bad`),
@@ -244,18 +282,18 @@ func TestToolCallBlockMarshalHandlesEmptyAndInvalidArguments(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			data, err := ai.MarshalBlock(tc.block)
+			data, err := ai.MarshalContent(tc.block)
 			if err != nil {
 				t.Fatalf("序列化失败: %v", err)
 			}
 
-			got, err := ai.UnmarshalBlock(data)
+			got, err := ai.UnmarshalContent(data)
 			if err != nil {
 				t.Fatalf("反序列化失败: %v", err)
 			}
-			call, ok := got.(ai.ToolCallBlock)
+			call, ok := got.(ai.ToolCall)
 			if !ok {
-				t.Fatalf("解码类型 = %T，期望 ai.ToolCallBlock", got)
+				t.Fatalf("解码类型 = %T，期望 ai.ToolCall", got)
 			}
 			if call.Arguments != nil {
 				t.Errorf("兜底后 Arguments 应为 nil，实际 %q", call.Arguments)
@@ -276,20 +314,20 @@ func TestMarshalMessageByValueIncludesRole(t *testing.T) {
 		{
 			name: "UserMessage 值序列化应携带 role",
 			value: ai.UserMessage{
-				Content: []ai.Block{ai.TextBlock{Text: "hi"}},
-				At:      at,
+				Content:   []ai.Content{ai.TextContent{Text: "hi"}},
+				Timestamp: at,
 			},
 			wantRole: ai.RoleUser,
 		},
 		{
 			name: "AssistantMessage 值序列化应携带 role",
 			value: ai.AssistantMessage{
-				Content:    []ai.Block{ai.TextBlock{Text: "hello"}},
+				Content:    []ai.Content{ai.TextContent{Text: "hello"}},
 				API:        ai.APIOpenAICompletions,
 				Provider:   "openai-compat",
 				Model:      "deepseek-chat",
-				StopReason: ai.StopNormal,
-				At:         at,
+				StopReason: ai.StopReasonStop,
+				Timestamp:  at,
 			},
 			wantRole: ai.RoleAssistant,
 		},
@@ -298,8 +336,8 @@ func TestMarshalMessageByValueIncludesRole(t *testing.T) {
 			value: ai.ToolResultMessage{
 				ToolCallID: "call_1",
 				ToolName:   "read_skill",
-				Content:    []ai.Block{ai.TextBlock{Text: "ok"}},
-				At:         at,
+				Content:    []ai.Content{ai.TextContent{Text: "ok"}},
+				Timestamp:  at,
 			},
 			wantRole: ai.RoleToolResult,
 		},

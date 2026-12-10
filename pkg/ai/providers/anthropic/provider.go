@@ -2,9 +2,9 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"net/http"
 	"strings"
 
@@ -14,199 +14,222 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/internal/streamutil"
 )
 
-// Option 配置 Anthropic Provider 实例。
-type Option func(*Provider)
+// Option 配置 Anthropic Provider / Translator 实例。
+type Option func(*Translator)
 
 // WithHTTPClient 注入自定义 HTTP 客户端，用于复用连接池、代理或测试注入。
 func WithHTTPClient(client *http.Client) Option {
-	return func(p *Provider) {
-		p.httpClient = client
+	return func(t *Translator) {
+		t.httpClient = client
 	}
 }
 
-// Provider 实现 Anthropic Messages 协议的 ai.Provider。
-// 实例无状态，凭据与 BaseURL 在每次 Stream 调用时按 ai.Request 动态生效。
-type Provider struct {
+// Translator 实现 Anthropic Messages 协议的 ai.Translator。
+type Translator struct {
 	httpClient *http.Client
+}
+
+// NewTranslator 创建 Anthropic Messages 协议转换器。
+func NewTranslator(opts ...Option) *Translator {
+	t := &Translator{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
+		}
+	}
+	return t
+}
+
+// Stream 执行 Anthropic Messages 协议流式调用。
+func (t *Translator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+	return streamutil.RunStream(model, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
+		t.runStream(ctx, emitter, model, reqCtx, opts)
+	})
+}
+
+// Provider 实现 Anthropic 供应商的 ai.Provider，内部按 model.API 路由到 Translator。
+type Provider struct {
+	*streamutil.TranslatorProvider
 }
 
 // New 创建 Anthropic Provider 实例。
 func New(opts ...Option) *Provider {
-	p := &Provider{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(p)
-		}
+	return &Provider{
+		TranslatorProvider: streamutil.NewSingleAPIProvider("anthropic", "Anthropic", ai.APIAnthropicMessages, NewTranslator(opts...)),
 	}
-	return p
 }
 
-// Stream 执行 Anthropic Messages 流式调用，并将响应事件统一为 ai.StreamEvent。
-func (p *Provider) Stream(ctx context.Context, req ai.Request) iter.Seq2[ai.StreamEvent, error] {
-	return func(yield func(ai.StreamEvent, error) bool) {
-		emitter := streamutil.NewEmitter(req, yield)
+func (t *Translator) runStream(ctx context.Context, emitter *streamutil.Emitter, model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) {
+	if model.API != "" && model.API != ai.APIAnthropicMessages {
+		emitter.Fail(ctx, &ai.ModelsError{
+			Code:    ai.ModelsErrorValidation,
+			Message: fmt.Sprintf("anthropic: unsupported API %q", model.API),
+		}, ai.Usage{})
+		return
+	}
 
-		if req.Model.API != "" && req.Model.API != ai.APIAnthropicMessages {
-			emitter.Fail(ctx, fmt.Errorf("anthropic: unsupported APIKind %q", req.Model.API), ai.Usage{})
-			return
-		}
+	reqOpts, err := t.buildRequestOptions(model, opts, emitter.StatusTracker())
+	if err != nil {
+		emitter.Fail(ctx, err, ai.Usage{})
+		return
+	}
 
-		params, err := buildMessageParams(req)
-		if err != nil {
-			emitter.Fail(ctx, err, ai.Usage{})
-			return
-		}
+	params, err := buildMessageParams(model, reqCtx, opts)
+	if err != nil {
+		emitter.Fail(ctx, err, ai.Usage{})
+		return
+	}
 
-		client := sdk.NewClient(p.buildRequestOptions(req)...)
-		stream := client.Messages.NewStreaming(ctx, params)
-		defer func() { _ = stream.Close() }()
+	client := sdk.NewClient(reqOpts...)
+	stream := client.Messages.NewStreaming(ctx, params)
+	defer func() { _ = stream.Close() }()
 
-		var (
-			usage   ai.Usage
-			rawStop string
-		)
+	var (
+		usage   ai.Usage
+		rawStop string
+	)
 
-		for stream.Next() {
-			ev := stream.Current()
-			switch ev.Type {
-			case "message_start":
-				emitter.SetMeta(ev.Message.ID, string(ev.Message.Model))
-				usage.Input = int(ev.Message.Usage.InputTokens)
-				usage.CacheRead = int(ev.Message.Usage.CacheReadInputTokens)
-				usage.CacheWrite = int(ev.Message.Usage.CacheCreationInputTokens)
-				if !emitter.EnsureStarted() {
+	for stream.Next() {
+		ev := stream.Current()
+		switch ev.Type {
+		case "message_start":
+			emitter.SetMeta(ev.Message.ID, string(ev.Message.Model))
+			usage.Input = int(ev.Message.Usage.InputTokens)
+			usage.CacheRead = int(ev.Message.Usage.CacheReadInputTokens)
+			usage.CacheWrite = int(ev.Message.Usage.CacheCreationInputTokens)
+			if !emitter.EnsureStarted() {
+				return
+			}
+
+		case "content_block_start":
+			idx := int(ev.Index)
+			switch ev.ContentBlock.Type {
+			case "thinking":
+				if !emitter.AppendThinking("", ev.ContentBlock.Signature, false) {
 					return
 				}
-
-			case "content_block_start":
-				idx := int(ev.Index)
-				switch ev.ContentBlock.Type {
-				case "thinking":
-					if !emitter.AppendThinking("", ev.ContentBlock.Signature, false) {
-						return
-					}
-				case "redacted_thinking":
-					if !emitter.AppendThinking(ev.ContentBlock.Data, "", true) {
-						return
-					}
-				case "tool_use":
-					if !emitter.AppendToolCall(idx, ev.ContentBlock.ID, ev.ContentBlock.Name, "", "") {
-						return
-					}
+			case "redacted_thinking":
+				if !emitter.AppendThinking("", ev.ContentBlock.Data, true) {
+					return
 				}
-
-			case "content_block_delta":
-				idx := int(ev.Index)
-				switch ev.Delta.Type {
-				case "text_delta":
-					if !emitter.AppendText(ev.Delta.Text) {
-						return
-					}
-				case "thinking_delta":
-					if !emitter.AppendThinking(ev.Delta.Thinking, "", false) {
-						return
-					}
-				case "signature_delta":
-					if !emitter.AppendThinking("", ev.Delta.Signature, false) {
-						return
-					}
-				case "input_json_delta":
-					if !emitter.AppendToolCall(idx, "", "", ev.Delta.PartialJSON, "") {
-						return
-					}
-				}
-
-			case "message_delta":
-				if ev.Delta.StopReason != "" {
-					rawStop = string(ev.Delta.StopReason)
-				}
-				if ev.Usage.OutputTokens > 0 {
-					usage.Output = int(ev.Usage.OutputTokens)
-				}
-				if ev.Usage.InputTokens > 0 {
-					usage.Input = int(ev.Usage.InputTokens)
-				}
-				if ev.Usage.CacheReadInputTokens > 0 {
-					usage.CacheRead = int(ev.Usage.CacheReadInputTokens)
-				}
-				if ev.Usage.CacheCreationInputTokens > 0 {
-					usage.CacheWrite = int(ev.Usage.CacheCreationInputTokens)
+			case "tool_use":
+				if !emitter.AppendToolCall(idx, ev.ContentBlock.ID, ev.ContentBlock.Name, "", "") {
+					return
 				}
 			}
-		}
 
-		if err := stream.Err(); err != nil {
-			emitter.Fail(ctx, err, usage)
-			return
-		}
-		if ctx.Err() != nil {
-			emitter.Fail(ctx, ctx.Err(), usage)
-			return
-		}
+		case "content_block_delta":
+			idx := int(ev.Index)
+			switch ev.Delta.Type {
+			case "text_delta":
+				if !emitter.AppendText(ev.Delta.Text) {
+					return
+				}
+			case "thinking_delta":
+				if !emitter.AppendThinking(ev.Delta.Thinking, "", false) {
+					return
+				}
+			case "signature_delta":
+				if !emitter.AppendThinking("", ev.Delta.Signature, false) {
+					return
+				}
+			case "input_json_delta":
+				if !emitter.AppendToolCall(idx, "", "", ev.Delta.PartialJSON, "") {
+					return
+				}
+			}
 
-		emitter.Done(mapStopReason(rawStop, emitter.HasToolCalls()), rawStop, usage)
+		case "message_delta":
+			if ev.Delta.StopReason != "" {
+				rawStop = string(ev.Delta.StopReason)
+			}
+			if ev.Usage.OutputTokens > 0 {
+				usage.Output = int(ev.Usage.OutputTokens)
+			}
+			if ev.Usage.InputTokens > 0 {
+				usage.Input = int(ev.Usage.InputTokens)
+			}
+			if ev.Usage.CacheReadInputTokens > 0 {
+				usage.CacheRead = int(ev.Usage.CacheReadInputTokens)
+			}
+			if ev.Usage.CacheCreationInputTokens > 0 {
+				usage.CacheWrite = int(ev.Usage.CacheCreationInputTokens)
+			}
+		}
 	}
+
+	if err := stream.Err(); err != nil {
+		emitter.Fail(ctx, err, usage)
+		return
+	}
+	if ctx.Err() != nil {
+		emitter.Fail(ctx, ctx.Err(), usage)
+		return
+	}
+
+	emitter.Done(mapStopReason(rawStop, emitter.HasToolCalls()), rawStop, usage)
 }
 
-func (p *Provider) buildRequestOptions(req ai.Request) []option.RequestOption {
-	var opts []option.RequestOption
-	if p.httpClient != nil {
-		opts = append(opts, option.WithHTTPClient(p.httpClient))
+func (t *Translator) buildRequestOptions(model *ai.Model, opts ai.StreamOptions, tracker *streamutil.StatusTracker) ([]option.RequestOption, error) {
+	resolved, err := streamutil.ResolveCommonOptions(t.httpClient, model, opts, tracker, "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")
+	if err != nil {
+		return nil, err
 	}
-	if req.APIKey != "" {
-		opts = append(opts, option.WithAPIKey(req.APIKey))
+	var reqOpts []option.RequestOption
+	if resolved.HTTPClient != nil {
+		reqOpts = append(reqOpts, option.WithHTTPClient(resolved.HTTPClient))
 	}
-	if req.Model.BaseURL != "" {
-		opts = append(opts, option.WithBaseURL(strings.TrimRight(req.Model.BaseURL, "/")))
+	if resolved.APIKey != "" {
+		reqOpts = append(reqOpts, option.WithAPIKey(resolved.APIKey))
 	}
-	for k, v := range req.Model.Headers {
-		opts = append(opts, option.WithHeader(k, v))
+	if resolved.BaseURL != "" {
+		reqOpts = append(reqOpts, option.WithBaseURL(strings.TrimRight(resolved.BaseURL, "/")))
 	}
-	for k, v := range req.Headers {
-		opts = append(opts, option.WithHeader(k, v))
+	for k, v := range resolved.Headers {
+		reqOpts = append(reqOpts, option.WithHeader(k, v))
 	}
-	for k, v := range req.SamplingParams {
-		opts = append(opts, option.WithJSONSet(k, v))
+	for k, v := range resolved.SamplingParams {
+		reqOpts = append(reqOpts, option.WithJSONSet(k, v))
 	}
-	return opts
+	return reqOpts, nil
 }
 
-func buildMessageParams(req ai.Request) (sdk.MessageNewParams, error) {
+func buildMessageParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) (sdk.MessageNewParams, error) {
 	maxTokens := int64(4096)
-	if req.Model.MaxTokens > 0 {
-		maxTokens = int64(req.Model.MaxTokens)
+	if model.MaxTokens > 0 {
+		maxTokens = int64(model.MaxTokens)
 	}
-	if req.MaxTokens != nil {
-		maxTokens = int64(*req.MaxTokens)
+	if opts.MaxTokens > 0 {
+		maxTokens = int64(opts.MaxTokens)
 	}
 
-	msgs, err := convertMessages(req.Messages)
+	msgs, err := convertMessages(reqCtx.Messages)
 	if err != nil {
 		return sdk.MessageNewParams{}, err
 	}
 
 	params := sdk.MessageNewParams{
-		Model:     sdk.Model(req.Model.ID),
+		Model:     sdk.Model(model.ID),
 		MaxTokens: maxTokens,
 		Messages:  msgs,
 	}
 
-	if req.System != "" {
-		sysBlock := sdk.TextBlockParam{Text: req.System}
-		if req.CacheRetention != "" && req.CacheRetention != ai.CacheRetentionNone {
+	if sysText := reqCtx.System.FullText(); sysText != "" {
+		sysBlock := sdk.TextBlockParam{Text: sysText}
+		if opts.CacheRetention != "" && opts.CacheRetention != ai.CacheRetentionNone {
 			sysBlock.CacheControl = sdk.NewCacheControlEphemeralParam()
 		}
 		params.System = []sdk.TextBlockParam{sysBlock}
 	}
 
-	if req.Temperature != nil {
-		params.Temperature = sdk.Float(*req.Temperature)
+	if opts.Temperature != nil {
+		params.Temperature = sdk.Float(*opts.Temperature)
 	}
 
-	if budget := thinkingBudget(req.Thinking); budget > 0 {
+	if budget := streamutil.ThinkingBudget(opts.ThinkingLevel, opts.ThinkingBudgets); budget > 0 {
 		// Anthropic 要求 max_tokens > budget_tokens
 		if params.MaxTokens <= budget {
-			if req.MaxTokens == nil {
+			if opts.MaxTokens <= 0 {
 				params.MaxTokens = budget + 4096
 			} else if params.MaxTokens > 1024 {
 				budget = params.MaxTokens - 1024
@@ -215,15 +238,15 @@ func buildMessageParams(req ai.Request) (sdk.MessageNewParams, error) {
 		params.Thinking = sdk.ThinkingConfigParamOfEnabled(budget)
 	}
 
-	if len(req.Tools) > 0 {
-		tools := make([]sdk.ToolUnionParam, 0, len(req.Tools))
-		for _, t := range req.Tools {
+	if len(reqCtx.System.Tools) > 0 {
+		tools := make([]sdk.ToolUnionParam, 0, len(reqCtx.System.Tools))
+		for _, t := range reqCtx.System.Tools {
 			var schema sdk.ToolInputSchemaParam
-			if len(t.Parameters) > 0 {
-				var raw map[string]any
-				if err := json.Unmarshal(t.Parameters, &raw); err != nil {
-					return sdk.MessageNewParams{}, fmt.Errorf("anthropic: invalid tool schema for %q: %w", t.Name, err)
-				}
+			raw, err := streamutil.DecodeToolSchema("anthropic", t)
+			if err != nil {
+				return sdk.MessageNewParams{}, err
+			}
+			if raw != nil {
 				schema.Properties = raw["properties"]
 				if reqFields, ok := raw["required"].([]any); ok {
 					for _, rf := range reqFields {
@@ -246,13 +269,6 @@ func buildMessageParams(req ai.Request) (sdk.MessageNewParams, error) {
 			tools = append(tools, sdk.ToolUnionParam{OfTool: &tp})
 		}
 		params.Tools = tools
-
-		switch req.ToolChoice {
-		case ai.ToolChoiceAuto:
-			params.ToolChoice = sdk.ToolChoiceUnionParam{OfAuto: &sdk.ToolChoiceAutoParam{}}
-		case ai.ToolChoiceNone:
-			params.ToolChoice = sdk.ToolChoiceUnionParam{OfNone: &sdk.ToolChoiceNoneParam{}}
-		}
 	}
 
 	return params, nil
@@ -263,107 +279,95 @@ func convertMessages(msgs []ai.Message) ([]sdk.MessageParam, error) {
 	for i := 0; i < len(msgs); i++ {
 		switch m := msgs[i].(type) {
 		case *ai.UserMessage:
-			blocks := convertUserBlocks(m.Content)
+			blocks := convertUserContents(m.Content)
 			if len(blocks) > 0 {
 				out = append(out, sdk.NewUserMessage(blocks...))
 			}
 
 		case *ai.AssistantMessage:
-			blocks := convertAssistantBlocks(m.Content)
+			blocks := convertAssistantContents(m.Content)
 			if len(blocks) > 0 {
 				out = append(out, sdk.NewAssistantMessage(blocks...))
 			}
 
 		case *ai.ToolResultMessage:
-			// Anthropic 要求 user/assistant 交替出现，连续的 tool_result 合并进同一条 user 消息。
+			// Anthropic 要求 user/assistant 交替出现，连续的 toolResult 合并进同一条 user 消息。
 			var blocks []sdk.ContentBlockParamUnion
 			for i < len(msgs) {
 				tr, ok := msgs[i].(*ai.ToolResultMessage)
 				if !ok {
 					break
 				}
-				blocks = append(blocks, sdk.NewToolResultBlock(tr.ToolCallID, streamutil.JoinTextBlocks(tr.Content), tr.IsError))
+				blocks = append(blocks, sdk.NewToolResultBlock(tr.ToolCallID, streamutil.JoinTextContents(tr.Content), tr.IsError))
 				i++
 			}
 			i--
 			out = append(out, sdk.NewUserMessage(blocks...))
 
 		default:
-			return nil, fmt.Errorf("anthropic: unsupported message type %T", msgs[i])
+			return nil, &ai.ModelsError{
+				Code:    ai.ModelsErrorValidation,
+				Message: fmt.Sprintf("anthropic: unsupported message type %T", msgs[i]),
+			}
 		}
 	}
 	return out, nil
 }
 
-func convertUserBlocks(blocks []ai.Block) []sdk.ContentBlockParamUnion {
-	out := make([]sdk.ContentBlockParamUnion, 0, len(blocks))
-	for _, blk := range blocks {
-		switch b := blk.(type) {
-		case ai.TextBlock:
-			if b.Text != "" {
-				out = append(out, sdk.NewTextBlock(b.Text))
+func convertUserContents(contents []ai.Content) []sdk.ContentBlockParamUnion {
+	out := make([]sdk.ContentBlockParamUnion, 0, len(contents))
+	for _, content := range contents {
+		switch c := content.(type) {
+		case ai.TextContent:
+			if c.Text != "" {
+				out = append(out, sdk.NewTextBlock(c.Text))
 			}
-		case ai.ImageBlock:
-			out = append(out, sdk.NewImageBlockBase64(b.MIMEType, b.Data))
+		case ai.ImageContent:
+			out = append(out, sdk.NewImageBlockBase64(c.MIMEType, base64.StdEncoding.EncodeToString(c.Data)))
 		}
 	}
 	return out
 }
 
-func convertAssistantBlocks(blocks []ai.Block) []sdk.ContentBlockParamUnion {
-	out := make([]sdk.ContentBlockParamUnion, 0, len(blocks))
-	for _, blk := range blocks {
-		switch b := blk.(type) {
-		case ai.ThinkingBlock:
-			if b.Redacted {
-				out = append(out, sdk.NewRedactedThinkingBlock(b.Thinking))
-			} else if b.ThinkingSignature != "" {
-				out = append(out, sdk.NewThinkingBlock(b.ThinkingSignature, b.Thinking))
+func convertAssistantContents(contents []ai.Content) []sdk.ContentBlockParamUnion {
+	out := make([]sdk.ContentBlockParamUnion, 0, len(contents))
+	for _, content := range contents {
+		switch c := content.(type) {
+		case ai.ThinkingContent:
+			if c.Redacted {
+				out = append(out, sdk.NewRedactedThinkingBlock(c.Signature))
+			} else if c.Signature != "" {
+				out = append(out, sdk.NewThinkingBlock(c.Signature, c.Thinking))
 			}
-		case ai.TextBlock:
-			if b.Text != "" {
-				out = append(out, sdk.NewTextBlock(b.Text))
+		case ai.TextContent:
+			if c.Text != "" {
+				out = append(out, sdk.NewTextBlock(c.Text))
 			}
-		case ai.ToolCallBlock:
+		case ai.ToolCall:
 			var input any = map[string]any{}
-			if len(b.Arguments) > 0 && json.Valid(b.Arguments) {
-				_ = json.Unmarshal(b.Arguments, &input)
+			if len(c.Arguments) > 0 && json.Valid(c.Arguments) {
+				_ = json.Unmarshal(c.Arguments, &input)
 			}
-			out = append(out, sdk.NewToolUseBlock(b.ID, input, b.Name))
+			out = append(out, sdk.NewToolUseBlock(c.ID, input, c.Name))
 		}
 	}
 	return out
-}
-
-func thinkingBudget(level ai.ThinkingLevel) int64 {
-	switch level {
-	case ai.ThinkingMinimal:
-		return 1024
-	case ai.ThinkingLow:
-		return 4096
-	case ai.ThinkingMedium:
-		return 10240
-	case ai.ThinkingHigh:
-		return 20480
-	default:
-		return 0
-	}
 }
 
 func mapStopReason(raw string, hasTools bool) ai.StopReason {
 	switch raw {
 	case "tool_use":
-		return ai.StopToolUse
+		return ai.StopReasonToolUse
 	case "max_tokens":
-		return ai.StopLength
+		return ai.StopReasonLength
 	case "refusal":
-		return ai.StopError
+		return ai.StopReasonError
 	case "end_turn", "stop_sequence", "":
 		if hasTools {
-			return ai.StopToolUse
+			return ai.StopReasonToolUse
 		}
-		return ai.StopNormal
+		return ai.StopReasonStop
 	default:
-		return ai.StopNormal
+		return ai.StopReasonStop
 	}
 }

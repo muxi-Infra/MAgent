@@ -65,44 +65,51 @@ func TestAnthropicStreamThinkingTextToolAndCost(t *testing.T) {
 	}
 
 	p := anthropic.New(anthropic.WithHTTPClient(client))
-	req := ai.Request{
-		Model: ai.ModelSpec{
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
 			ID:       "claude-sonnet-4-20250514",
 			Provider: "anthropic",
 			API:      ai.APIAnthropicMessages,
 			BaseURL:  "https://api.anthropic.com",
-			Pricing: ai.CostRates{
+			Cost: ai.ModelCost{
 				Input:      20,
 				Output:     100,
 				CacheRead:  2,
 				CacheWrite: 25,
 			},
 		},
-		APIKey:         "sk-ant-test",
-		System:         "you are helpful",
-		CacheRetention: ai.CacheRetentionShort,
-		Thinking:       ai.ThinkingLow,
-		Tools: []ai.ToolDecl{{
-			Name:        "ls",
-			Description: "list dir",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"dir":{"type":"string"}},"required":["dir"]}`),
-		}},
+	}
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text: "you are helpful",
+			Tools: []ai.Tool{{
+				Name:        "ls",
+				Description: "list dir",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"dir":{"type":"string"}},"required":["dir"]}`),
+			}},
+		},
 		Messages: []ai.Message{
 			ai.NewUserText("list files"),
 			&ai.AssistantMessage{
-				Content: []ai.Block{
-					ai.ToolCallBlock{ID: "t1", Name: "ls", Arguments: json.RawMessage(`{"dir":"/"}`)},
-					ai.ToolCallBlock{ID: "t2", Name: "ls", Arguments: json.RawMessage(`{"dir":"/tmp"}`)},
+				Content: []ai.Content{
+					ai.ToolCall{ID: "t1", Name: "ls", Arguments: json.RawMessage(`{"dir":"/"}`)},
+					ai.ToolCall{ID: "t2", Name: "ls", Arguments: json.RawMessage(`{"dir":"/tmp"}`)},
 				},
 			},
-			&ai.ToolResultMessage{ToolCallID: "t1", Content: []ai.Block{ai.TextBlock{Text: "a"}}},
-			&ai.ToolResultMessage{ToolCallID: "t2", Content: []ai.Block{ai.TextBlock{Text: "b"}}},
+			&ai.ToolResultMessage{ToolCallID: "t1", Content: []ai.Content{ai.TextContent{Text: "a"}}},
+			&ai.ToolResultMessage{ToolCallID: "t2", Content: []ai.Content{ai.TextContent{Text: "b"}}},
 		},
 	}
+	opts := ai.StreamOptions{
+		Ctx:            context.Background(),
+		APIKey:         "sk-ant-test",
+		CacheRetention: ai.CacheRetentionShort,
+		ThinkingLevel:  ai.ThinkingLow,
+	}
 
-	msg, err := ai.Complete(context.Background(), p, req)
+	msg, err := p.StreamSimple(model, reqCtx, opts).Result()
 	if err != nil {
-		t.Fatalf("Complete error: %v", err)
+		t.Fatalf("Result error: %v", err)
 	}
 	if gotAPIKey != "sk-ant-test" {
 		t.Fatalf("X-Api-Key = %q, want sk-ant-test", gotAPIKey)
@@ -112,14 +119,14 @@ func TestAnthropicStreamThinkingTextToolAndCost(t *testing.T) {
 	if len(msgs) != 3 {
 		t.Fatalf("expected 3 merged messages, got %d", len(msgs))
 	}
-	if msg.StopReason != ai.StopToolUse || msg.ResponseID != "msg_1" {
+	if msg.StopReason != ai.StopReasonToolUse || msg.ResponseID != "msg_1" {
 		t.Fatalf("unexpected msg: %+v", msg)
 	}
 	if len(msg.Content) != 3 {
 		t.Fatalf("expected 3 blocks, got %d", len(msg.Content))
 	}
-	tb, ok := msg.Content[0].(ai.ThinkingBlock)
-	if !ok || tb.Thinking != "let me check" || tb.ThinkingSignature != "sig_123" {
+	tb, ok := msg.Content[0].(ai.ThinkingContent)
+	if !ok || tb.Thinking != "let me check" || tb.Signature != "sig_123" {
 		t.Fatalf("unexpected thinking block: %+v", msg.Content[0])
 	}
 	if msg.Usage.Input != 1000 || msg.Usage.Output != 250 || msg.Usage.CacheRead != 400 || msg.Usage.CacheWrite != 100 {
@@ -143,20 +150,23 @@ func TestAnthropicMidStreamErrorPreservesPartialAndCost(t *testing.T) {
 	}
 
 	p := anthropic.New(anthropic.WithHTTPClient(client))
-	partial, err := ai.Complete(context.Background(), p, ai.Request{
-		Model: ai.ModelSpec{
-			ID:      "claude-sonnet-4-20250514",
-			API:     ai.APIAnthropicMessages,
-			Pricing: ai.CostRates{Input: 20},
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
+			ID:   "claude-sonnet-4-20250514",
+			API:  ai.APIAnthropicMessages,
+			Cost: ai.ModelCost{Input: 20},
 		},
-		APIKey:   "sk-ant-test",
-		Messages: []ai.Message{ai.NewUserText("hi")},
-	})
+	}
+	partial, err := p.Stream(
+		model,
+		ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+		ai.StreamOptions{Ctx: context.Background(), APIKey: "sk-ant-test"},
+	).Result()
 	if err == nil {
 		t.Fatalf("expected stream error, got nil")
 	}
-	if partial == nil || partial.StopReason != ai.StopError {
-		t.Fatalf("expected partial with StopError, got %+v", partial)
+	if partial == nil || partial.StopReason != ai.StopReasonError {
+		t.Fatalf("expected partial with StopReasonError, got %+v", partial)
 	}
 	if partial.Usage.Cost.Input <= 0 {
 		t.Fatalf("expected computed cost on mid-stream error, got cost=%+v usage=%+v err=%v", partial.Usage.Cost, partial.Usage, err)

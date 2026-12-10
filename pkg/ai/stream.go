@@ -1,16 +1,36 @@
 package ai
 
 import (
-	"context"
 	"errors"
-	"iter"
+	"sync"
 )
 
-// ErrIncompleteStream 表示流正常结束但未产出 StreamDoneEvent。
+// ErrIncompleteStream 表示流正常结束但未产出 StreamDoneEvent 或 StreamErrorEvent。
 var ErrIncompleteStream = errors.New("ai: stream ended without done message")
 
-// StreamEvent 是模型调用流中的事件，统一使用值类型。
-type StreamEvent interface{ isStreamEvent() }
+// EventType 是统一流事件的 12 种类型。
+type EventType string
+
+const (
+	EventStart         EventType = "start"
+	EventTextStart     EventType = "text_start"
+	EventTextDelta     EventType = "text_delta"
+	EventTextEnd       EventType = "text_end"
+	EventThinkingStart EventType = "thinking_start"
+	EventThinkingDelta EventType = "thinking_delta"
+	EventThinkingEnd   EventType = "thinking_end"
+	EventToolCallStart EventType = "toolcall_start"
+	EventToolCallDelta EventType = "toolcall_delta"
+	EventToolCallEnd   EventType = "toolcall_end"
+	EventDone          EventType = "done"
+	EventError         EventType = "error"
+)
+
+// AssistantMessageEvent 是模型调用流中的统一事件接口。
+type AssistantMessageEvent interface {
+	Type() EventType
+	isAssistantMessageEvent()
+}
 
 type (
 	// StreamStartEvent 表示流开始，携带半成品消息。
@@ -52,52 +72,164 @@ type (
 	// ToolCallEndEvent 表示工具调用结束。
 	ToolCallEndEvent struct {
 		Index    int
-		ToolCall ToolCallBlock
+		ToolCall ToolCall
 	}
 	// StreamDoneEvent 表示流正常结束，携带完整消息与用量。
 	StreamDoneEvent struct{ Message *AssistantMessage }
-	// StreamErrorEvent 表示流异常结束，携带已产出的半成品消息。
-	StreamErrorEvent struct{ Partial *AssistantMessage }
+	// StreamErrorEvent 表示流异常结束，携带已产出的半成品消息与错误。
+	StreamErrorEvent struct {
+		Partial *AssistantMessage
+		Err     error
+	}
 )
 
-func (StreamStartEvent) isStreamEvent()   {}
-func (TextStartEvent) isStreamEvent()     {}
-func (TextDeltaEvent) isStreamEvent()     {}
-func (TextEndEvent) isStreamEvent()       {}
-func (ThinkingStartEvent) isStreamEvent() {}
-func (ThinkingDeltaEvent) isStreamEvent() {}
-func (ThinkingEndEvent) isStreamEvent()   {}
-func (ToolCallStartEvent) isStreamEvent() {}
-func (ToolCallDeltaEvent) isStreamEvent() {}
-func (ToolCallEndEvent) isStreamEvent()   {}
-func (StreamDoneEvent) isStreamEvent()    {}
-func (StreamErrorEvent) isStreamEvent()   {}
+func (StreamStartEvent) Type() EventType   { return EventStart }
+func (TextStartEvent) Type() EventType     { return EventTextStart }
+func (TextDeltaEvent) Type() EventType     { return EventTextDelta }
+func (TextEndEvent) Type() EventType       { return EventTextEnd }
+func (ThinkingStartEvent) Type() EventType { return EventThinkingStart }
+func (ThinkingDeltaEvent) Type() EventType { return EventThinkingDelta }
+func (ThinkingEndEvent) Type() EventType   { return EventThinkingEnd }
+func (ToolCallStartEvent) Type() EventType { return EventToolCallStart }
+func (ToolCallDeltaEvent) Type() EventType { return EventToolCallDelta }
+func (ToolCallEndEvent) Type() EventType   { return EventToolCallEnd }
+func (StreamDoneEvent) Type() EventType    { return EventDone }
+func (StreamErrorEvent) Type() EventType   { return EventError }
 
-// Provider 是模型调用流的提供者。
-type Provider interface {
-	Stream(ctx context.Context, req Request) iter.Seq2[StreamEvent, error]
+func (StreamStartEvent) isAssistantMessageEvent()   {}
+func (TextStartEvent) isAssistantMessageEvent()     {}
+func (TextDeltaEvent) isAssistantMessageEvent()     {}
+func (TextEndEvent) isAssistantMessageEvent()       {}
+func (ThinkingStartEvent) isAssistantMessageEvent() {}
+func (ThinkingDeltaEvent) isAssistantMessageEvent() {}
+func (ThinkingEndEvent) isAssistantMessageEvent()   {}
+func (ToolCallStartEvent) isAssistantMessageEvent() {}
+func (ToolCallDeltaEvent) isAssistantMessageEvent() {}
+func (ToolCallEndEvent) isAssistantMessageEvent()   {}
+func (StreamDoneEvent) isAssistantMessageEvent()    {}
+func (StreamErrorEvent) isAssistantMessageEvent()   {}
+
+// AssistantMessageEventStream 是消费端读取模型流事件的句柄。
+type AssistantMessageEventStream struct {
+	ch         chan AssistantMessageEvent
+	closed     chan struct{}
+	done       chan struct{}
+	cancelOnce sync.Once
+
+	mu        sync.Mutex
+	resultMsg *AssistantMessage
+	resultErr error
 }
 
-// ProviderMiddleware 是模型调用流提供者的中间件，用于组合重试、观测等横切能力。
-type ProviderMiddleware func(next Provider) Provider
+// AssistantMessageEventSink 是生产端向流写入事件的句柄。
+type AssistantMessageEventSink struct {
+	stream    *AssistantMessageEventStream
+	closeOnce sync.Once
+	terminal  bool
+}
 
-// Complete 消费模型调用流并返回最终消息；出错时尽可能保留已产出的部分消息。
-func Complete(ctx context.Context, p Provider, req Request) (*AssistantMessage, error) {
-	var final, partial *AssistantMessage
-	for ev, err := range p.Stream(ctx, req) {
-		if ee, ok := ev.(StreamErrorEvent); ok && ee.Partial != nil {
-			partial = ee.Partial
-		}
-		if err != nil {
-			return partial, err
-		}
-		if done, ok := ev.(StreamDoneEvent); ok {
-			final = done.Message
-		}
+// NewAssistantMessageEventStream 创建一对绑定的流与写入端。
+func NewAssistantMessageEventStream() (*AssistantMessageEventStream, *AssistantMessageEventSink) {
+	s := &AssistantMessageEventStream{
+		ch:     make(chan AssistantMessageEvent, 64),
+		closed: make(chan struct{}),
+		done:   make(chan struct{}),
 	}
-	if final == nil {
-		// 保证流提前结束且缺失终态消息时显式返回哨兵错误，供调用方按契约判定
-		return partial, ErrIncompleteStream
+	return s, &AssistantMessageEventSink{stream: s}
+}
+
+// Next 读取下一个流事件；流结束时返回 (nil, false)。
+func (s *AssistantMessageEventStream) Next() (AssistantMessageEvent, bool) {
+	ev, ok := <-s.ch
+	return ev, ok
+}
+
+// Result 排空剩余事件并等待流结束，返回最终消息或错误。
+func (s *AssistantMessageEventStream) Result() (*AssistantMessage, error) {
+	for range s.ch {
 	}
-	return final, nil
+	<-s.done
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resultMsg, s.resultErr
+}
+
+// Close 由消费端调用，通知生产端提前中止发送。
+func (s *AssistantMessageEventStream) Close() {
+	s.cancelOnce.Do(func() {
+		close(s.closed)
+	})
+}
+
+// Closed 返回一个在消费端调用 Close 时关闭的只读通道。
+func (s *AssistantMessageEventStream) Closed() <-chan struct{} {
+	return s.closed
+}
+
+// Send 向流发送事件；若消费端或写入端已关闭则返回 false。
+func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
+	s := k.stream
+	select {
+	case <-s.closed:
+		return false
+	case <-s.done:
+		return false
+	default:
+	}
+
+	switch e := ev.(type) {
+	case StreamDoneEvent:
+		s.mu.Lock()
+		s.resultMsg = e.Message
+		s.resultErr = nil
+		k.terminal = true
+		s.mu.Unlock()
+	case StreamErrorEvent:
+		s.mu.Lock()
+		s.resultMsg = e.Partial
+		if e.Err != nil {
+			s.resultErr = e.Err
+		} else {
+			s.resultErr = ErrIncompleteStream
+		}
+		k.terminal = true
+		s.mu.Unlock()
+	}
+
+	select {
+	case s.ch <- ev:
+		return true
+	case <-s.closed:
+		return false
+	case <-s.done:
+		return false
+	}
+}
+
+// Done 发送 StreamDoneEvent 并关闭写入端。
+func (k *AssistantMessageEventSink) Done(msg *AssistantMessage) bool {
+	ok := k.Send(StreamDoneEvent{Message: msg})
+	k.Close()
+	return ok
+}
+
+// Fail 发送 StreamErrorEvent 并关闭写入端。
+func (k *AssistantMessageEventSink) Fail(partial *AssistantMessage, err error) bool {
+	ok := k.Send(StreamErrorEvent{Partial: partial, Err: err})
+	k.Close()
+	return ok
+}
+
+// Close 关闭写入端（幂等）。若此前未发送终态事件，Result 将返回 ErrIncompleteStream。
+func (k *AssistantMessageEventSink) Close() {
+	k.closeOnce.Do(func() {
+		s := k.stream
+		s.mu.Lock()
+		if !k.terminal && s.resultErr == nil {
+			s.resultErr = ErrIncompleteStream
+		}
+		s.mu.Unlock()
+		close(s.ch)
+		close(s.done)
+	})
 }

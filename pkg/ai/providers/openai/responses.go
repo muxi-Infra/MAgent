@@ -2,7 +2,7 @@ package openai
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/base64"
 	"fmt"
 	"strings"
 
@@ -17,13 +17,14 @@ import (
 func streamResponses(
 	ctx context.Context,
 	client sdk.Client,
-	req ai.Request,
+	model *ai.Model,
+	reqCtx ai.RequestContext,
+	opts ai.StreamOptions,
 	baseOpts []option.RequestOption,
-	yield func(ai.StreamEvent, error) bool,
+	emitter *streamutil.Emitter,
 ) {
-	emitter := streamutil.NewEmitter(req, yield)
 
-	params, extraOpts, err := buildResponseParams(req)
+	params, extraOpts, err := buildResponseParams(model, reqCtx, opts)
 	if err != nil {
 		emitter.Fail(ctx, err, ai.Usage{})
 		return
@@ -77,9 +78,9 @@ func streamResponses(
 			rawReason = string(ev.Response.Status)
 			stopSet = true
 			if emitter.HasToolCalls() {
-				stop = ai.StopToolUse
+				stop = ai.StopReasonToolUse
 			} else {
-				stop = ai.StopNormal
+				stop = ai.StopReasonStop
 			}
 
 		case "response.incomplete":
@@ -91,9 +92,9 @@ func streamResponses(
 			}
 			stopSet = true
 			if ev.Response.IncompleteDetails.Reason == "max_output_tokens" {
-				stop = ai.StopLength
+				stop = ai.StopReasonLength
 			} else {
-				stop = ai.StopError
+				stop = ai.StopReasonError
 			}
 
 		case "response.failed":
@@ -127,75 +128,62 @@ func streamResponses(
 
 	if !stopSet {
 		if emitter.HasToolCalls() {
-			stop = ai.StopToolUse
+			stop = ai.StopReasonToolUse
 		} else {
-			stop = ai.StopNormal
+			stop = ai.StopReasonStop
 		}
 	}
 	emitter.Done(stop, rawReason, usage)
 }
 
-func buildResponseParams(req ai.Request) (responses.ResponseNewParams, []option.RequestOption, error) {
-	items, err := convertResponseInput(req.Messages)
+func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) (responses.ResponseNewParams, []option.RequestOption, error) {
+	items, err := convertResponseInput(reqCtx.Messages)
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
 
 	params := responses.ResponseNewParams{
-		Model: shared.ResponsesModel(req.Model.ID),
+		Model: shared.ResponsesModel(model.ID),
 		Input: responses.ResponseNewParamsInputUnion{
 			OfInputItemList: responses.ResponseInputParam(items),
 		},
 	}
-	if req.System != "" {
-		params.Instructions = sdk.String(req.System)
+	if sysText := reqCtx.System.FullText(); sysText != "" {
+		params.Instructions = sdk.String(sysText)
 	}
-	if req.Temperature != nil {
-		params.Temperature = sdk.Float(*req.Temperature)
+	if opts.Temperature != nil {
+		params.Temperature = sdk.Float(*opts.Temperature)
 	}
-	if req.MaxTokens != nil {
-		params.MaxOutputTokens = sdk.Int(int64(*req.MaxTokens))
+	maxTokens := opts.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = model.MaxTokens
 	}
-	if effort, ok := reasoningEffort(req.Thinking); ok {
+	if maxTokens > 0 {
+		params.MaxOutputTokens = sdk.Int(int64(maxTokens))
+	}
+	if effort, ok := reasoningEffort(opts.ThinkingLevel); ok {
 		params.Reasoning = shared.ReasoningParam{Effort: effort}
 	}
 
-	if len(req.Tools) > 0 {
-		tools := make([]responses.ToolUnionParam, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			var schemaMap map[string]any
-			if len(t.Parameters) > 0 {
-				if err := json.Unmarshal(t.Parameters, &schemaMap); err != nil {
-					return responses.ResponseNewParams{}, nil, fmt.Errorf("openai responses: invalid tool schema for %q: %w", t.Name, err)
-				}
+	if len(reqCtx.System.Tools) > 0 {
+		tools := make([]responses.ToolUnionParam, 0, len(reqCtx.System.Tools))
+		for _, t := range reqCtx.System.Tools {
+			schemaMap, err := streamutil.DecodeToolSchema("openai responses", t)
+			if err != nil {
+				return responses.ResponseNewParams{}, nil, err
 			}
-			strict := false
-			if t.Strict != nil {
-				strict = *t.Strict
-			}
-			tp := responses.ToolParamOfFunction(t.Name, schemaMap, strict)
+			tp := responses.ToolParamOfFunction(t.Name, schemaMap, false)
 			if t.Description != "" && tp.OfFunction != nil {
 				tp.OfFunction.Description = sdk.String(t.Description)
 			}
 			tools = append(tools, tp)
 		}
 		params.Tools = tools
-
-		switch req.ToolChoice {
-		case ai.ToolChoiceAuto:
-			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
-				OfToolChoiceMode: sdk.Opt(responses.ToolChoiceOptionsAuto),
-			}
-		case ai.ToolChoiceNone:
-			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
-				OfToolChoiceMode: sdk.Opt(responses.ToolChoiceOptionsNone),
-			}
-		}
 	}
 
 	var extraOpts []option.RequestOption
-	if req.SessionID != "" {
-		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", req.SessionID))
+	if opts.SessionID != "" {
+		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", opts.SessionID))
 	}
 	return params, extraOpts, nil
 }
@@ -207,11 +195,11 @@ func convertResponseInput(msgs []ai.Message) ([]responses.ResponseInputItemUnion
 		case *ai.UserMessage:
 			items = append(items, convertResponseUserMessage(m))
 		case *ai.AssistantMessage:
-			if text := streamutil.JoinTextBlocks(m.Content); text != "" {
+			if text := streamutil.JoinTextContents(m.Content); text != "" {
 				items = append(items, responses.ResponseInputItemParamOfMessage(text, responses.EasyInputMessageRoleAssistant))
 			}
-			for _, blk := range m.Content {
-				if tc, ok := blk.(ai.ToolCallBlock); ok {
+			for _, content := range m.Content {
+				if tc, ok := content.(ai.ToolCall); ok {
 					args := strings.TrimSpace(string(tc.Arguments))
 					if args == "" {
 						args = "{}"
@@ -220,7 +208,7 @@ func convertResponseInput(msgs []ai.Message) ([]responses.ResponseInputItemUnion
 				}
 			}
 		case *ai.ToolResultMessage:
-			items = append(items, responses.ResponseInputItemParamOfFunctionCallOutput(m.ToolCallID, streamutil.JoinTextBlocks(m.Content)))
+			items = append(items, responses.ResponseInputItemParamOfFunctionCallOutput(m.ToolCallID, streamutil.JoinTextContents(m.Content)))
 		default:
 			return nil, fmt.Errorf("openai responses: unsupported message type %T", msg)
 		}
@@ -230,23 +218,23 @@ func convertResponseInput(msgs []ai.Message) ([]responses.ResponseInputItemUnion
 
 func convertResponseUserMessage(m *ai.UserMessage) responses.ResponseInputItemUnionParam {
 	hasImage := false
-	for _, blk := range m.Content {
-		if _, ok := blk.(ai.ImageBlock); ok {
+	for _, content := range m.Content {
+		if _, ok := content.(ai.ImageContent); ok {
 			hasImage = true
 			break
 		}
 	}
 	if !hasImage {
-		return responses.ResponseInputItemParamOfMessage(streamutil.JoinTextBlocks(m.Content), responses.EasyInputMessageRoleUser)
+		return responses.ResponseInputItemParamOfMessage(streamutil.JoinTextContents(m.Content), responses.EasyInputMessageRoleUser)
 	}
 
 	parts := make(responses.ResponseInputMessageContentListParam, 0, len(m.Content))
-	for _, blk := range m.Content {
-		switch b := blk.(type) {
-		case ai.TextBlock:
-			parts = append(parts, responses.ResponseInputContentParamOfInputText(b.Text))
-		case ai.ImageBlock:
-			url := fmt.Sprintf("data:%s;base64,%s", b.MIMEType, b.Data)
+	for _, content := range m.Content {
+		switch c := content.(type) {
+		case ai.TextContent:
+			parts = append(parts, responses.ResponseInputContentParamOfInputText(c.Text))
+		case ai.ImageContent:
+			url := fmt.Sprintf("data:%s;base64,%s", c.MIMEType, base64.StdEncoding.EncodeToString(c.Data))
 			parts = append(parts, responses.ResponseInputContentUnionParam{
 				OfInputImage: &responses.ResponseInputImageParam{
 					Detail:   responses.ResponseInputImageDetailAuto,
@@ -264,11 +252,16 @@ func mapResponseUsage(u responses.ResponseUsage) ai.Usage {
 	if input >= cached {
 		input -= cached
 	}
+	reasoningVal := int(u.OutputTokensDetails.ReasoningTokens)
+	var reasoning *int
+	if reasoningVal > 0 {
+		reasoning = &reasoningVal
+	}
 	return ai.Usage{
-		Input:       input,
-		Output:      int(u.OutputTokens),
-		CacheRead:   cached,
-		Reasoning:   int(u.OutputTokensDetails.ReasoningTokens),
-		TotalTokens: int(u.TotalTokens),
+		Input:     input,
+		Output:    int(u.OutputTokens),
+		CacheRead: cached,
+		Reasoning: reasoning,
+		Total:     int(u.TotalTokens),
 	}
 }

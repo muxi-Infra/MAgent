@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"net/http"
 	"strings"
 
@@ -14,183 +13,204 @@ import (
 	"google.golang.org/genai"
 )
 
-// Option 配置 Google Gemini Provider 实例。
-type Option func(*Provider)
+// Option 配置 Google Gemini Provider / Translator 实例。
+type Option func(*Translator)
 
 // WithHTTPClient 注入自定义 HTTP 客户端，用于复用连接池、代理或测试注入。
 func WithHTTPClient(client *http.Client) Option {
-	return func(p *Provider) {
-		p.httpClient = client
+	return func(t *Translator) {
+		t.httpClient = client
 	}
 }
 
-// Provider 实现 Google Gemini Developer API（AI Studio）的 ai.Provider。
-// 实例无状态，凭据与 BaseURL 在每次 Stream 调用时按 ai.Request 动态生效。
-type Provider struct {
+// Translator 实现 Google Gemini Developer API（AI Studio）的 ai.Translator。
+type Translator struct {
 	httpClient *http.Client
+}
+
+// NewTranslator 创建 Google Gemini 协议转换器。
+func NewTranslator(opts ...Option) *Translator {
+	t := &Translator{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
+		}
+	}
+	return t
+}
+
+// Stream 执行 Google Gemini 协议流式调用。
+func (t *Translator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+	return streamutil.RunStream(model, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
+		t.runStream(ctx, emitter, model, reqCtx, opts)
+	})
+}
+
+// Provider 实现 Google Gemini 供应商的 ai.Provider，内部按 model.API 路由到 Translator。
+type Provider struct {
+	*streamutil.TranslatorProvider
 }
 
 // New 创建 Google Gemini Provider 实例。
 func New(opts ...Option) *Provider {
-	p := &Provider{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(p)
-		}
-	}
-	return p
-}
-
-// Stream 执行 Google Gemini 流式生成，并将响应事件统一为 ai.StreamEvent。
-func (p *Provider) Stream(ctx context.Context, req ai.Request) iter.Seq2[ai.StreamEvent, error] {
-	return func(yield func(ai.StreamEvent, error) bool) {
-		emitter := streamutil.NewEmitter(req, yield)
-
-		if req.Model.API != "" && req.Model.API != ai.APIGoogleGenAI {
-			emitter.Fail(ctx, fmt.Errorf("google: unsupported APIKind %q", req.Model.API), ai.Usage{})
-			return
-		}
-
-		client, err := genai.NewClient(ctx, p.buildClientConfig(req))
-		if err != nil {
-			emitter.Fail(ctx, fmt.Errorf("google: init client: %w", err), ai.Usage{})
-			return
-		}
-
-		contents, err := convertContents(req.Messages)
-		if err != nil {
-			emitter.Fail(ctx, err, ai.Usage{})
-			return
-		}
-
-		genCfg, err := buildGenerateConfig(req)
-		if err != nil {
-			emitter.Fail(ctx, err, ai.Usage{})
-			return
-		}
-
-		var (
-			usage     ai.Usage
-			rawFinish string
-			callSeq   int
-		)
-
-		for resp, streamErr := range client.Models.GenerateContentStream(ctx, req.Model.ID, contents, genCfg) {
-			if streamErr != nil {
-				emitter.Fail(ctx, streamErr, usage)
-				return
-			}
-			if resp == nil {
-				continue
-			}
-			emitter.SetMeta(resp.ResponseID, resp.ModelVersion)
-			if resp.UsageMetadata != nil {
-				usage = mapUsage(resp.UsageMetadata)
-			}
-			if len(resp.Candidates) == 0 {
-				continue
-			}
-
-			cand := resp.Candidates[0]
-			if cand.FinishReason != "" {
-				rawFinish = string(cand.FinishReason)
-			}
-			if cand.Content == nil {
-				continue
-			}
-
-			for _, part := range cand.Content.Parts {
-				if part == nil {
-					continue
-				}
-				if part.Thought && part.Text != "" {
-					var sig string
-					if len(part.ThoughtSignature) > 0 {
-						sig = base64.StdEncoding.EncodeToString(part.ThoughtSignature)
-					}
-					if !emitter.AppendThinking(part.Text, sig, false) {
-						return
-					}
-					continue
-				}
-				if part.Text != "" {
-					if !emitter.AppendText(part.Text) {
-						return
-					}
-					continue
-				}
-				if part.FunctionCall != nil {
-					callSeq++
-					callID := part.FunctionCall.ID
-					if callID == "" {
-						callID = fmt.Sprintf("call_%d", callSeq)
-					}
-					argsBytes, _ := json.Marshal(part.FunctionCall.Args)
-					var sig string
-					if len(part.ThoughtSignature) > 0 {
-						sig = base64.StdEncoding.EncodeToString(part.ThoughtSignature)
-					}
-					if !emitter.AddToolCall(callID, part.FunctionCall.Name, argsBytes, sig) {
-						return
-					}
-				}
-			}
-		}
-
-		if ctx.Err() != nil {
-			emitter.Fail(ctx, ctx.Err(), usage)
-			return
-		}
-
-		emitter.Done(mapFinishReason(rawFinish, emitter.HasToolCalls()), rawFinish, usage)
+	return &Provider{
+		TranslatorProvider: streamutil.NewSingleAPIProvider("google", "Google", ai.APIGoogleGenAI, NewTranslator(opts...)),
 	}
 }
 
-func (p *Provider) buildClientConfig(req ai.Request) *genai.ClientConfig {
+func (t *Translator) runStream(ctx context.Context, emitter *streamutil.Emitter, model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) {
+	if model.API != "" && model.API != ai.APIGoogleGenAI {
+		emitter.Fail(ctx, &ai.ModelsError{
+			Code:    ai.ModelsErrorValidation,
+			Message: fmt.Sprintf("google: unsupported API %q", model.API),
+		}, ai.Usage{})
+		return
+	}
+
+	client, err := genai.NewClient(ctx, t.buildClientConfig(model, opts, emitter.StatusTracker()))
+	if err != nil {
+		emitter.Fail(ctx, fmt.Errorf("google: init client: %w", err), ai.Usage{})
+		return
+	}
+
+	contents, err := convertContents(reqCtx.Messages)
+	if err != nil {
+		emitter.Fail(ctx, err, ai.Usage{})
+		return
+	}
+
+	genCfg, err := buildGenerateConfig(model, reqCtx, opts)
+	if err != nil {
+		emitter.Fail(ctx, err, ai.Usage{})
+		return
+	}
+
+	var (
+		usage     ai.Usage
+		rawFinish string
+		callSeq   int
+	)
+
+	for resp, streamErr := range client.Models.GenerateContentStream(ctx, string(model.ID), contents, genCfg) {
+		if streamErr != nil {
+			emitter.Fail(ctx, streamErr, usage)
+			return
+		}
+		if resp == nil {
+			continue
+		}
+		emitter.SetMeta(resp.ResponseID, resp.ModelVersion)
+		if resp.UsageMetadata != nil {
+			usage = mapUsage(resp.UsageMetadata)
+		}
+		if len(resp.Candidates) == 0 {
+			continue
+		}
+
+		cand := resp.Candidates[0]
+		if cand.FinishReason != "" {
+			rawFinish = string(cand.FinishReason)
+		}
+		if cand.Content == nil {
+			continue
+		}
+
+		for _, part := range cand.Content.Parts {
+			if part == nil {
+				continue
+			}
+			if part.Thought && part.Text != "" {
+				var sig string
+				if len(part.ThoughtSignature) > 0 {
+					sig = base64.StdEncoding.EncodeToString(part.ThoughtSignature)
+				}
+				if !emitter.AppendThinking(part.Text, sig, false) {
+					return
+				}
+				continue
+			}
+			if part.Text != "" {
+				if !emitter.AppendText(part.Text) {
+					return
+				}
+				continue
+			}
+			if part.FunctionCall != nil {
+				callSeq++
+				callID := part.FunctionCall.ID
+				if callID == "" {
+					callID = fmt.Sprintf("call_%d", callSeq)
+				}
+				argsBytes, marshalErr := json.Marshal(part.FunctionCall.Args)
+				if marshalErr != nil {
+					emitter.Fail(ctx, &ai.ModelsError{
+						Code:    ai.ModelsErrorStream,
+						Message: fmt.Sprintf("google: marshal function call args for %q: %v", part.FunctionCall.Name, marshalErr),
+						Cause:   marshalErr,
+					}, usage)
+					return
+				}
+				var sig string
+				if len(part.ThoughtSignature) > 0 {
+					sig = base64.StdEncoding.EncodeToString(part.ThoughtSignature)
+				}
+				if !emitter.AddToolCall(callID, part.FunctionCall.Name, argsBytes, sig) {
+					return
+				}
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		emitter.Fail(ctx, ctx.Err(), usage)
+		return
+	}
+
+	emitter.Done(mapFinishReason(rawFinish, emitter.HasToolCalls()), rawFinish, usage)
+}
+
+func (t *Translator) buildClientConfig(model *ai.Model, opts ai.StreamOptions, tracker *streamutil.StatusTracker) *genai.ClientConfig {
 	headers := make(http.Header)
-	for k, v := range req.Model.Headers {
-		headers.Set(k, v)
-	}
-	for k, v := range req.Headers {
+	for k, v := range streamutil.MergeHeaders(model, opts) {
 		headers.Set(k, v)
 	}
 
 	return &genai.ClientConfig{
-		APIKey:     req.APIKey,
+		APIKey:     streamutil.ResolveAPIKey(opts, "GEMINI_API_KEY", "GOOGLE_API_KEY"),
 		Backend:    genai.BackendGeminiAPI,
-		HTTPClient: p.httpClient,
+		HTTPClient: streamutil.WrapHTTPClient(t.httpClient, opts, tracker),
 		HTTPOptions: genai.HTTPOptions{
-			BaseURL: strings.TrimRight(req.Model.BaseURL, "/"),
+			BaseURL: strings.TrimRight(streamutil.ResolveBaseURL(model, opts, "GOOGLE_GEMINI_BASE_URL"), "/"),
 			Headers: headers,
 		},
 	}
 }
 
-func buildGenerateConfig(req ai.Request) (*genai.GenerateContentConfig, error) {
+func buildGenerateConfig(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) (*genai.GenerateContentConfig, error) {
 	cfg := &genai.GenerateContentConfig{}
-	if req.System != "" {
-		cfg.SystemInstruction = genai.NewContentFromText(req.System, genai.RoleUser)
+	if sysText := reqCtx.System.FullText(); sysText != "" {
+		cfg.SystemInstruction = genai.NewContentFromText(sysText, genai.RoleUser)
 	}
-	if req.Temperature != nil {
-		t := float32(*req.Temperature)
+	if opts.Temperature != nil {
+		t := float32(*opts.Temperature)
 		cfg.Temperature = &t
 	}
-	if req.MaxTokens != nil {
-		cfg.MaxOutputTokens = int32(*req.MaxTokens)
+	if opts.MaxTokens > 0 {
+		cfg.MaxOutputTokens = int32(opts.MaxTokens)
+	} else if model.MaxTokens > 0 {
+		cfg.MaxOutputTokens = int32(model.MaxTokens)
 	}
 
-	if tc := buildThinkingConfig(req.Thinking); tc != nil {
+	if tc := buildThinkingConfig(opts.ThinkingLevel, opts.ThinkingBudgets); tc != nil {
 		cfg.ThinkingConfig = tc
 	}
 
-	if len(req.Tools) > 0 {
-		decls := make([]*genai.FunctionDeclaration, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			var schemaMap map[string]any
-			if len(t.Parameters) > 0 {
-				if err := json.Unmarshal(t.Parameters, &schemaMap); err != nil {
-					return nil, fmt.Errorf("google: invalid tool schema for %q: %w", t.Name, err)
-				}
+	if len(reqCtx.System.Tools) > 0 {
+		decls := make([]*genai.FunctionDeclaration, 0, len(reqCtx.System.Tools))
+		for _, t := range reqCtx.System.Tools {
+			schemaMap, err := streamutil.DecodeToolSchema("google", t)
+			if err != nil {
+				return nil, err
 			}
 			decls = append(decls, &genai.FunctionDeclaration{
 				Name:                 t.Name,
@@ -199,47 +219,29 @@ func buildGenerateConfig(req ai.Request) (*genai.GenerateContentConfig, error) {
 			})
 		}
 		cfg.Tools = []*genai.Tool{{FunctionDeclarations: decls}}
-
-		switch req.ToolChoice {
-		case ai.ToolChoiceAuto:
-			cfg.ToolConfig = &genai.ToolConfig{
-				FunctionCallingConfig: &genai.FunctionCallingConfig{
-					Mode: genai.FunctionCallingConfigModeAuto,
-				},
-			}
-		case ai.ToolChoiceNone:
-			cfg.ToolConfig = &genai.ToolConfig{
-				FunctionCallingConfig: &genai.FunctionCallingConfig{
-					Mode: genai.FunctionCallingConfigModeNone,
-				},
-			}
-		}
 	}
 
-	applySamplingParams(cfg, req.SamplingParams)
+	params, err := streamutil.DecodeSamplingParams(model, opts)
+	if err != nil {
+		return nil, err
+	}
+	applySamplingParams(cfg, params)
 	return cfg, nil
 }
 
-func buildThinkingConfig(level ai.ThinkingLevel) *genai.ThinkingConfig {
-	switch level {
-	case ai.ThinkingOff:
-		zero := int32(0)
-		return &genai.ThinkingConfig{ThinkingBudget: &zero}
-	case ai.ThinkingMinimal:
-		b := int32(1024)
-		return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
-	case ai.ThinkingLow:
-		b := int32(4096)
-		return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
-	case ai.ThinkingMedium:
-		b := int32(10240)
-		return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
-	case ai.ThinkingHigh:
-		b := int32(20480)
-		return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
-	default:
+func buildThinkingConfig(level ai.ThinkingLevel, budgets map[ai.ThinkingLevel]int) *genai.ThinkingConfig {
+	if level == "" {
 		return nil
 	}
+	if level == ai.ThinkingOff {
+		zero := int32(0)
+		return &genai.ThinkingConfig{ThinkingBudget: &zero}
+	}
+	budget := int32(streamutil.ThinkingBudget(level, budgets))
+	if budget <= 0 {
+		return nil
+	}
+	return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &budget}
 }
 
 func applySamplingParams(cfg *genai.GenerateContentConfig, params map[string]any) {
@@ -323,18 +325,14 @@ func convertContents(msgs []ai.Message) ([]*genai.Content, error) {
 		switch m := msgs[i].(type) {
 		case *ai.UserMessage:
 			parts := make([]*genai.Part, 0, len(m.Content))
-			for _, blk := range m.Content {
-				switch b := blk.(type) {
-				case ai.TextBlock:
-					if b.Text != "" {
-						parts = append(parts, genai.NewPartFromText(b.Text))
+			for _, content := range m.Content {
+				switch c := content.(type) {
+				case ai.TextContent:
+					if c.Text != "" {
+						parts = append(parts, genai.NewPartFromText(c.Text))
 					}
-				case ai.ImageBlock:
-					raw, err := base64.StdEncoding.DecodeString(b.Data)
-					if err != nil {
-						return nil, fmt.Errorf("google: decode image base64: %w", err)
-					}
-					parts = append(parts, genai.NewPartFromBytes(raw, b.MIMEType))
+				case ai.ImageContent:
+					parts = append(parts, genai.NewPartFromBytes(c.Data, c.MIMEType))
 				}
 			}
 			if len(parts) > 0 {
@@ -343,37 +341,37 @@ func convertContents(msgs []ai.Message) ([]*genai.Content, error) {
 
 		case *ai.AssistantMessage:
 			parts := make([]*genai.Part, 0, len(m.Content))
-			for _, blk := range m.Content {
-				switch b := blk.(type) {
-				case ai.ThinkingBlock:
-					if b.Thinking != "" {
-						p := genai.NewPartFromText(b.Thinking)
+			for _, content := range m.Content {
+				switch c := content.(type) {
+				case ai.ThinkingContent:
+					if c.Thinking != "" {
+						p := genai.NewPartFromText(c.Thinking)
 						p.Thought = true
-						if b.ThinkingSignature != "" {
-							if sig, err := base64.StdEncoding.DecodeString(b.ThinkingSignature); err == nil {
+						if c.Signature != "" {
+							if sig, err := base64.StdEncoding.DecodeString(c.Signature); err == nil {
 								p.ThoughtSignature = sig
 							}
 						}
 						parts = append(parts, p)
 					}
-				case ai.TextBlock:
-					if b.Text != "" {
-						parts = append(parts, genai.NewPartFromText(b.Text))
+				case ai.TextContent:
+					if c.Text != "" {
+						parts = append(parts, genai.NewPartFromText(c.Text))
 					}
-				case ai.ToolCallBlock:
+				case ai.ToolCall:
 					args := make(map[string]any)
-					if len(b.Arguments) > 0 && json.Valid(b.Arguments) {
-						_ = json.Unmarshal(b.Arguments, &args)
+					if len(c.Arguments) > 0 && json.Valid(c.Arguments) {
+						_ = json.Unmarshal(c.Arguments, &args)
 					}
 					p := &genai.Part{
 						FunctionCall: &genai.FunctionCall{
-							ID:   b.ID,
-							Name: b.Name,
+							ID:   c.ID,
+							Name: c.Name,
 							Args: args,
 						},
 					}
-					if b.ThoughtSignature != "" {
-						if sig, err := base64.StdEncoding.DecodeString(b.ThoughtSignature); err == nil {
+					if c.ThoughtSignature != "" {
+						if sig, err := base64.StdEncoding.DecodeString(c.ThoughtSignature); err == nil {
 							p.ThoughtSignature = sig
 						}
 					}
@@ -391,9 +389,9 @@ func convertContents(msgs []ai.Message) ([]*genai.Content, error) {
 				if !ok {
 					break
 				}
-				respMap := map[string]any{"result": streamutil.JoinTextBlocks(tr.Content)}
+				respMap := map[string]any{"result": streamutil.JoinTextContents(tr.Content)}
 				if tr.IsError {
-					respMap = map[string]any{"error": streamutil.JoinTextBlocks(tr.Content)}
+					respMap = map[string]any{"error": streamutil.JoinTextContents(tr.Content)}
 				}
 				parts = append(parts, &genai.Part{
 					FunctionResponse: &genai.FunctionResponse{
@@ -408,7 +406,10 @@ func convertContents(msgs []ai.Message) ([]*genai.Content, error) {
 			out = append(out, genai.NewContentFromParts(parts, genai.RoleUser))
 
 		default:
-			return nil, fmt.Errorf("google: unsupported message type %T", msgs[i])
+			return nil, &ai.ModelsError{
+				Code:    ai.ModelsErrorValidation,
+				Message: fmt.Sprintf("google: unsupported message type %T", msgs[i]),
+			}
 		}
 	}
 	return out, nil
@@ -422,34 +423,38 @@ func mapUsage(m *genai.GenerateContentResponseUsageMetadata) ai.Usage {
 	}
 	thoughts := int(m.ThoughtsTokenCount)
 	output := int(m.CandidatesTokenCount) + thoughts
+	var reasoning *int
+	if m.ThoughtsTokenCount > 0 {
+		reasoning = &thoughts
+	}
 	return ai.Usage{
-		Input:       input,
-		Output:      output,
-		CacheRead:   cached,
-		Reasoning:   thoughts,
-		TotalTokens: int(m.TotalTokenCount),
+		Input:     input,
+		Output:    output,
+		CacheRead: cached,
+		Reasoning: reasoning,
+		Total:     int(m.TotalTokenCount),
 	}
 }
 
 func mapFinishReason(raw string, hasTools bool) ai.StopReason {
 	switch genai.FinishReason(raw) {
 	case genai.FinishReasonMaxTokens:
-		return ai.StopLength
+		return ai.StopReasonLength
 	case genai.FinishReasonSafety,
 		genai.FinishReasonRecitation,
 		genai.FinishReasonBlocklist,
 		genai.FinishReasonProhibitedContent,
 		genai.FinishReasonMalformedFunctionCall:
-		return ai.StopError
+		return ai.StopReasonError
 	case genai.FinishReasonStop, "":
 		if hasTools {
-			return ai.StopToolUse
+			return ai.StopReasonToolUse
 		}
-		return ai.StopNormal
+		return ai.StopReasonStop
 	default:
 		if hasTools {
-			return ai.StopToolUse
+			return ai.StopReasonToolUse
 		}
-		return ai.StopNormal
+		return ai.StopReasonStop
 	}
 }

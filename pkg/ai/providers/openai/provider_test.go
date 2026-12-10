@@ -57,47 +57,56 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 	}
 
 	p := openai.New(openai.WithHTTPClient(client))
-	req := ai.Request{
-		Model: ai.ModelSpec{
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
 			ID:       "deepseek-reasoner",
 			Provider: "deepseek",
 			API:      ai.APIOpenAICompletions,
 			BaseURL:  "https://api.deepseek.com/v1",
-			Pricing: ai.CostRates{
+			Cost: ai.ModelCost{
 				Input:     2.0,
 				Output:    8.0,
 				CacheRead: 0.5,
 			},
 		},
-		APIKey:  "sk-test-123",
-		Headers: map[string]string{"X-Trace-ID": "trace-abc"},
-		System:  "be concise",
-		Tools: []ai.ToolDecl{{
-			Name:        "read_file",
-			Description: "read a file",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
-		}},
+	}
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text: "be concise",
+			Tools: []ai.Tool{{
+				Name:        "read_file",
+				Description: "read a file",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+			}},
+		},
 		Messages: []ai.Message{
 			ai.NewUserText("hi"),
 			&ai.AssistantMessage{
-				Content: []ai.Block{
-					ai.ThinkingBlock{Thinking: "prev think"},
-					ai.TextBlock{Text: "prev text"},
+				Content: []ai.Content{
+					ai.ThinkingContent{Thinking: "prev think"},
+					ai.TextContent{Text: "prev text"},
 				},
 			},
 			ai.NewUserText("next"),
 		},
-		Thinking:       ai.ThinkingHigh,
-		ToolChoice:     ai.ToolChoiceAuto,
+	}
+	traceVal := "trace-abc"
+	opts := ai.StreamOptions{
+		Ctx:            context.Background(),
+		APIKey:         "sk-test-123",
+		Headers:        map[string]*string{"X-Trace-ID": &traceVal},
+		ThinkingLevel:  ai.ThinkingHigh,
 		SessionID:      "sess-1",
-		SamplingParams: map[string]any{"top_p": 0.9},
+		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.9`)},
 	}
 
 	var sawThinkingStart, sawTextEnd, sawToolEnd bool
 	var final *ai.AssistantMessage
-	for ev, err := range p.Stream(context.Background(), req) {
-		if err != nil {
-			t.Fatalf("unexpected stream error: %v", err)
+	stream := p.StreamSimple(model, reqCtx, opts)
+	for {
+		ev, ok := stream.Next()
+		if !ok {
+			break
 		}
 		switch e := ev.(type) {
 		case ai.ThinkingStartEvent:
@@ -115,6 +124,9 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 		case ai.StreamDoneEvent:
 			final = e.Message
 		}
+	}
+	if _, err := stream.Result(); err != nil {
+		t.Fatalf("unexpected stream error: %v", err)
 	}
 
 	if !sawThinkingStart || !sawTextEnd || !sawToolEnd || final == nil {
@@ -139,10 +151,10 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 		t.Fatalf("expected reasoning_content on assistant message, got %v", asstMsg["reasoning_content"])
 	}
 
-	if final.StopReason != ai.StopToolUse || final.ResponseID != "cmpl-1" || final.ResponseModel != "deepseek-reasoner" {
+	if final.StopReason != ai.StopReasonToolUse || final.ResponseID != "cmpl-1" || final.ResponseModel != "deepseek-reasoner" {
 		t.Fatalf("unexpected final metadata: %+v", final)
 	}
-	if final.Usage.Input != 800 || final.Usage.CacheRead != 200 || final.Usage.Output != 500 || final.Usage.Reasoning != 100 {
+	if final.Usage.Input != 800 || final.Usage.CacheRead != 200 || final.Usage.Output != 500 || final.Usage.Reasoning == nil || *final.Usage.Reasoning != 100 {
 		t.Fatalf("unexpected usage: %+v", final.Usage)
 	}
 	if final.Usage.Cost.Total <= 0 {
@@ -180,29 +192,34 @@ func TestResponsesStreamAndToolCall(t *testing.T) {
 	}
 
 	p := openai.New(openai.WithHTTPClient(client))
-	req := ai.Request{
-		Model: ai.ModelSpec{
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
 			ID:       "gpt-5",
 			Provider: "openai",
 			API:      ai.APIOpenAIResponses,
 			BaseURL:  "https://api.openai.com/v1",
-			Pricing:  ai.CostRates{Input: 10, Output: 30},
+			Cost:     ai.ModelCost{Input: 10, Output: 30},
 		},
-		APIKey:   "sk-test",
-		System:   "sys",
+	}
+	reqCtx := ai.RequestContext{
+		System:   ai.SystemState{Text: "sys"},
 		Messages: []ai.Message{ai.NewUserText("ping")},
-		Thinking: ai.ThinkingMedium,
+	}
+	opts := ai.StreamOptions{
+		Ctx:           context.Background(),
+		APIKey:        "sk-test",
+		ThinkingLevel: ai.ThinkingMedium,
 	}
 
-	msg, err := ai.Complete(context.Background(), p, req)
+	msg, err := p.StreamSimple(model, reqCtx, opts).Result()
 	if err != nil {
-		t.Fatalf("Complete error: %v", err)
+		t.Fatalf("Result error: %v", err)
 	}
-	if msg.StopReason != ai.StopToolUse || msg.ResponseID != "resp_1" {
+	if msg.StopReason != ai.StopReasonToolUse || msg.ResponseID != "resp_1" {
 		t.Fatalf("unexpected msg: %+v", msg)
 	}
 	if len(msg.Content) != 3 {
-		t.Fatalf("expected 3 content blocks (thinking, text, tool_call), got %d", len(msg.Content))
+		t.Fatalf("expected 3 content blocks (thinking, text, toolCall), got %d", len(msg.Content))
 	}
 	if msg.Usage.Input != 400 || msg.Usage.CacheRead != 100 || msg.Usage.Output != 200 {
 		t.Fatalf("unexpected usage: %+v", msg.Usage)
@@ -212,35 +229,33 @@ func TestResponsesStreamAndToolCall(t *testing.T) {
 	}
 }
 
-func TestUnsupportedAPIKindEmitsStreamError(t *testing.T) {
+func TestUnsupportedAPIEmitsStreamError(t *testing.T) {
 	p := openai.New()
-	req := ai.Request{
-		Model: ai.ModelSpec{
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
 			ID:  "claude-sonnet",
 			API: ai.APIAnthropicMessages,
 		},
 	}
 
+	stream := p.Stream(model, ai.RequestContext{}, ai.StreamOptions{Ctx: context.Background()})
 	var sawErrEvent bool
-	partial, err := func() (*ai.AssistantMessage, error) {
-		var pMsg *ai.AssistantMessage
-		for ev, e := range p.Stream(context.Background(), req) {
-			if se, ok := ev.(ai.StreamErrorEvent); ok {
-				sawErrEvent = true
-				pMsg = se.Partial
-			}
-			if e != nil {
-				return pMsg, e
-			}
+	for {
+		ev, ok := stream.Next()
+		if !ok {
+			break
 		}
-		return pMsg, nil
-	}()
-	if err == nil || !sawErrEvent || partial == nil || partial.StopReason != ai.StopError {
-		t.Fatalf("expected StreamErrorEvent with StopError and err, got saw=%v partial=%+v err=%v", sawErrEvent, partial, err)
+		if _, isErr := ev.(ai.StreamErrorEvent); isErr {
+			sawErrEvent = true
+		}
+	}
+	partial, err := stream.Result()
+	if err == nil || !sawErrEvent || partial == nil || partial.StopReason != ai.StopReasonError {
+		t.Fatalf("expected StreamErrorEvent with StopReasonError and err, got saw=%v partial=%+v err=%v", sawErrEvent, partial, err)
 	}
 }
 
-func TestPromptCacheKeyAutoVsEnabledAndInvalidToolArgs(t *testing.T) {
+func TestPromptCacheKeyAutoAndInvalidToolArgs(t *testing.T) {
 	var bodies []map[string]any
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -256,41 +271,174 @@ func TestPromptCacheKeyAutoVsEnabledAndInvalidToolArgs(t *testing.T) {
 
 	p := openai.New(openai.WithHTTPClient(client))
 	// 1. auto + 第三方 BaseURL -> 不发送 prompt_cache_key，且校验非法工具 JSON
-	msg, err := ai.Complete(context.Background(), p, ai.Request{
-		Model: ai.ModelSpec{
-			ID:      "deepseek-chat",
-			API:     ai.APIOpenAICompletions,
-			BaseURL: "https://api.deepseek.com/v1",
+	msg, err := p.Stream(
+		&ai.Model{
+			BaseModel: ai.BaseModel{
+				ID:      "deepseek-chat",
+				API:     ai.APIOpenAICompletions,
+				BaseURL: "https://api.deepseek.com/v1",
+			},
 		},
-		SessionID: "sess-1",
-		Messages:  []ai.Message{ai.NewUserText("hi")},
-	})
+		ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+		ai.StreamOptions{Ctx: context.Background(), SessionID: "sess-1"},
+	).Result()
 	if err != nil {
-		t.Fatalf("Complete error: %v", err)
+		t.Fatalf("Result error: %v", err)
 	}
 	if _, exists := bodies[0]["prompt_cache_key"]; exists {
 		t.Fatalf("auto mode should not send prompt_cache_key to third-party endpoint")
 	}
-	tc, ok := msg.Content[0].(ai.ToolCallBlock)
+	tc, ok := msg.Content[0].(ai.ToolCall)
 	if !ok || tc.ArgumentsError == "" {
 		t.Fatalf("expected ArgumentsError on invalid JSON tool call, got %+v", msg.Content[0])
 	}
 
-	// 2. enabled + 第三方 BaseURL -> 发送 prompt_cache_key
-	_, err = ai.Complete(context.Background(), p, ai.Request{
-		Model: ai.ModelSpec{
-			ID:              "custom",
-			API:             ai.APIOpenAICompletions,
-			BaseURL:         "https://gateway.example.com/v1",
-			ProviderOptions: json.RawMessage(`{"prompt_cache_key_mode":"enabled"}`),
+	// 2. auto + OpenAI 官方 BaseURL -> 发送 prompt_cache_key
+	_, err = p.Stream(
+		&ai.Model{
+			BaseModel: ai.BaseModel{
+				ID:      "gpt-5",
+				API:     ai.APIOpenAICompletions,
+				BaseURL: "https://api.openai.com/v1",
+			},
 		},
-		SessionID: "sess-2",
-		Messages:  []ai.Message{ai.NewUserText("hi")},
-	})
+		ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+		ai.StreamOptions{Ctx: context.Background(), SessionID: "sess-2"},
+	).Result()
 	if err != nil {
-		t.Fatalf("Complete error: %v", err)
+		t.Fatalf("Result error: %v", err)
 	}
 	if bodies[1]["prompt_cache_key"] != "sess-2" {
-		t.Fatalf("enabled mode should send prompt_cache_key=sess-2, got %v", bodies[1]["prompt_cache_key"])
+		t.Fatalf("official OpenAI endpoint should send prompt_cache_key=sess-2, got %v", bodies[1]["prompt_cache_key"])
 	}
+}
+
+func TestTransportRetryOnPayloadAndInvalidSamplingParams(t *testing.T) {
+	var attempts int
+	var gotPayload json.RawMessage
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"busy"}}`)),
+				}, nil
+			}
+			sse := "data: " + `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" + "data: [DONE]\n\n"
+			return sseResponse(sse), nil
+		}),
+	}
+
+	tr := openai.NewCompletionsTranslator(openai.WithHTTPClient(client))
+	mdl := &ai.Model{
+		BaseModel: ai.BaseModel{ID: "gpt-5", API: ai.APIOpenAICompletions},
+	}
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text:     "base",
+			Sections: []ai.PromptSection{{Name: "extra", Text: "sec1"}},
+		},
+		Messages: []ai.Message{ai.NewUserText("hi")},
+	}
+	msg, err := tr.Stream(mdl, reqCtx, ai.StreamOptions{
+		Ctx:             context.Background(),
+		MaxRetryDelayMs: 5,
+		OnPayload:       func(raw json.RawMessage) { gotPayload = raw },
+	}).Result()
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	if len(gotPayload) == 0 || !strings.Contains(string(gotPayload), "sec1") {
+		t.Fatalf("expected OnPayload to contain SystemState.Sections text, got %s", gotPayload)
+	}
+	if msg.StopReason != ai.StopReasonStop {
+		t.Fatalf("StopReason = %q, want stop", msg.StopReason)
+	}
+
+	// 非法 SamplingParams 应显式返回 ModelsErrorValidation，而非静默吞错
+	_, err = tr.Stream(mdl, reqCtx, ai.StreamOptions{
+		Ctx:            context.Background(),
+		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`{invalid`)},
+	}).Result()
+	if err == nil {
+		t.Fatal("expected error for invalid SamplingParams")
+	}
+	var me *ai.ModelsError
+	if !strings.Contains(err.Error(), "invalid sampling_param") || !errorAs(err, &me) || me.Code != ai.ModelsErrorValidation {
+		t.Fatalf("expected ModelsErrorValidation, got %#v (%v)", me, err)
+	}
+}
+
+func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
+	var gotAuth string
+	var gotHost string
+	var streamEvents int
+	var gotResp json.RawMessage
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotAuth = r.Header.Get("Authorization")
+			gotHost = r.URL.Host
+			if strings.Contains(r.Header.Get("X-Fail"), "401") {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"bad key"}}`)),
+				}, nil
+			}
+			sse := "data: " + `{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" + "data: [DONE]\n\n"
+			return sseResponse(sse), nil
+		}),
+	}
+
+	p := openai.New(openai.WithHTTPClient(client))
+	mdl := &ai.Model{BaseModel: ai.BaseModel{ID: "gpt-5", API: ai.APIOpenAICompletions}}
+	reqCtx := ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}}
+
+	_, err := p.Stream(mdl, reqCtx, ai.StreamOptions{
+		Ctx:                   context.Background(),
+		Env:                   map[string]string{"OPENAI_API_KEY": "sk-from-env", "OPENAI_BASE_URL": "https://env.example.com/v1"},
+		OnProviderStreamEvent: func(json.RawMessage) { streamEvents++ },
+		OnResponse:            func(raw json.RawMessage) { gotResp = raw },
+	}).Result()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotAuth != "Bearer sk-from-env" || gotHost != "env.example.com" {
+		t.Fatalf("Env overrides not applied: auth=%q host=%q", gotAuth, gotHost)
+	}
+	if streamEvents != 1 || len(gotResp) == 0 {
+		t.Fatalf("expected SSE callbacks: events=%d resp=%s", streamEvents, gotResp)
+	}
+
+	// 不支持的 Transport 应显式返回 ModelsErrorValidation
+	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{Transport: ai.TransportWebSocket}).Result()
+	var me *ai.ModelsError
+	if !errorAs(err, &me) || me.Code != ai.ModelsErrorValidation {
+		t.Fatalf("expected ModelsErrorValidation for websocket, got %#v (%v)", me, err)
+	}
+
+	// 401 响应应被 StatusTracker 归类为 ModelsErrorAuth (Retryable=false)
+	failVal := "401"
+	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{
+		Headers: map[string]*string{"X-Fail": &failVal},
+	}).Result()
+	if !errorAs(err, &me) || me.Code != ai.ModelsErrorAuth || me.Retryable {
+		t.Fatalf("expected non-retryable ModelsErrorAuth, got %#v (%v)", me, err)
+	}
+}
+
+func errorAs[T any](err error, target *T) bool {
+	if err == nil {
+		return false
+	}
+	if v, ok := err.(T); ok {
+		*target = v
+		return true
+	}
+	return false
 }

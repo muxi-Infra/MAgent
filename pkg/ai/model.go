@@ -5,97 +5,150 @@ import (
 	"time"
 )
 
-// 本文件承载 Model、Usage、StopReason
+// 本文件承载 Model、Usage、Diagnostic、StopReason 等核心基础类型
 
-// APIKind 是协议类型，决定用哪个适配器。
-type APIKind string
+// API 是协议类型，决定路由到哪个 Translator。
+type API string
 
-// APIOpenAICompletions 等是已定义的协议类型，对应适配器尚未实现。
+// 已定义的协议类型常量。
 const (
-	APIOpenAICompletions APIKind = "openai-completions"
-	APIOpenAIResponses   APIKind = "openai-responses"
-	APIAnthropicMessages APIKind = "anthropic-messages"
-	APIGoogleGenAI       APIKind = "google-generative-ai"
+	APIOpenAICompletions API = "openai-completions"
+	APIOpenAIResponses   API = "openai-responses"
+	APIAnthropicMessages API = "anthropic-messages"
+	APIGoogleGenAI       API = "google-generative-ai"
+)
+
+// ProviderID 是供应商标识。
+type ProviderID string
+
+// ModelID 是模型标识。
+type ModelID string
+
+// Modality 是模型支持的输入模态。
+type Modality string
+
+// ModalityText 等是输入模态常量。
+const (
+	ModalityText  Modality = "text"
+	ModalityImage Modality = "image"
 )
 
 // ThinkingLevel 是统一的思考档位。
 type ThinkingLevel string
 
-// ThinkingOff 等是思考档位，由适配器落地成 provider 参数。
+// ThinkingOff 等是思考档位常量，由 StreamSimple/适配器落地成 provider 参数。
 const (
 	ThinkingOff     ThinkingLevel = "off"
 	ThinkingMinimal ThinkingLevel = "minimal"
 	ThinkingLow     ThinkingLevel = "low"
 	ThinkingMedium  ThinkingLevel = "medium"
 	ThinkingHigh    ThinkingLevel = "high"
+	ThinkingXHigh   ThinkingLevel = "xhigh"
+	ThinkingMax     ThinkingLevel = "max"
+)
+
+// Transport 是模型请求的传输协议。
+type Transport string
+
+// TransportSSE 等是传输协议常量。
+const (
+	TransportSSE       Transport = "sse"
+	TransportWebSocket Transport = "websocket"
+	TransportAuto      Transport = "auto"
+)
+
+// CacheRetention 是提示缓存的保留策略。
+type CacheRetention string
+
+// CacheRetentionNone 等是缓存保留策略常量。
+const (
+	CacheRetentionNone  CacheRetention = "none"
+	CacheRetentionShort CacheRetention = "short"
+	CacheRetentionLong  CacheRetention = "long"
 )
 
 // StopReason 是统一后的终止原因。
 type StopReason string
 
-// StopNormal 等是终止原因。
+// StopReasonPending 等是终止原因常量。
 const (
-	StopNormal  StopReason = "stop"
-	StopLength  StopReason = "length"
-	StopToolUse StopReason = "tool_use"
-	StopAborted StopReason = "aborted"
-	StopError   StopReason = "error"
+	StopReasonPending StopReason = "pending" // 仅用于流开始前的内存占位，绝不出现在已完成消息或 DoneEvent / ErrorEvent 中
+	StopReasonStop    StopReason = "stop"
+	StopReasonLength  StopReason = "length"
+	StopReasonToolUse StopReason = "toolUse"
+	StopReasonError   StopReason = "error"
+	StopReasonAborted StopReason = "aborted"
 )
 
-// Millis 是以毫秒为单位的时长，time.Duration默认是纳秒，这里转换为毫秒。
-type Millis time.Duration
-
-// MarshalJSON 实现 json.Marshaler，输出整数毫秒。
-func (m Millis) MarshalJSON() ([]byte, error) {
-	return json.Marshal(int64(time.Duration(m) / time.Millisecond))
+// Diagnostic 记录一次模型调用过程中的结构化诊断信息（如上下文溢出或重试次数）。
+type Diagnostic struct {
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Overflow bool   `json:"overflow,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
 }
 
-// UnmarshalJSON 实现 json.Unmarshaler，读取整数毫秒。
-func (m *Millis) UnmarshalJSON(data []byte) error {
-	var v int64
-	if err := json.Unmarshal(data, &v); err != nil {
-		return err
-	}
-	*m = Millis(time.Duration(v) * time.Millisecond)
-	return nil
-}
-
-// CostRates 是四个方向的单价，单位为人民币元 / 1M tokens。
-type CostRates struct {
-	Input      float64 `json:"input" yaml:"input"`
-	Output     float64 `json:"output" yaml:"output"`
-	CacheRead  float64 `json:"cache_read" yaml:"cache_read"`
-	CacheWrite float64 `json:"cache_write" yaml:"cache_write"`
-}
-
-// CostBreakdown 是这次调用的成本明细，单位为人民币元。
-type CostBreakdown struct {
-	Input      float64 `json:"input"`
-	Output     float64 `json:"output"`
-	CacheRead  float64 `json:"cache_read"`
-	CacheWrite float64 `json:"cache_write"`
-	Total      float64 `json:"total"`
+// UsageCost 是本次调用的成本明细，单位为人民币元。
+type UsageCost struct {
+	Input             float64 `json:"input"`
+	Output            float64 `json:"output"`
+	CacheRead         float64 `json:"cacheRead"`
+	CacheWrite        float64 `json:"cacheWrite"`
+	Total             float64 `json:"total"`
+	TotalFromProvider bool    `json:"totalFromProvider,omitempty"`
 }
 
 // Usage 是一次调用的用量统计。
 type Usage struct {
-	Input       int           `json:"input"`
-	Output      int           `json:"output"`
-	CacheRead   int           `json:"cache_read"`
-	CacheWrite  int           `json:"cache_write"`
-	Reasoning   int           `json:"reasoning,omitempty"` // Output 的子集
-	TotalTokens int           `json:"total_tokens"`
-	Cost        CostBreakdown `json:"cost"`
+	Input      int       `json:"input"`
+	Output     int       `json:"output"`
+	CacheRead  int       `json:"cacheRead"`
+	CacheWrite int       `json:"cacheWrite"`
+	Reasoning  *int      `json:"reasoning,omitempty"` // Output 的子集；未报告时为 nil
+	Total      int       `json:"total"`
+	Cost       UsageCost `json:"cost"`
 }
 
-// ComputeCost 按每百万 token 单价计算本次调用的成本明细。
-func (u Usage) ComputeCost(rates CostRates) CostBreakdown {
+// ModelCostTier 是按输入 token 阈值分档的阶梯单价，单位为人民币元 / 1M tokens。
+type ModelCostTier struct {
+	InputTokensAbove int     `json:"inputTokensAbove" yaml:"inputTokensAbove"`
+	Input            float64 `json:"input" yaml:"input"`
+	Output           float64 `json:"output" yaml:"output"`
+	CacheRead        float64 `json:"cacheRead" yaml:"cacheRead"`
+	CacheWrite       float64 `json:"cacheWrite" yaml:"cacheWrite"`
+}
+
+// ModelCost 是四个方向的单价及可选阶梯定价，单位为人民币元 / 1M tokens。
+type ModelCost struct {
+	Input      float64         `json:"input" yaml:"input"`
+	Output     float64         `json:"output" yaml:"output"`
+	CacheRead  float64         `json:"cacheRead" yaml:"cacheRead"`
+	CacheWrite float64         `json:"cacheWrite" yaml:"cacheWrite"`
+	Tiers      []ModelCostTier `json:"tiers,omitempty" yaml:"tiers,omitempty"`
+}
+
+// ratesForInput 根据输入 token 数匹配适用的阶梯单价；无匹配阶梯时返回基础单价。
+func (c ModelCost) ratesForInput(inputTokens int) (in, out, cacheRead, cacheWrite float64) {
+	in, out, cacheRead, cacheWrite = c.Input, c.Output, c.CacheRead, c.CacheWrite
+	bestThreshold := -1
+	for _, tier := range c.Tiers {
+		if inputTokens > tier.InputTokensAbove && tier.InputTokensAbove >= bestThreshold {
+			bestThreshold = tier.InputTokensAbove
+			in, out, cacheRead, cacheWrite = tier.Input, tier.Output, tier.CacheRead, tier.CacheWrite
+		}
+	}
+	return in, out, cacheRead, cacheWrite
+}
+
+// ComputeCost 按每百万 token 单价（含阶梯定价）计算本次调用的成本明细。
+func (u Usage) ComputeCost(cost ModelCost) UsageCost {
 	const perMillion = 1_000_000.0
-	input := float64(u.Input) / perMillion * rates.Input
-	output := float64(u.Output) / perMillion * rates.Output
-	cacheRead := float64(u.CacheRead) / perMillion * rates.CacheRead
-	cacheWrite := float64(u.CacheWrite) / perMillion * rates.CacheWrite
-	return CostBreakdown{
+	rIn, rOut, rCacheRead, rCacheWrite := cost.ratesForInput(u.Input)
+	input := float64(u.Input) / perMillion * rIn
+	output := float64(u.Output) / perMillion * rOut
+	cacheRead := float64(u.CacheRead) / perMillion * rCacheRead
+	cacheWrite := float64(u.CacheWrite) / perMillion * rCacheWrite
+	return UsageCost{
 		Input:      input,
 		Output:     output,
 		CacheRead:  cacheRead,
@@ -104,28 +157,53 @@ func (u Usage) ComputeCost(rates CostRates) CostBreakdown {
 	}
 }
 
-// WithCost 返回填充好 Cost 明细的 Usage 副本；若 TotalTokens 为 0 则按各分项自动补齐。
-func (u Usage) WithCost(rates CostRates) Usage {
-	if u.TotalTokens == 0 {
-		u.TotalTokens = u.Input + u.Output + u.CacheRead + u.CacheWrite
+// WithCost 返回填充好 Cost 明细的 Usage 副本；若 Total 为 0 则按各分项自动补齐。
+func (u Usage) WithCost(cost ModelCost) Usage {
+	if u.Total == 0 {
+		u.Total = u.Input + u.Output + u.CacheRead + u.CacheWrite
 	}
-	u.Cost = u.ComputeCost(rates)
+	u.Cost = u.ComputeCost(cost)
 	return u
 }
 
-// ModelSpec 描述一个模型的能力和价格。
-type ModelSpec struct {
-	ID            string            `json:"id" yaml:"id"`
-	Name          string            `json:"name" yaml:"name"`
-	Provider      string            `json:"provider" yaml:"provider"`
-	API           APIKind           `json:"api" yaml:"api"`
-	BaseURL       string            `json:"base_url" yaml:"base_url"`
-	Reasoning     bool              `json:"reasoning" yaml:"reasoning"`
-	SupportsImage bool              `json:"supports_image" yaml:"supports_image"`
-	ContextWindow int               `json:"context_window" yaml:"context_window"`
-	MaxTokens     int               `json:"max_tokens" yaml:"max_tokens"`
-	Pricing       CostRates         `json:"pricing" yaml:"pricing"`
-	Headers       map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
-	// ProviderOptions 是 Provider 私有配置，由对应适配器自行解码；YAML 配置需在装配层先转成 JSON。
-	ProviderOptions json.RawMessage `json:"provider_options,omitempty"`
+// ModelPromptCache 描述模型支持的提示缓存保留时长。
+type ModelPromptCache struct {
+	Short time.Duration `json:"short,omitempty" yaml:"short,omitempty"` // 零值 = 未知，不预热；JSON 中为纳秒
+	Long  time.Duration `json:"long,omitempty" yaml:"long,omitempty"`
+}
+
+// BaseModel 是模型的基础描述字段。
+type BaseModel struct {
+	ID       ModelID           `json:"id" yaml:"id"`
+	Name     string            `json:"name" yaml:"name"`
+	API      API               `json:"api" yaml:"api"`
+	Provider ProviderID        `json:"provider" yaml:"provider"`
+	BaseURL  string            `json:"baseUrl" yaml:"baseUrl"`
+	Headers  map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	Input    []Modality        `json:"input,omitempty" yaml:"input,omitempty"`
+	Cost     ModelCost         `json:"cost" yaml:"cost"`
+}
+
+// Model 描述一个对话模型的能力、思考映射、缓存与采样配置。
+type Model struct {
+	BaseModel        `yaml:",inline"`
+	ContextWindow    int               `json:"contextWindow" yaml:"contextWindow"`
+	MaxTokens        int               `json:"maxTokens" yaml:"maxTokens"`
+	Reasoning        bool              `json:"reasoning" yaml:"reasoning"`
+	ThinkingLevelMap map[ThinkingLevel]*string  `json:"thinkingLevelMap,omitempty" yaml:"thinkingLevelMap,omitempty"`
+	PromptCache      ModelPromptCache           `json:"promptCache,omitempty" yaml:"promptCache,omitempty"`
+	SamplingParams   map[string]json.RawMessage `json:"samplingParams,omitempty" yaml:"samplingParams,omitempty"`
+}
+
+// SupportsImage 判断模型是否声明支持图片输入。
+func (m *Model) SupportsImage() bool {
+	if m == nil {
+		return false
+	}
+	for _, mod := range m.Input {
+		if mod == ModalityImage {
+			return true
+		}
+	}
+	return false
 }

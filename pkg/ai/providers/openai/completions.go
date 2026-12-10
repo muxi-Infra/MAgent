@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -18,19 +19,20 @@ import (
 func streamCompletions(
 	ctx context.Context,
 	client sdk.Client,
-	req ai.Request,
+	model *ai.Model,
+	reqCtx ai.RequestContext,
+	opts ai.StreamOptions,
 	baseOpts []option.RequestOption,
-	yield func(ai.StreamEvent, error) bool,
+	emitter *streamutil.Emitter,
 ) {
-	emitter := streamutil.NewEmitter(req, yield)
 
-	compat, err := ResolveCompat(req.Model)
+	compat, err := ResolveCompat(model)
 	if err != nil {
 		emitter.Fail(ctx, fmt.Errorf("openai: decode compat options: %w", err), ai.Usage{})
 		return
 	}
 
-	params, extraOpts, err := buildCompletionParams(req, compat)
+	params, extraOpts, err := buildCompletionParams(model, reqCtx, opts, compat)
 	if err != nil {
 		emitter.Fail(ctx, err, ai.Usage{})
 		return
@@ -92,29 +94,33 @@ func streamCompletions(
 	emitter.Done(stopReason, rawFinish, usage)
 }
 
-func buildCompletionParams(req ai.Request, compat Compat) (sdk.ChatCompletionNewParams, []option.RequestOption, error) {
+func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions, compat Compat) (sdk.ChatCompletionNewParams, []option.RequestOption, error) {
 	var extraOpts []option.RequestOption
 
-	messages, msgOpts, err := convertCompletionMessages(req.System, req.Messages, compat)
+	messages, msgOpts, err := convertCompletionMessages(reqCtx.System.FullText(), reqCtx.Messages, compat)
 	if err != nil {
 		return sdk.ChatCompletionNewParams{}, nil, err
 	}
 	extraOpts = append(extraOpts, msgOpts...)
 
 	params := sdk.ChatCompletionNewParams{
-		Model:    shared.ChatModel(req.Model.ID),
+		Model:    shared.ChatModel(model.ID),
 		Messages: messages,
 	}
 
-	if req.Temperature != nil {
-		params.Temperature = sdk.Float(*req.Temperature)
+	if opts.Temperature != nil {
+		params.Temperature = sdk.Float(*opts.Temperature)
 	}
-	if req.MaxTokens != nil {
+	maxTokens := opts.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = model.MaxTokens
+	}
+	if maxTokens > 0 {
 		switch compat.MaxTokensField {
 		case MaxTokensFieldMaxCompletionTokens:
-			params.MaxCompletionTokens = sdk.Int(int64(*req.MaxTokens))
+			params.MaxCompletionTokens = sdk.Int(int64(maxTokens))
 		default:
-			params.MaxTokens = sdk.Int(int64(*req.MaxTokens))
+			params.MaxTokens = sdk.Int(int64(maxTokens))
 		}
 	}
 	if compat.SupportsUsageInStreaming != nil && *compat.SupportsUsageInStreaming {
@@ -123,14 +129,12 @@ func buildCompletionParams(req ai.Request, compat Compat) (sdk.ChatCompletionNew
 		}
 	}
 
-	if len(req.Tools) > 0 {
-		tools := make([]sdk.ChatCompletionToolParam, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			var schemaMap map[string]any
-			if len(t.Parameters) > 0 {
-				if err := json.Unmarshal(t.Parameters, &schemaMap); err != nil {
-					return sdk.ChatCompletionNewParams{}, nil, fmt.Errorf("openai: invalid tool schema for %q: %w", t.Name, err)
-				}
+	if len(reqCtx.System.Tools) > 0 {
+		tools := make([]sdk.ChatCompletionToolParam, 0, len(reqCtx.System.Tools))
+		for _, t := range reqCtx.System.Tools {
+			schemaMap, err := streamutil.DecodeToolSchema("openai", t)
+			if err != nil {
+				return sdk.ChatCompletionNewParams{}, nil, err
 			}
 			fn := shared.FunctionDefinitionParam{
 				Name:       t.Name,
@@ -139,25 +143,15 @@ func buildCompletionParams(req ai.Request, compat Compat) (sdk.ChatCompletionNew
 			if t.Description != "" {
 				fn.Description = sdk.String(t.Description)
 			}
-			if compat.SupportsStrictTools != nil && *compat.SupportsStrictTools && t.Strict != nil {
-				fn.Strict = sdk.Bool(*t.Strict)
-			}
 			tools = append(tools, sdk.ChatCompletionToolParam{Function: fn})
 		}
 		params.Tools = tools
-
-		switch req.ToolChoice {
-		case ai.ToolChoiceAuto:
-			params.ToolChoice = sdk.ChatCompletionToolChoiceOptionUnionParam{OfAuto: sdk.String("auto")}
-		case ai.ToolChoiceNone:
-			params.ToolChoice = sdk.ChatCompletionToolChoiceOptionUnionParam{OfAuto: sdk.String("none")}
-		}
 	}
 
-	extraOpts = append(extraOpts, applyCompletionThinking(&params, req.Thinking, compat)...)
+	extraOpts = append(extraOpts, applyCompletionThinking(&params, opts.ThinkingLevel, compat)...)
 
-	if shouldSendPromptCacheKey(req, compat) {
-		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", req.SessionID))
+	if shouldSendPromptCacheKey(model, opts, compat) {
+		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", opts.SessionID))
 	}
 
 	return params, extraOpts, nil
@@ -192,7 +186,7 @@ func convertCompletionMessages(
 			}
 		case *ai.ToolResultMessage:
 			idx := len(out)
-			out = append(out, sdk.ToolMessage(streamutil.JoinTextBlocks(m.Content), m.ToolCallID))
+			out = append(out, sdk.ToolMessage(streamutil.JoinTextContents(m.Content), m.ToolCallID))
 			if m.ToolName != "" && compat.RequiresToolResultName != nil && *compat.RequiresToolResultName {
 				extraOpts = append(extraOpts, option.WithJSONSet(fmt.Sprintf("messages.%d.name", idx), m.ToolName))
 			}
@@ -217,23 +211,23 @@ func convertCompletionMessages(
 
 func convertCompletionUserMessage(m *ai.UserMessage) sdk.ChatCompletionMessageParamUnion {
 	hasImage := false
-	for _, blk := range m.Content {
-		if _, ok := blk.(ai.ImageBlock); ok {
+	for _, content := range m.Content {
+		if _, ok := content.(ai.ImageContent); ok {
 			hasImage = true
 			break
 		}
 	}
 	if !hasImage {
-		return sdk.UserMessage(streamutil.JoinTextBlocks(m.Content))
+		return sdk.UserMessage(streamutil.JoinTextContents(m.Content))
 	}
 
 	parts := make([]sdk.ChatCompletionContentPartUnionParam, 0, len(m.Content))
-	for _, blk := range m.Content {
-		switch b := blk.(type) {
-		case ai.TextBlock:
-			parts = append(parts, sdk.TextContentPart(b.Text))
-		case ai.ImageBlock:
-			url := fmt.Sprintf("data:%s;base64,%s", b.MIMEType, b.Data)
+	for _, content := range m.Content {
+		switch c := content.(type) {
+		case ai.TextContent:
+			parts = append(parts, sdk.TextContentPart(c.Text))
+		case ai.ImageContent:
+			url := fmt.Sprintf("data:%s;base64,%s", c.MIMEType, base64.StdEncoding.EncodeToString(c.Data))
 			parts = append(parts, sdk.ImageContentPart(sdk.ChatCompletionContentPartImageImageURLParam{
 				URL: url,
 			}))
@@ -248,21 +242,21 @@ func convertCompletionAssistantMessage(m *ai.AssistantMessage, compat Compat) (s
 		thinkBuf  strings.Builder
 		toolCalls []sdk.ChatCompletionMessageToolCallParam
 	)
-	for _, blk := range m.Content {
-		switch b := blk.(type) {
-		case ai.TextBlock:
-			textBuf.WriteString(b.Text)
-		case ai.ThinkingBlock:
-			thinkBuf.WriteString(b.Thinking)
-		case ai.ToolCallBlock:
-			args := strings.TrimSpace(string(b.Arguments))
+	for _, content := range m.Content {
+		switch c := content.(type) {
+		case ai.TextContent:
+			textBuf.WriteString(c.Text)
+		case ai.ThinkingContent:
+			thinkBuf.WriteString(c.Thinking)
+		case ai.ToolCall:
+			args := strings.TrimSpace(string(c.Arguments))
 			if args == "" {
 				args = "{}"
 			}
 			toolCalls = append(toolCalls, sdk.ChatCompletionMessageToolCallParam{
-				ID: b.ID,
+				ID: c.ID,
 				Function: sdk.ChatCompletionMessageToolCallFunctionParam{
-					Name:      b.Name,
+					Name:      c.Name,
 					Arguments: args,
 				},
 			})
@@ -332,17 +326,22 @@ func mapCompletionUsage(u sdk.CompletionUsage) ai.Usage {
 	if input >= cached {
 		input -= cached
 	}
+	reasoningVal := int(u.CompletionTokensDetails.ReasoningTokens)
+	var reasoning *int
+	if reasoningVal > 0 {
+		reasoning = &reasoningVal
+	}
 	return ai.Usage{
-		Input:       input,
-		Output:      int(u.CompletionTokens),
-		CacheRead:   cached,
-		Reasoning:   int(u.CompletionTokensDetails.ReasoningTokens),
-		TotalTokens: int(u.TotalTokens),
+		Input:     input,
+		Output:    int(u.CompletionTokens),
+		CacheRead: cached,
+		Reasoning: reasoning,
+		Total:     int(u.TotalTokens),
 	}
 }
 
-func shouldSendPromptCacheKey(req ai.Request, compat Compat) bool {
-	if req.SessionID == "" {
+func shouldSendPromptCacheKey(model *ai.Model, opts ai.StreamOptions, compat Compat) bool {
+	if opts.SessionID == "" {
 		return false
 	}
 	switch compat.PromptCacheKeyMode {
@@ -351,7 +350,7 @@ func shouldSendPromptCacheKey(req ai.Request, compat Compat) bool {
 	case PromptCacheKeyDisabled:
 		return false
 	default: // PromptCacheKeyAuto: 仅对确认支持的 OpenAI 官方端点默认发送
-		base := strings.ToLower(strings.TrimSpace(req.Model.BaseURL))
+		base := strings.ToLower(strings.TrimSpace(model.BaseURL))
 		return base == "" || strings.Contains(base, "api.openai.com")
 	}
 }
@@ -359,23 +358,23 @@ func shouldSendPromptCacheKey(req ai.Request, compat Compat) bool {
 func mapCompletionStopReason(raw string, compat Compat, hasTools bool) ai.StopReason {
 	if compat.SupportsFinishReason != nil && !*compat.SupportsFinishReason {
 		if hasTools {
-			return ai.StopToolUse
+			return ai.StopReasonToolUse
 		}
-		return ai.StopNormal
+		return ai.StopReasonStop
 	}
 	switch raw {
 	case "tool_calls", "function_call":
-		return ai.StopToolUse
+		return ai.StopReasonToolUse
 	case "length":
-		return ai.StopLength
+		return ai.StopReasonLength
 	case "content_filter":
-		return ai.StopError
+		return ai.StopReasonError
 	case "stop", "":
 		if hasTools {
-			return ai.StopToolUse
+			return ai.StopReasonToolUse
 		}
-		return ai.StopNormal
+		return ai.StopReasonStop
 	default:
-		return ai.StopNormal
+		return ai.StopReasonStop
 	}
 }

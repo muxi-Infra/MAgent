@@ -51,54 +51,61 @@ func TestGoogleStreamThinkingTextToolAndCost(t *testing.T) {
 	}
 
 	p := google.New(google.WithHTTPClient(client))
-	req := ai.Request{
-		Model: ai.ModelSpec{
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
 			ID:       "gemini-2.5-pro",
 			Provider: "google",
 			API:      ai.APIGoogleGenAI,
 			BaseURL:  "https://generativelanguage.googleapis.com",
-			Pricing: ai.CostRates{
+			Cost: ai.ModelCost{
 				Input:     10,
 				Output:    40,
 				CacheRead: 2.5,
 			},
 		},
-		APIKey:   "AIza-test",
-		System:   "be concise",
-		Thinking: ai.ThinkingLow,
-		Tools: []ai.ToolDecl{{
-			Name:        "search",
-			Description: "web search",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
-		}},
+	}
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text: "be concise",
+			Tools: []ai.Tool{{
+				Name:        "search",
+				Description: "web search",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`),
+			}},
+		},
 		Messages: []ai.Message{
 			ai.NewUserText("search magent"),
 		},
-		SamplingParams: map[string]any{"top_p": 0.85},
+	}
+	opts := ai.StreamOptions{
+		Ctx:            context.Background(),
+		APIKey:         "AIza-test",
+		ThinkingLevel:  ai.ThinkingLow,
+		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.85`)},
 	}
 
-	msg, err := ai.Complete(context.Background(), p, req)
+	msg, err := p.StreamSimple(model, reqCtx, opts).Result()
 	if err != nil {
-		t.Fatalf("Complete error: %v", err)
+		t.Fatalf("Result error: %v", err)
 	}
 	if gotAPIKey != "AIza-test" {
 		t.Fatalf("x-goog-api-key = %q, want AIza-test", gotAPIKey)
 	}
-	if msg.StopReason != ai.StopToolUse || msg.ResponseID != "resp_g1" || msg.ResponseModel != "gemini-2.5-pro" {
+	if msg.StopReason != ai.StopReasonToolUse || msg.ResponseID != "resp_g1" || msg.ResponseModel != "gemini-2.5-pro" {
 		t.Fatalf("unexpected msg metadata: %+v", msg)
 	}
 	if len(msg.Content) != 3 {
 		t.Fatalf("expected 3 content blocks, got %d", len(msg.Content))
 	}
-	tb, ok := msg.Content[0].(ai.ThinkingBlock)
-	if !ok || tb.Thinking != "analyzing..." || tb.ThinkingSignature != "c2lnMQ==" {
+	tb, ok := msg.Content[0].(ai.ThinkingContent)
+	if !ok || tb.Thinking != "analyzing..." || tb.Signature != "c2lnMQ==" {
 		t.Fatalf("unexpected thinking block: %+v", msg.Content[0])
 	}
-	tc, ok := msg.Content[2].(ai.ToolCallBlock)
+	tc, ok := msg.Content[2].(ai.ToolCall)
 	if !ok || tc.Name != "search" || tc.ThoughtSignature != "c2lnMg==" {
 		t.Fatalf("unexpected tool call block: %+v", msg.Content[2])
 	}
-	if msg.Usage.Input != 700 || msg.Usage.CacheRead != 300 || msg.Usage.Output != 150 || msg.Usage.Reasoning != 50 {
+	if msg.Usage.Input != 700 || msg.Usage.CacheRead != 300 || msg.Usage.Output != 150 || msg.Usage.Reasoning == nil || *msg.Usage.Reasoning != 50 {
 		t.Fatalf("unexpected usage: %+v", msg.Usage)
 	}
 	if msg.Usage.Cost.Total <= 0 {
@@ -121,31 +128,43 @@ func TestGoogleExtraSamplingParamsAndUnsupportedAPI(t *testing.T) {
 	}
 
 	p := google.New(google.WithHTTPClient(client))
-	_, err := ai.Complete(context.Background(), p, ai.Request{
-		Model: ai.ModelSpec{
-			ID:      "gemini-2.5-pro",
-			API:     ai.APIGoogleGenAI,
-			BaseURL: "https://generativelanguage.googleapis.com",
+	_, err := p.Stream(
+		&ai.Model{
+			BaseModel: ai.BaseModel{
+				ID:      "gemini-2.5-pro",
+				API:     ai.APIGoogleGenAI,
+				BaseURL: "https://generativelanguage.googleapis.com",
+			},
 		},
-		APIKey:         "AIza-test",
-		Messages:       []ai.Message{ai.NewUserText("hi")},
-		SamplingParams: map[string]any{"top_p": 0.9, "custom_flag": "yes"},
-	})
+		ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+		ai.StreamOptions{
+			Ctx:    context.Background(),
+			APIKey: "AIza-test",
+			SamplingParams: map[string]json.RawMessage{
+				"top_p":       json.RawMessage(`0.9`),
+				"custom_flag": json.RawMessage(`"yes"`),
+			},
+		},
+	).Result()
 	if err != nil {
-		t.Fatalf("Complete error: %v", err)
+		t.Fatalf("Result error: %v", err)
 	}
 	genCfg, _ := gotBody["generationConfig"].(map[string]any)
 	if genCfg["topP"] == nil || genCfg["custom_flag"] != "yes" {
 		t.Fatalf("expected topP and custom_flag in generationConfig, got %v", genCfg)
 	}
 
-	partial, err := ai.Complete(context.Background(), p, ai.Request{
-		Model: ai.ModelSpec{
-			ID:  "gpt-4o",
-			API: ai.APIOpenAICompletions,
+	partial, err := p.Stream(
+		&ai.Model{
+			BaseModel: ai.BaseModel{
+				ID:  "gpt-4o",
+				API: ai.APIOpenAICompletions,
+			},
 		},
-	})
-	if err == nil || partial == nil || partial.StopReason != ai.StopError {
-		t.Fatalf("expected StopError on unsupported APIKind, got partial=%+v err=%v", partial, err)
+		ai.RequestContext{},
+		ai.StreamOptions{Ctx: context.Background()},
+	).Result()
+	if err == nil || partial == nil || partial.StopReason != ai.StopReasonError {
+		t.Fatalf("expected StopReasonError on unsupported API, got partial=%+v err=%v", partial, err)
 	}
 }

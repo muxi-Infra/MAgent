@@ -112,6 +112,6 @@ func (m *UserMessage) Timestamp() time.Time       { return m.At }
 func (m *AssistantMessage) Timestamp() time.Time  { return m.At }
 func (m *ToolResultMessage) Timestamp() time.Time { return m.At }
 
-func (*UserMessage) isMessage()      {}
-func (*AssistantMessage) isMessage() {}
+func (*UserMessage) isMessage()       {}
+func (*AssistantMessage) isMessage()  {}
 func (*ToolResultMessage) isMessage() {}

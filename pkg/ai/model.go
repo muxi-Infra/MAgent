@@ -1,8 +1,8 @@
 package ai
 
-// 本文件承载 Model、Usage、StopReason 
+// 本文件承载 Model、Usage、StopReason
 
-//协议类型
+// 协议类型
 type APIKind string
 
 const (
@@ -12,7 +12,7 @@ const (
 	APIGoogleGenAI       APIKind = "google-generative-ai"
 )
 
-//思考档位
+// 思考档位
 type ThinkingLevel string
 
 const (
@@ -23,7 +23,7 @@ const (
 	ThinkingHigh    ThinkingLevel = "high"
 )
 
-//终止原因
+// 终止原因
 type StopReason string
 
 const (

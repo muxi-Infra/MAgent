@@ -1,3 +1,9 @@
+package ai
+
+import (
+	"encoding/json"
+)
+
 type blockJSON struct {
 	Type       BlockType       `json:"type"`
 	Text       string          `json:"text,omitempty"`
@@ -14,8 +20,3 @@ type blockJSON struct {
 	ThoughtSig string          `json:"thought_signature,omitempty"`
 }
 
-func MarshalBlock(b Block) ([]byte, error)
-func UnmarshalBlock(data []byte) (Block, error)
-
-func MarshalMessage(m Message) ([]byte, error)
-func UnmarshalMessage(data []byte) (Message, error)

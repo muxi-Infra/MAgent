@@ -17,7 +17,7 @@ const (
 	BlockTypeText     BlockType = "text"
 	BlockTypeThinking BlockType = "thinking"
 	BlockTypeImage    BlockType = "image"
-	BlockTypeToolCall BlockType = "toolCall"
+	BlockTypeToolCall BlockType = "tool_call"
 )
 
 // Block 是消息内容的封闭接口，只有四种实现。
@@ -35,22 +35,22 @@ type TextBlock struct {
 // ThinkingBlock 是思考块。
 type ThinkingBlock struct {
 	Thinking          string `json:"thinking"`
-	ThinkingSignature string `json:"thinking_signature,omitempty"`
+	ThinkingSignature string `json:"thinking_signature,omitempty"` // 供应商推理字段名或签名
 	Redacted          bool   `json:"redacted,omitempty"`
 }
 
 // ImageBlock 是图片块。
 type ImageBlock struct {
-	Data     string `json:"data"`
-	MIMEType string `json:"mime_type"`
+	Data     string `json:"data"`      // base64
+	MIMEType string `json:"mime_type"` // 例如 "image/png"
 }
 
 // ToolCallBlock 是工具调用块。
 type ToolCallBlock struct {
 	ID               string          `json:"id"`
 	Name             string          `json:"name"`
-	Arguments        json.RawMessage `json:"arguments"`
-	ArgumentsError   string          `json:"arguments_error,omitempty"`
+	Arguments        json.RawMessage `json:"arguments"`                 // JSON object
+	ArgumentsError   string          `json:"arguments_error,omitempty"` // 流结束时非法 JSON 诊断，供校验层显式报错
 	ThoughtSignature string          `json:"thought_signature,omitempty"`
 }
 
@@ -78,7 +78,7 @@ type Role string
 const (
 	RoleUser       Role = "user"
 	RoleAssistant  Role = "assistant"
-	RoleToolResult Role = "toolResult"
+	RoleToolResult Role = "tool_result"
 )
 
 // Message 是对话消息的封闭接口，只有三种实现。
@@ -116,7 +116,7 @@ type ToolResultMessage struct {
 	ToolCallID string          `json:"tool_call_id"`
 	ToolName   string          `json:"tool_name"`
 	Content    []Block         `json:"content"`
-	Details    json.RawMessage `json:"details,omitempty"`
+	Details    json.RawMessage `json:"details,omitempty"` // 供 UI/日志消费，不发给模型
 	IsError    bool            `json:"is_error,omitempty"`
 	Duration   Millis          `json:"duration_ms,omitempty"`
 	At         time.Time       `json:"timestamp"`

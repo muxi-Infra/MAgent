@@ -19,4 +19,3 @@ type blockJSON struct {
 	ArgsError  string          `json:"arguments_error,omitempty"`
 	ThoughtSig string          `json:"thought_signature,omitempty"`
 }
-

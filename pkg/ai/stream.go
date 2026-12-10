@@ -1,19 +1,20 @@
-package stream
+package ai
 
 import (
 	"context"
 	"errors"
 	"iter"
-
-	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-// Event 是模型调用流中的事件。
-type Event interface{ isStreamEvent() }
+// ErrIncompleteStream 表示流正常结束但未产出 StreamDoneEvent。
+var ErrIncompleteStream = errors.New("ai: stream ended without done message")
+
+// StreamEvent 是模型调用流中的事件，统一使用值类型。
+type StreamEvent interface{ isStreamEvent() }
 
 type (
-	// StartEvent 表示流开始，携带半成品消息。
-	StartEvent struct{ Partial *ai.AssistantMessage }
+	// StreamStartEvent 表示流开始，携带半成品消息。
+	StreamStartEvent struct{ Partial *AssistantMessage }
 	// TextStartEvent 表示正文块开始。
 	TextStartEvent struct{ Index int }
 	// TextDeltaEvent 表示正文增量。
@@ -51,15 +52,15 @@ type (
 	// ToolCallEndEvent 表示工具调用结束。
 	ToolCallEndEvent struct {
 		Index    int
-		ToolCall ai.ToolCallBlock
+		ToolCall ToolCallBlock
 	}
-	// DoneEvent 表示流正常结束。
-	DoneEvent struct{ Message *ai.AssistantMessage }
-	// ErrorEvent 表示流异常结束。
-	ErrorEvent struct{ Partial *ai.AssistantMessage }
+	// StreamDoneEvent 表示流正常结束，携带完整消息与用量。
+	StreamDoneEvent struct{ Message *AssistantMessage }
+	// StreamErrorEvent 表示流异常结束，携带已产出的半成品消息。
+	StreamErrorEvent struct{ Partial *AssistantMessage }
 )
 
-func (StartEvent) isStreamEvent()         {}
+func (StreamStartEvent) isStreamEvent()   {}
 func (TextStartEvent) isStreamEvent()     {}
 func (TextDeltaEvent) isStreamEvent()     {}
 func (TextEndEvent) isStreamEvent()       {}
@@ -69,34 +70,34 @@ func (ThinkingEndEvent) isStreamEvent()   {}
 func (ToolCallStartEvent) isStreamEvent() {}
 func (ToolCallDeltaEvent) isStreamEvent() {}
 func (ToolCallEndEvent) isStreamEvent()   {}
-func (DoneEvent) isStreamEvent()          {}
-func (ErrorEvent) isStreamEvent()         {}
+func (StreamDoneEvent) isStreamEvent()    {}
+func (StreamErrorEvent) isStreamEvent()   {}
 
 // Provider 是模型调用流的提供者。
 type Provider interface {
-	Stream(ctx context.Context, req ai.Request) iter.Seq2[Event, error]
+	Stream(ctx context.Context, req Request) iter.Seq2[StreamEvent, error]
 }
 
-// ProviderMiddleware 是模型调用流提供者的中间件。
+// ProviderMiddleware 是模型调用流提供者的中间件，用于组合重试、观测等横切能力。
 type ProviderMiddleware func(next Provider) Provider
 
-// Complete 完成模型调用流，返回最终消息。
-func Complete(ctx context.Context, p Provider, req ai.Request) (*ai.AssistantMessage, error) {
-	var final, partial *ai.AssistantMessage
+// Complete 消费模型调用流并返回最终消息；出错时尽可能保留已产出的部分消息。
+func Complete(ctx context.Context, p Provider, req Request) (*AssistantMessage, error) {
+	var final, partial *AssistantMessage
 	for ev, err := range p.Stream(ctx, req) {
-		if ee, ok := ev.(ErrorEvent); ok && ee.Partial != nil {
+		if ee, ok := ev.(StreamErrorEvent); ok && ee.Partial != nil {
 			partial = ee.Partial
 		}
 		if err != nil {
 			return partial, err
 		}
-		if done, ok := ev.(DoneEvent); ok {
+		if done, ok := ev.(StreamDoneEvent); ok {
 			final = done.Message
 		}
 	}
 	if final == nil {
-		// 避免流提前结束时返回 (nil, nil) 导致调用方空指针解引用
-		return partial, errors.New("stream: ended without done message")
+		// 保证流提前结束且缺失终态消息时显式返回哨兵错误，供调用方按契约判定
+		return partial, ErrIncompleteStream
 	}
 	return final, nil
 }

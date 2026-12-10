@@ -10,7 +10,7 @@ import (
 // APIKind 是协议类型，决定用哪个适配器。
 type APIKind string
 
-// APIOpenAICompletions 等是已支持的协议类型。
+// APIOpenAICompletions 等是已定义的协议类型，对应适配器尚未实现。
 const (
 	APIOpenAICompletions APIKind = "openai-completions"
 	APIOpenAIResponses   APIKind = "openai-responses"
@@ -37,7 +37,7 @@ type StopReason string
 const (
 	StopNormal  StopReason = "stop"
 	StopLength  StopReason = "length"
-	StopToolUse StopReason = "toolUse"
+	StopToolUse StopReason = "tool_use"
 	StopAborted StopReason = "aborted"
 	StopError   StopReason = "error"
 )
@@ -60,7 +60,7 @@ func (m *Millis) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// CostRates 是四个方向的单价。
+// CostRates 是四个方向的单价，单位为人民币元 / 1M tokens。
 type CostRates struct {
 	Input      float64 `json:"input" yaml:"input"`
 	Output     float64 `json:"output" yaml:"output"`
@@ -68,7 +68,7 @@ type CostRates struct {
 	CacheWrite float64 `json:"cache_write" yaml:"cache_write"`
 }
 
-// CostBreakdown 是这次调用的成本明细。
+// CostBreakdown 是这次调用的成本明细，单位为人民币元。
 type CostBreakdown struct {
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`
@@ -83,7 +83,7 @@ type Usage struct {
 	Output      int           `json:"output"`
 	CacheRead   int           `json:"cache_read"`
 	CacheWrite  int           `json:"cache_write"`
-	Reasoning   int           `json:"reasoning,omitempty"`
+	Reasoning   int           `json:"reasoning,omitempty"` // Output 的子集
 	TotalTokens int           `json:"total_tokens"`
 	Cost        CostBreakdown `json:"cost"`
 }
@@ -101,20 +101,6 @@ type ModelSpec struct {
 	MaxTokens     int               `json:"max_tokens" yaml:"max_tokens"`
 	Pricing       CostRates         `json:"pricing" yaml:"pricing"`
 	Headers       map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
-	Compat        *OpenAICompat     `json:"compat,omitempty" yaml:"compat,omitempty"`
-}
-
-// OpenAICompat 是 OpenAI 兼容端点的方言开关。
-type OpenAICompat struct {
-	MaxTokensField                      string `json:"max_tokens_field" yaml:"max_tokens_field"`
-	SupportsDeveloperRole               bool   `json:"supports_developer_role" yaml:"supports_developer_role"`
-	SupportsUsageInStreaming            bool   `json:"supports_usage_in_streaming" yaml:"supports_usage_in_streaming"`
-	SupportsFinishReason                bool   `json:"supports_finish_reason" yaml:"supports_finish_reason"`
-	SupportsStrictTools                 bool   `json:"supports_strict_tools" yaml:"supports_strict_tools"`
-	RequiresNonNullAssistantContent     bool   `json:"requires_non_null_assistant_content" yaml:"requires_non_null_assistant_content"`
-	RequiresToolResultName              bool   `json:"requires_tool_result_name" yaml:"requires_tool_result_name"`
-	RequiresAssistantAfterToolResult    bool   `json:"requires_assistant_after_tool_result" yaml:"requires_assistant_after_tool_result"`
-	RequiresReasoningContentOnAssistant bool   `json:"requires_reasoning_content_on_assistant" yaml:"requires_reasoning_content_on_assistant"`
-	ThinkingFormat                      string `json:"thinking_format" yaml:"thinking_format"`
-	PromptCacheKeyMode                  string `json:"prompt_cache_key_mode" yaml:"prompt_cache_key_mode"`
+	// ProviderOptions 是 Provider 私有配置，由对应适配器自行解码；YAML 配置需在装配层先转成 JSON。
+	ProviderOptions json.RawMessage `json:"provider_options,omitempty"`
 }

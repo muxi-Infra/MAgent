@@ -88,6 +88,31 @@ type Usage struct {
 	Cost        CostBreakdown `json:"cost"`
 }
 
+// ComputeCost 按每百万 token 单价计算本次调用的成本明细。
+func (u Usage) ComputeCost(rates CostRates) CostBreakdown {
+	const perMillion = 1_000_000.0
+	input := float64(u.Input) / perMillion * rates.Input
+	output := float64(u.Output) / perMillion * rates.Output
+	cacheRead := float64(u.CacheRead) / perMillion * rates.CacheRead
+	cacheWrite := float64(u.CacheWrite) / perMillion * rates.CacheWrite
+	return CostBreakdown{
+		Input:      input,
+		Output:     output,
+		CacheRead:  cacheRead,
+		CacheWrite: cacheWrite,
+		Total:      input + output + cacheRead + cacheWrite,
+	}
+}
+
+// WithCost 返回填充好 Cost 明细的 Usage 副本；若 TotalTokens 为 0 则按各分项自动补齐。
+func (u Usage) WithCost(rates CostRates) Usage {
+	if u.TotalTokens == 0 {
+		u.TotalTokens = u.Input + u.Output + u.CacheRead + u.CacheWrite
+	}
+	u.Cost = u.ComputeCost(rates)
+	return u
+}
+
 // ModelSpec 描述一个模型的能力和价格。
 type ModelSpec struct {
 	ID            string            `json:"id" yaml:"id"`

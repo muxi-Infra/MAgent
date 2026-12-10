@@ -1,5 +1,12 @@
 package openai
 
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/muxi-Infra/MAgent/pkg/ai"
+)
+
 // 本文件承载 OpenAI 兼容端点的方言开关
 
 // MaxTokensField 是最大输出 token 的字段名。
@@ -72,6 +79,47 @@ func (c Compat) Resolve() Compat {
 	out.RequiresAssistantAfterToolResult = orDefault(out.RequiresAssistantAfterToolResult, false)
 	out.RequiresReasoningContentOnAssistant = orDefault(out.RequiresReasoningContentOnAssistant, false)
 	return out
+}
+
+// ResolveCompat 解析并补齐最终生效的 Compat：
+// 1. 优先从 spec.ProviderOptions 解码显式配置；
+// 2. 对未显式指定的字段，按 spec.Provider / spec.BaseURL 做轻量厂商推断；
+// 3. 其余字段由 Compat.Resolve() 补齐 OpenAI 官方默认值。
+func ResolveCompat(spec ai.ModelSpec) (Compat, error) {
+	var c Compat
+	if len(spec.ProviderOptions) > 0 && string(spec.ProviderOptions) != "null" {
+		if err := json.Unmarshal(spec.ProviderOptions, &c); err != nil {
+			return Compat{}, err
+		}
+	}
+	c = applyVendorDefaults(c, spec)
+	return c.Resolve(), nil
+}
+
+func applyVendorDefaults(c Compat, spec ai.ModelSpec) Compat {
+	hint := strings.ToLower(spec.Provider + " " + spec.BaseURL)
+	switch {
+	case strings.Contains(hint, "deepseek"):
+		if c.ThinkingFormat == "" {
+			c.ThinkingFormat = ThinkingFormatDeepSeek
+		}
+		if c.RequiresReasoningContentOnAssistant == nil {
+			c.RequiresReasoningContentOnAssistant = orDefault(nil, true)
+		}
+	case strings.Contains(hint, "dashscope") || strings.Contains(hint, "qwen"):
+		if c.ThinkingFormat == "" {
+			c.ThinkingFormat = ThinkingFormatQwen
+		}
+	case strings.Contains(hint, "bigmodel") || strings.Contains(hint, "zhipu") || strings.Contains(hint, "zai"):
+		if c.ThinkingFormat == "" {
+			c.ThinkingFormat = ThinkingFormatZai
+		}
+	case strings.Contains(hint, "openrouter"):
+		if c.ThinkingFormat == "" {
+			c.ThinkingFormat = ThinkingFormatOpenRouter
+		}
+	}
+	return c
 }
 
 func orDefault(v *bool, def bool) *bool {

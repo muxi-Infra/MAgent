@@ -1,3 +1,4 @@
+// Package openai 实现 OpenAI Chat Completions 协议翻译器。
 package openai
 
 // 本文件承载 OpenAI 兼容端点的方言开关

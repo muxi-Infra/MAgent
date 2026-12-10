@@ -17,6 +17,9 @@ type APIError struct {
 	Retryable  bool
 }
 
+// ErrAuthMissing 表示没有提供 API Key 或认证头。
+var ErrAuthMissing = errors.New("ai: missing credentials")
+
 // Error 实现 error 接口。
 func (e *APIError) Error() string {
 	if e.Code != "" {

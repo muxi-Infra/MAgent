@@ -78,6 +78,14 @@ type Provider interface {
 	Stream(ctx context.Context, req Request) iter.Seq2[StreamEvent, error]
 }
 
+// ProviderFunc 把函数适配成 Provider，测试和中间件用。
+type ProviderFunc func(ctx context.Context, req Request) iter.Seq2[StreamEvent, error]
+
+// Stream 实现 Provider。
+func (f ProviderFunc) Stream(ctx context.Context, req Request) iter.Seq2[StreamEvent, error] {
+	return f(ctx, req)
+}
+
 // ProviderMiddleware 是模型调用流提供者的中间件，用于组合重试、观测等横切能力。
 type ProviderMiddleware func(next Provider) Provider
 

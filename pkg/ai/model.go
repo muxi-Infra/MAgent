@@ -2,9 +2,10 @@ package ai
 
 // 本文件承载 Model、Usage、StopReason
 
-// 协议类型
+// APIKind 是协议类型，决定用哪个适配器。
 type APIKind string
 
+// APIOpenAICompletions 等是已支持的协议类型。
 const (
 	APIOpenAICompletions APIKind = "openai-completions"
 	APIOpenAIResponses   APIKind = "openai-responses"
@@ -12,9 +13,10 @@ const (
 	APIGoogleGenAI       APIKind = "google-generative-ai"
 )
 
-// 思考档位
+// ThinkingLevel 是统一的思考档位。
 type ThinkingLevel string
 
+// ThinkingOff 等是思考档位，由适配器落地成 provider 参数。
 const (
 	ThinkingOff     ThinkingLevel = "off"
 	ThinkingMinimal ThinkingLevel = "minimal"
@@ -23,9 +25,10 @@ const (
 	ThinkingHigh    ThinkingLevel = "high"
 )
 
-// 终止原因
+// StopReason 是统一后的终止原因。
 type StopReason string
 
+// StopNormal 等是终止原因。
 const (
 	StopNormal  StopReason = "stop"
 	StopLength  StopReason = "length"
@@ -34,6 +37,7 @@ const (
 	StopError   StopReason = "error"
 )
 
+// CostRates 是四个方向的单价。
 type CostRates struct {
 	Input      float64 `json:"input" yaml:"input"`
 	Output     float64 `json:"output" yaml:"output"`
@@ -41,6 +45,7 @@ type CostRates struct {
 	CacheWrite float64 `json:"cache_write" yaml:"cache_write"`
 }
 
+// CostBreakdown 是这次调用的成本明细。
 type CostBreakdown struct {
 	Input      float64 `json:"input"`
 	Output     float64 `json:"output"`
@@ -49,6 +54,7 @@ type CostBreakdown struct {
 	Total      float64 `json:"total"`
 }
 
+// Usage 是一次调用的用量统计。
 type Usage struct {
 	Input       int           `json:"input"`
 	Output      int           `json:"output"`
@@ -59,6 +65,7 @@ type Usage struct {
 	Cost        CostBreakdown `json:"cost"`
 }
 
+// ModelSpec 描述一个模型的能力和价格。
 type ModelSpec struct {
 	ID            string            `json:"id" yaml:"id"`
 	Name          string            `json:"name" yaml:"name"`
@@ -74,6 +81,7 @@ type ModelSpec struct {
 	Compat        *OpenAICompat     `json:"compat,omitempty" yaml:"compat,omitempty"`
 }
 
+// OpenAICompat 是 OpenAI 兼容端点的方言开关。
 type OpenAICompat struct {
 	MaxTokensField                      string `json:"max_tokens_field" yaml:"max_tokens_field"`
 	SupportsDeveloperRole               bool   `json:"supports_developer_role" yaml:"supports_developer_role"`

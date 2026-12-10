@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// 内容块类型
+// BlockType 是内容块的类型。
 type BlockType string
 
+// BlockTypeText 等是内容块的四种类型。
 const (
 	BlockTypeText     BlockType = "text"
 	BlockTypeThinking BlockType = "thinking"
@@ -19,27 +20,32 @@ const (
 	BlockTypeToolCall BlockType = "toolCall"
 )
 
+// Block 是消息内容的封闭接口，只有四种实现。
 type Block interface {
 	BlockType() BlockType
 	isBlock()
 }
 
+// TextBlock 是文本块。
 type TextBlock struct {
 	Text          string `json:"text"`
 	TextSignature string `json:"text_signature,omitempty"`
 }
 
+// ThinkingBlock 是思考块。
 type ThinkingBlock struct {
 	Thinking          string `json:"thinking"`
 	ThinkingSignature string `json:"thinking_signature,omitempty"`
 	Redacted          bool   `json:"redacted,omitempty"`
 }
 
+// ImageBlock 是图片块。
 type ImageBlock struct {
 	Data     string `json:"data"`
 	MIMEType string `json:"mime_type"`
 }
 
+// ToolCallBlock 是工具调用块。
 type ToolCallBlock struct {
 	ID               string          `json:"id"`
 	Name             string          `json:"name"`
@@ -48,9 +54,16 @@ type ToolCallBlock struct {
 	ThoughtSignature string          `json:"thought_signature,omitempty"`
 }
 
-func (TextBlock) BlockType() BlockType     { return BlockTypeText }
+// BlockType 返回块的类型。
+func (TextBlock) BlockType() BlockType { return BlockTypeText }
+
+// BlockType 返回块的类型。
 func (ThinkingBlock) BlockType() BlockType { return BlockTypeThinking }
-func (ImageBlock) BlockType() BlockType    { return BlockTypeImage }
+
+// BlockType 返回块的类型。
+func (ImageBlock) BlockType() BlockType { return BlockTypeImage }
+
+// BlockType 返回块的类型。
 func (ToolCallBlock) BlockType() BlockType { return BlockTypeToolCall }
 
 func (TextBlock) isBlock()     {}
@@ -58,26 +71,30 @@ func (ThinkingBlock) isBlock() {}
 func (ImageBlock) isBlock()    {}
 func (ToolCallBlock) isBlock() {}
 
+// Role 是消息角色。
 type Role string
 
+// RoleUser 等是三种消息角色。
 const (
 	RoleUser       Role = "user"
 	RoleAssistant  Role = "assistant"
 	RoleToolResult Role = "toolResult"
 )
 
+// Message 是对话消息的封闭接口，只有三种实现。
 type Message interface {
 	Role() Role
 	Timestamp() time.Time
 	isMessage()
 }
 
+// UserMessage 是用户消息。
 type UserMessage struct {
 	Content []Block   `json:"content"`
 	At      time.Time `json:"timestamp"`
 }
 
-// 诊断信息放在这里了
+// AssistantMessage 是模型回复，包含内容、用量与终止原因。
 type AssistantMessage struct {
 	Content       []Block       `json:"content"`
 	API           APIKind       `json:"api"`
@@ -94,6 +111,7 @@ type AssistantMessage struct {
 	At            time.Time     `json:"timestamp"`
 }
 
+// ToolResultMessage 是工具结果消息。
 type ToolResultMessage struct {
 	ToolCallID string          `json:"tool_call_id"`
 	ToolName   string          `json:"tool_name"`
@@ -104,12 +122,22 @@ type ToolResultMessage struct {
 	At         time.Time       `json:"timestamp"`
 }
 
-func (*UserMessage) Role() Role       { return RoleUser }
-func (*AssistantMessage) Role() Role  { return RoleAssistant }
+// Role 返回消息角色。
+func (*UserMessage) Role() Role { return RoleUser }
+
+// Role 返回消息角色。
+func (*AssistantMessage) Role() Role { return RoleAssistant }
+
+// Role 返回消息角色。
 func (*ToolResultMessage) Role() Role { return RoleToolResult }
 
-func (m *UserMessage) Timestamp() time.Time       { return m.At }
-func (m *AssistantMessage) Timestamp() time.Time  { return m.At }
+// Timestamp 返回消息的创建时间。
+func (m *UserMessage) Timestamp() time.Time { return m.At }
+
+// Timestamp 返回消息的创建时间。
+func (m *AssistantMessage) Timestamp() time.Time { return m.At }
+
+// Timestamp 返回消息的创建时间。
 func (m *ToolResultMessage) Timestamp() time.Time { return m.At }
 
 func (*UserMessage) isMessage()       {}

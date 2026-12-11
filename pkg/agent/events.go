@@ -22,7 +22,7 @@ const (
 	EventToolExecutionEnd    AgentEventType = "tool_execution_end"
 )
 
-// AgentEvent 是 Agent 向订阅者广播的只读生命周期事件。
+// AgentEvent 是 Agent 通过 RunRequest.OnEvent 向调用方透出的只读生命周期事件。
 type AgentEvent interface {
 	Type() AgentEventType
 	isAgentEvent()
@@ -32,7 +32,7 @@ type (
 	// AgentStart 表示一次 run 开始。
 	AgentStart struct{}
 
-	// AgentEnd 表示一次 run 结束，携带本次 run 新产生的消息切片。
+	// AgentEnd 表示一次 run 结束，携带本次 Run 新产生的消息切片（不含调用前已有的历史上下文）。
 	AgentEnd struct {
 		Messages []AgentMessage
 	}

@@ -33,7 +33,12 @@ type Session struct {
 	ext    *extensions.Registry
 	extCtx extensions.ExtensionContext
 
-	agent *agent.Agent
+	// 运行时配置与排队队列（由 Session 唯一持有，不再依赖下层状态）
+	model         *ai.Model
+	thinkingLevel ThinkingLevel
+	tools         []Tool
+	steering      []agent.AgentMessage
+	followUp      []agent.AgentMessage
 
 	header                store.SessionHeader
 	leafID                store.EntryID
@@ -82,7 +87,7 @@ func (s *Session) FollowUp(ctx context.Context, in Input) (Disposition, error) {
 	return "", ErrNotImplemented
 }
 
-// Abort 取消当前在途运行并等待结算完成（暂未实现，保留 Schema 签名）。
+// Abort 取消当前 settling context、清空队列、抑制恢复轮并等待结算完成（暂未实现，保留 Schema 签名）。
 func (s *Session) Abort(ctx context.Context) error {
 	return ErrNotImplemented
 }

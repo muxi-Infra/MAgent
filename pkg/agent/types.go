@@ -4,19 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
 var (
-	// ErrBusy 表示 Agent 当前正在运行，不允许执行仅限空闲期的状态变更。
-	ErrBusy = errors.New("agent: busy")
 	// ErrNotImplemented 表示该 Schema 方法尚未实现，当前仅作签名占位。
 	ErrNotImplemented = errors.New("agent: not implemented")
-	// ErrInvalidInput 表示传入 Prompt 的输入为空或包含非法消息/内容块。
-	ErrInvalidInput = errors.New("agent: invalid prompt input")
 )
 
 // AgentMessage 是 Agent 转录中的开放消息接口，支持标准 ai.Message 与业务自定义消息共存。
@@ -45,85 +39,7 @@ func WrapMessage(m ai.Message) AgentMessage {
 	return StandardMessage{Message: m}
 }
 
-// PromptInput 封闭接口用于限制 Prompt 的合法输入形态。
-type PromptInput interface {
-	isPromptInput()
-}
-
-type promptMessagesInput struct {
-	msgs []AgentMessage
-	err  error
-}
-
-func (promptMessagesInput) isPromptInput() {}
-
-// UserText 将纯文本包装为单条用户消息输入。
-func UserText(s string) PromptInput {
-	return promptMessagesInput{
-		msgs: []AgentMessage{
-			StandardMessage{
-				Message: &ai.UserMessage{
-					Content:   []ai.Content{ai.TextContent{Text: s}},
-					Timestamp: time.Now(),
-				},
-			},
-		},
-	}
-}
-
-// UserContents 将多模态内容块包装为单条用户消息输入（仅允许 TextContent / ImageContent）。
-func UserContents(cs ...ai.Content) PromptInput {
-	if len(cs) == 0 {
-		return promptMessagesInput{err: fmt.Errorf("%w: empty user contents", ErrInvalidInput)}
-	}
-	copied := make([]ai.Content, 0, len(cs))
-	for i, c := range cs {
-		if c == nil {
-			return promptMessagesInput{err: fmt.Errorf("%w: nil content at index %d", ErrInvalidInput, i)}
-		}
-		switch c.(type) {
-		case ai.TextContent, ai.ImageContent:
-			copied = append(copied, c)
-		default:
-			return promptMessagesInput{
-				err: fmt.Errorf("%w: unsupported content type %q in user message", ErrInvalidInput, c.Type()),
-			}
-		}
-	}
-	return promptMessagesInput{
-		msgs: []AgentMessage{
-			StandardMessage{
-				Message: &ai.UserMessage{
-					Content:   copied,
-					Timestamp: time.Now(),
-				},
-			},
-		},
-	}
-}
-
-// OneMessage 将单条 AgentMessage 包装为 Prompt 输入。
-func OneMessage(m AgentMessage) PromptInput {
-	if m == nil {
-		return promptMessagesInput{err: fmt.Errorf("%w: nil message", ErrInvalidInput)}
-	}
-	return promptMessagesInput{msgs: []AgentMessage{m}}
-}
-
-// Messages 将消息切片包装为 Prompt 输入；空切片或含 nil 元素时在 Prompt 入口报错。
-func Messages(ms []AgentMessage) PromptInput {
-	if len(ms) == 0 {
-		return promptMessagesInput{err: fmt.Errorf("%w: empty messages", ErrInvalidInput)}
-	}
-	for i, m := range ms {
-		if m == nil {
-			return promptMessagesInput{err: fmt.Errorf("%w: nil message at index %d", ErrInvalidInput, i)}
-		}
-	}
-	return promptMessagesInput{msgs: slices.Clone(ms)}
-}
-
-// AgentContext 表示单次 run 或轮次切换时的上下文快照。
+// AgentContext 表示单次 run 内部的局部上下文快照，仅在 loop 内流转。
 type AgentContext struct {
 	System   ai.SystemState
 	Messages []AgentMessage

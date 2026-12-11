@@ -36,7 +36,7 @@ func standardMessage(msg agent.AgentMessage) ai.Message {
 
 // execute 持有本次结算，AgentEnd 只结束内层 Run。
 func (s *Session) execute(r *sessionRun, in *Input) {
-	err := s.runOnce(r, in)
+	err := s.settle(r, in)
 	s.mu.Lock()
 	r.finishing = true
 	if r.ctx.Err() != nil && (err == nil || err.Kind != RunErrorStorage) {
@@ -62,48 +62,68 @@ func (s *Session) execute(r *sessionRun, in *Input) {
 	r.cancel()
 	s.mu.Lock()
 	s.lastErr, s.settling = err, nil
+	// AgentSettled 回调中发起的压缩属于独立的空闲操作。
+	if err == nil && r.compact != nil {
+		s.startCompactLocked(*r.compact)
+	}
 	close(r.done)
 	s.mu.Unlock()
 }
 
-func (s *Session) runOnce(r *sessionRun, in *Input) (failure *RunError) {
+func (s *Session) prepareInput(r *sessionRun, in *Input) (input agent.AgentMessage, failure *RunError) {
 	ctx := r.ctx
-	kind := RunErrorTransform
+	defer func() {
+		if v := recover(); v != nil {
+			failure = &RunError{Kind: RunErrorTransform, Message: fmt.Sprintf("session: callback panicked (%T)", v)}
+		}
+	}()
+	if in != nil {
+		ev := s.ext.Input(ctx, s.extCtx, InputEvent(*in))
+		if !validInput(Input(ev)) {
+			return nil, &RunError{Kind: RunErrorTransform, Cause: ErrInvalidInput}
+		}
+		input = inputMessage(Input(ev))
+	}
+	s.ext.AgentStart(ctx, s.extCtx, StartEvent{Prompt: in != nil})
+	return input, nil
+}
+
+func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt) (failure *RunError) {
+	ctx := r.ctx
+	kind := RunErrorSystemPrompt
 	defer func() {
 		if v := recover(); v != nil {
 			failure = &RunError{Kind: kind, Message: fmt.Sprintf("session: callback panicked (%T)", v)}
 		}
 	}()
-	var input agent.AgentMessage
-	if in != nil {
-		ev := s.ext.Input(ctx, s.extCtx, InputEvent(*in))
-		if !validInput(Input(ev)) {
-			return &RunError{Kind: RunErrorTransform, Cause: ErrInvalidInput}
-		}
-		input = inputMessage(Input(ev))
-	}
-	s.ext.AgentStart(ctx, s.extCtx, StartEvent{Prompt: in != nil})
 	if ctx.Err() != nil {
 		return &RunError{Kind: RunErrorAborted, Cause: ctx.Err()}
 	}
 	if s.model == nil {
 		return &RunError{Kind: RunErrorModel, Message: "session: model unavailable"}
 	}
-	kind = RunErrorSystemPrompt
 	system, err := s.buildSystem(ctx)
 	if err != nil {
 		return &RunError{Kind: kind, Cause: err}
 	}
+	a.system = system
 	s.mu.Lock()
 	s.systemPrompt = system.FullText()
 	s.mu.Unlock()
 	kind = RunErrorStorage
-	history, err := s.buildTranscript()
+	history, err := s.transcriptAt(s.leafID)
 	if err != nil {
 		return &RunError{Kind: kind, Cause: err}
 	}
-	if !s.hasCommittedAssistant {
+	if !s.hasCommittedAssistant && len(s.uncommitted) == 0 {
 		s.uncommitted = s.firstChanges(history)
+	} else if len(s.uncommitted) > 0 {
+		// 首轮重试时重放暂存消息，不再广播输入事件。
+		pending, err := s.replayMessages(s.uncommitted)
+		if err != nil {
+			return &RunError{Kind: kind, Cause: err}
+		}
+		history.Messages = append(history.Messages, pending.Messages...)
 	}
 	if input != nil {
 		history.Messages = append(history.Messages, input)
@@ -114,6 +134,9 @@ func (s *Session) runOnce(r *sessionRun, in *Input) (failure *RunError) {
 
 	var storageErr error
 	retries := *s.opts.Retry.MaxTransportRetries
+	if a.recovery {
+		retries = 0
+	}
 	req := agent.RunRequest{
 		Model: cloneModel(s.model), ThinkingLevel: s.thinkingLevel, Tools: slices.Clone(s.tools),
 		System: system, Messages: history.Messages,
@@ -126,9 +149,26 @@ func (s *Session) runOnce(r *sessionRun, in *Input) (failure *RunError) {
 		},
 		BeforeToolCall: s.beforeToolCall,
 		AfterToolCall:  s.afterToolCall,
-		PollSteering:   func() []agent.AgentMessage { return s.poll(r, &s.steering) },
-		PollFollowUp:   func() []agent.AgentMessage { return s.poll(r, &s.followUp) },
+		PollSteering: func() []agent.AgentMessage {
+			msgs := s.poll(r, &s.steering)
+			if len(msgs) > 0 {
+				a.steered = true
+			}
+			return msgs
+		},
+		PrepareNextTurn: func(ctx context.Context, turn agent.TurnSnapshot) (agent.NextTurnSnapshot, error) {
+			return s.prepareNextTurn(ctx, a, turn)
+		},
+		PollFollowUp: func() []agent.AgentMessage { return s.poll(r, &s.followUp) },
 		OnEvent: func(_ context.Context, event agent.AgentEvent) error {
+			switch e := event.(type) {
+			case agent.TurnStart:
+				a.steered = false
+			case agent.MessageEnd:
+				if m, ok := standardMessage(e.Message).(*ai.AssistantMessage); ok {
+					a.overflow = hasOverflow(m)
+				}
+			}
 			if storageErr == nil {
 				storageErr = s.onAgentEvent(r, input, event)
 			}
@@ -137,6 +177,9 @@ func (s *Session) runOnce(r *sessionRun, in *Input) (failure *RunError) {
 	}
 	kind = RunErrorHook
 	result, err := s.runAgent(ctx, req)
+	if result.FinalAssistant != nil {
+		a.overflow = hasOverflow(result.FinalAssistant)
+	}
 	if storageErr != nil {
 		return &RunError{Kind: RunErrorStorage, Cause: storageErr}
 	}
@@ -165,9 +208,7 @@ func (s *Session) onAgentEvent(r *sessionRun, input agent.AgentMessage, event ag
 			msg = input
 		}
 	case agent.AgentEnd:
-		s.mu.Lock()
-		r.finishing = true
-		s.mu.Unlock()
+		return nil
 	case agent.TurnStart:
 		s.emit(ctx, TurnStart(e))
 	case agent.TurnEnd:
@@ -208,7 +249,12 @@ func (s *Session) replyForEvent(ctx context.Context, reply *ai.AssistantMessage)
 	return &aborted
 }
 
-func (s *Session) buildSystem(ctx context.Context) (ai.SystemState, error) {
+func (s *Session) buildSystem(ctx context.Context) (system ai.SystemState, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("session: system prompt callback panicked (%T)", v)
+		}
+	}()
 	tools := make([]ai.Tool, len(s.tools))
 	for i, t := range s.tools {
 		tools[i] = t.Declaration()

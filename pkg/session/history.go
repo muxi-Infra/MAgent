@@ -37,38 +37,101 @@ func (s *Session) restore(ctx context.Context) error {
 	if ok {
 		s.leafID = leaf
 	}
-	history, err := s.buildTranscript()
+	state, err := s.branchState(s.leafID)
 	if err != nil {
 		return err
 	}
+	s.applyBranch(state)
+	return ctx.Err()
+}
+
+// Open 与 Rewind 共用同一套分支恢复规则，切换前先完成所有可能失败的读取。
+type branchState struct {
+	model     *ai.Model
+	level     ThinkingLevel
+	committed bool
+}
+
+func (s *Session) branchState(leaf store.EntryID) (branchState, error) {
+	state := branchState{model: s.opts.Model, level: s.opts.ThinkingLevel}
+	history, err := s.transcriptAt(leaf)
+	if err != nil {
+		return state, err
+	}
 	if history.ModelID != "" {
-		s.model, _ = s.opts.Models.ChatModel(history.Provider, history.ModelID)
-		s.model = cloneModel(s.model)
+		model, _ := s.opts.Models.ChatModel(history.Provider, history.ModelID)
+		state.model = cloneModel(model)
 	}
 	if history.ThinkingLevel != "" {
-		s.thinkingLevel = history.ThinkingLevel
+		state.level = history.ThinkingLevel
 	}
-	for _, e := range activeEntries(s.entries, s.leafID) {
+	for _, e := range activeEntries(s.entries, leaf) {
 		if entry, ok := e.(*store.MessageEntry); ok && entry.Role == string(ai.RoleAssistant) {
 			var reply struct{ StopReason ai.StopReason }
 			if err := json.Unmarshal(entry.Payload, &reply); err != nil {
-				return err
+				return state, err
 			}
 			if validReply(reply.StopReason) {
-				s.hasCommittedAssistant = true
+				state.committed = true
 				break
 			}
 		}
 	}
-	return ctx.Err()
+	return state, nil
 }
 
-// buildTranscript 使用会话自己的角色表重放，不把业务消息注册到全局。
-func (s *Session) buildTranscript() (transcript.Result, error) {
+func (s *Session) applyBranch(state branchState) {
+	s.model, s.thinkingLevel = state.model, state.level
+	s.hasCommittedAssistant = state.committed
+	s.uncommitted = nil
+	s.systemPrompt, s.state.ErrorMessage = "", ""
+}
+
+// transcriptAt 使用会话自己的角色表重放，不把业务消息注册到全局。
+func (s *Session) transcriptAt(leaf store.EntryID) (transcript.Result, error) {
+	return s.replay(s.entries, leaf)
+}
+
+// replayMessages 只串联消息副本，跳过配置和压缩记录，不改变原分支。
+func (s *Session) replayMessages(path []store.Entry) (transcript.Result, error) {
+	var leaf store.EntryID
+	entries := make([]store.Entry, 0, len(path))
+	for i, entry := range path {
+		switch e := entry.(type) {
+		case *store.MessageEntry:
+			v := *e
+			if v.ID == "" {
+				// 首轮暂存消息尚无持久化 ID，仅在此次重放中按位置编号。
+				v.ID = store.EntryID(strconv.Itoa(i + 1))
+			}
+			v.ParentID = leaf
+			entries = append(entries, &v)
+		case *store.CustomMessageEntry:
+			v := *e
+			v.ParentID = leaf
+			entries = append(entries, &v)
+		case *store.BranchSummaryEntry:
+			v := *e
+			v.ParentID = leaf
+			entries = append(entries, &v)
+		default:
+			continue
+		}
+		leaf = entries[len(entries)-1].Base().ID
+	}
+	return s.replay(entries, leaf)
+}
+
+func (s *Session) replay(entries []store.Entry, leaf store.EntryID) (transcript.Result, error) {
 	decoders := make(map[string]transcript.RoleDecoder, len(s.roles))
 	for name, role := range s.roles {
-		decoders[name] = func(payload json.RawMessage) (agent.AgentMessage, error) {
-			msg := role.New()
+		decoders[name] = func(payload json.RawMessage) (msg agent.AgentMessage, err error) {
+			defer func() {
+				if v := recover(); v != nil {
+					err = fmt.Errorf("session: decoder for %q panicked (%T)", name, v)
+				}
+			}()
+			msg = role.New()
 			if err := json.Unmarshal(payload, msg); err != nil {
 				return nil, err
 			}
@@ -78,7 +141,7 @@ func (s *Session) buildTranscript() (transcript.Result, error) {
 			return msg, nil
 		}
 	}
-	return transcript.BuildWithRoles(s.entries, s.leafID, decoders)
+	return transcript.BuildWithRoles(entries, leaf, decoders)
 }
 
 func validReply(reason ai.StopReason) bool {
@@ -96,7 +159,12 @@ func (s *Session) canContinue() bool {
 		}
 		id = entry.Base().ParentID
 		switch e := entry.(type) {
-		case *store.CustomMessageEntry, *store.BranchSummaryEntry, *store.CompactionEntry:
+		case *store.CompactionEntry:
+			// 摘要位于保留消息之前，仍按原来的末条消息判断能否继续。
+			if e.FirstKeptEntryID == "" {
+				return true
+			}
+		case *store.CustomMessageEntry, *store.BranchSummaryEntry:
 			return true
 		case *store.MessageEntry:
 			switch ai.Role(e.Role) {
@@ -241,19 +309,25 @@ func cloneEntry(entry store.Entry) store.Entry {
 	return entry
 }
 
+func newBase(parent store.EntryID) store.BaseEntry {
+	now := time.Now()
+	return store.BaseEntry{
+		ID:       store.EntryID(strconv.FormatInt(now.UnixMilli(), 36) + "-" + rand.Text()[:4]),
+		ParentID: parent, Timestamp: now,
+	}
+}
+
 // appendEntry 由运行或空闲配置变更独占写入权。只有成功写入的条目才推进叶节点。
 func (s *Session) appendEntry(ctx context.Context, entry store.Entry) error {
-	now := time.Now()
-	base := store.BaseEntry{
-		ID:       store.EntryID(strconv.FormatInt(now.UnixMilli(), 36) + "-" + rand.Text()[:4]),
-		ParentID: s.leafID, Timestamp: now,
-	}
+	base := newBase(s.leafID)
 	switch e := entry.(type) {
 	case *store.MessageEntry:
 		e.BaseEntry = base
 	case *store.ModelChangeEntry:
 		e.BaseEntry = base
 	case *store.ThinkingLevelChangeEntry:
+		e.BaseEntry = base
+	case *store.CompactionEntry:
 		e.BaseEntry = base
 	default:
 		return fmt.Errorf("session: unsupported entry %T", entry)

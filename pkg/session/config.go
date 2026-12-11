@@ -66,6 +66,10 @@ func toolNames(tools []Tool) (names []string, err error) {
 func (s *Session) beginChange(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.beginChangeLocked(ctx)
+}
+
+func (s *Session) beginChangeLocked(ctx context.Context) error {
 	if err := s.idleError(ctx); err != nil {
 		return err
 	}

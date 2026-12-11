@@ -29,9 +29,10 @@
 
 ## 4. 验证基线
 
-提交前请确保以下命令通过：
+提交前请确保格式检查、静态检查与竞态测试全部通过（可直接运行 `make check`）：
 
 ```bash
+make fmt-check
 go vet ./...
 go test -race ./...
 ```

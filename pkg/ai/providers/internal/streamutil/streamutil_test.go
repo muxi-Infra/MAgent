@@ -1,0 +1,97 @@
+package streamutil_test
+
+import (
+	"encoding/json"
+	"maps"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/ai/providers/internal/streamutil"
+)
+
+func TestEmitterBlockIndices(t *testing.T) {
+	first := ai.ToolCall{ID: "a", Name: "first", Arguments: json.RawMessage(`{"x":1}`)}
+	second := ai.ToolCall{ID: "b", Name: "second", Arguments: json.RawMessage(`{}`)}
+	text := ai.TextContent{Text: "text"}
+	thinking := ai.ThinkingContent{Thinking: "thinking"}
+
+	t.Run("complete tools followed by text", func(t *testing.T) {
+		s, sink := ai.NewAssistantMessageEventStream()
+		e := streamutil.NewEmitter(nil, sink)
+		e.AddToolCall(first.ID, first.Name, first.Arguments, "")
+		e.AddToolCall(second.ID, second.Name, second.Arguments, "")
+		e.AppendText(text.Text)
+		e.Done(ai.StopReasonToolUse, "", ai.Usage{})
+		checkBlockIndices(t, s, []ai.Content{first, second, text})
+	})
+
+	t.Run("interleaved incremental tools", func(t *testing.T) {
+		s, sink := ai.NewAssistantMessageEventStream()
+		e := streamutil.NewEmitter(nil, sink)
+		complete := ai.ToolCall{ID: "c", Name: "complete", Arguments: json.RawMessage(`{}`)}
+		e.AppendToolCall(7, first.ID, first.Name, `{"x":`, "")
+		e.AppendText(text.Text)
+		e.AddToolCall(complete.ID, complete.Name, complete.Arguments, "")
+		e.AppendToolCall(2, second.ID, second.Name, "{", "")
+		e.AppendThinking(thinking.Thinking, "", false)
+		e.AppendToolCall(2, "", "", "}", "")
+		e.AppendToolCall(7, "", "", "1}", "")
+		e.Done(ai.StopReasonToolUse, "", ai.Usage{})
+		checkBlockIndices(t, s, []ai.Content{first, text, complete, second, thinking})
+	})
+}
+
+func checkBlockIndices(t *testing.T, s *ai.AssistantMessageEventStream, want []ai.Content) {
+	t.Helper()
+	starts := make(map[int]ai.AssistantMessageEvent)
+	ends := make(map[int]ai.Content)
+	start := func(index int, ev ai.AssistantMessageEvent) {
+		t.Helper()
+		if _, ok := starts[index]; ok {
+			t.Fatalf("duplicate start at index %d: %v", index, ev)
+		}
+		starts[index] = ev
+	}
+	end := func(index int, wantStart ai.AssistantMessageEvent, content ai.Content) {
+		t.Helper()
+		if got := starts[index]; got != wantStart {
+			t.Fatalf("end at %d matches start %v, got %v", index, wantStart, got)
+		}
+		if _, ok := ends[index]; ok {
+			t.Fatalf("duplicate end at index %d", index)
+		}
+		ends[index] = content
+	}
+	for ev, ok := s.Next(); ok; ev, ok = s.Next() {
+		switch ev := ev.(type) {
+		case ai.TextStartEvent:
+			start(ev.Index, ev)
+		case ai.ThinkingStartEvent:
+			start(ev.Index, ev)
+		case ai.ToolCallStartEvent:
+			start(ev.Index, ev)
+		case ai.TextEndEvent:
+			end(ev.Index, ai.TextStartEvent{Index: ev.Index}, ai.TextContent{Text: ev.Content})
+		case ai.ThinkingEndEvent:
+			end(ev.Index, ai.ThinkingStartEvent{Index: ev.Index}, ai.ThinkingContent{Thinking: ev.Content})
+		case ai.ToolCallEndEvent:
+			end(ev.Index, ai.ToolCallStartEvent{Index: ev.Index, ID: ev.ToolCall.ID, Name: ev.ToolCall.Name}, ev.ToolCall)
+		}
+	}
+	if len(starts) != len(ends) {
+		t.Fatalf("got %d starts and %d ends", len(starts), len(ends))
+	}
+	var blocks []ai.Content
+	for _, idx := range slices.Sorted(maps.Keys(ends)) {
+		blocks = append(blocks, ends[idx])
+	}
+	if !reflect.DeepEqual(blocks, want) {
+		t.Fatalf("blocks in index order = %#v, want %#v", blocks, want)
+	}
+	msg, err := s.Result()
+	if err != nil || msg == nil || !reflect.DeepEqual(msg.Content, blocks) {
+		t.Fatalf("Result() = (%+v, %v), want content %#v", msg, err, blocks)
+	}
+}

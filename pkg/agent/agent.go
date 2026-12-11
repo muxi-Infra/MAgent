@@ -4,13 +4,14 @@ package agent
 
 import (
 	"context"
+	"errors"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
 // RunRequest 定义单次无状态执行的完整入参，分为当次运行上下文、转换、钩子与事件、执行与队列拉取、透传五组。
 type RunRequest struct {
-	// 当次运行上下文（由调用方传入；Agent 不保存也不回写；System 单次 run 内锁定不变）
+	// 当次运行上下文（由调用方传入；Agent 不保存也不回写）
 	System        ai.SystemState
 	Model         *ai.Model
 	ThinkingLevel ai.ThinkingLevel
@@ -40,6 +41,9 @@ type RunRequest struct {
 	StreamFn       StreamFn
 	StreamDefaults StreamDefaults
 	GetAPIKey      func(ctx context.Context, provider ai.ProviderID) (string, error)
+
+	// batchRunner 供包内测试替换批次执行实现，零值使用顺序占位实现。
+	batchRunner toolBatchFunc
 }
 
 // RunResult 返回本轮执行产生的新增消息与结束状态。
@@ -49,7 +53,33 @@ type RunResult struct {
 	Aborted        bool
 }
 
-// Run 启动一次无状态的「模型调用 + 工具执行」循环（暂未实现，仅保留 Schema 签名）。
+// Run 的上下文与未配对事件均属于本次调用，以便多个会话共用同一组回调。
 func Run(ctx context.Context, req RunRequest) (RunResult, error) {
-	return RunResult{}, ErrNotImplemented
+	valid, err := validTools(req.Tools)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !valid {
+		return RunResult{}, ErrInvalidRequest
+	}
+	state := newRunState(ctx, req)
+	err = state.loop()
+	if err != nil {
+		err = join(err, state.closeOpenEvents(err))
+	}
+	// 已经出队但尚未轮到交付的消息不能因运行结束而丢失。
+	err = join(err, state.flushQueues())
+	if state.agentOpen {
+		err = join(err, state.emit(AgentEnd{Messages: state.result.AddedMessages}))
+	}
+	if canceled := state.canceled(); canceled != nil {
+		state.result.Aborted = true
+		// Aborted 为 true 时错误里一定带得上 ErrAborted，已有错误的 Kind 保持为根因。
+		if err == nil {
+			err = canceled
+		} else if !errors.Is(err, ErrAborted) {
+			err = errors.Join(err, canceled)
+		}
+	}
+	return state.result, err
 }

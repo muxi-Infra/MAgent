@@ -3,6 +3,7 @@ package ai_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -10,9 +11,11 @@ import (
 
 type memModelsStore struct {
 	states map[ai.ProviderID]json.RawMessage
+	loads  int
 }
 
 func (s *memModelsStore) Load(_ context.Context, provider ai.ProviderID) (json.RawMessage, error) {
+	s.loads++
 	return s.states[provider], nil
 }
 
@@ -108,5 +111,44 @@ func TestModelsRefreshSkipsProvidersWithoutRefresher(t *testing.T) {
 	}
 	if len(result.Providers) != 0 || result.Models != 0 {
 		t.Fatalf("result = %+v, want empty", result)
+	}
+}
+
+func TestModelsRefreshForceSkipsStoreState(t *testing.T) {
+	provider := &refreshProvider{
+		id:        "fake",
+		refreshed: []*ai.Model{{BaseModel: ai.BaseModel{ID: "new", Provider: "fake"}}},
+	}
+	store := &memModelsStore{states: map[ai.ProviderID]json.RawMessage{
+		"fake": json.RawMessage(`{"etag":"v1"}`),
+	}}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}, Store: store})
+
+	if _, err := models.Refresh(context.Background(), ai.RefreshOptions{Force: true}); err != nil {
+		t.Fatalf("Refresh error: %v", err)
+	}
+	if provider.gotState != nil {
+		t.Fatalf("provider state = %s, want nil (Force skips store)", provider.gotState)
+	}
+	if store.loads != 0 {
+		t.Fatalf("store loads = %d, want 0", store.loads)
+	}
+	if string(store.states["fake"]) != `{"etag":"v2"}` {
+		t.Fatalf("stored state = %s, want new ETag", store.states["fake"])
+	}
+}
+
+func TestModelsRefreshRejectsUnknownProvider(t *testing.T) {
+	models := ai.NewModels(ai.ModelsOptions{})
+	_, err := models.Refresh(context.Background(), ai.RefreshOptions{
+		Providers: []ai.ProviderID{"missing"},
+	})
+
+	var modelsErr *ai.ModelsError
+	if !errors.As(err, &modelsErr) {
+		t.Fatalf("err = %v, want *ai.ModelsError", err)
+	}
+	if modelsErr.Code != ai.ModelsErrorValidation {
+		t.Fatalf("code = %q, want %q", modelsErr.Code, ai.ModelsErrorValidation)
 	}
 }

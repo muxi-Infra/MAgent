@@ -128,7 +128,7 @@ func (s *Session) notifyExtensions(event Event) {
 					slog.Error("session: OnEvent panicked", "handler", i)
 				}
 			}()
-			fn(s.extCtx, event)
+			fn(s.extCtx, snapshotEvent(event))
 		}()
 	}
 }

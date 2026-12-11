@@ -103,21 +103,48 @@ func TestConvertToLlmReusedToolCallID(t *testing.T) {
 
 func TestConvertToLlmBuiltinMessages(t *testing.T) {
 	ts := time.Unix(1700000000, 0)
+	custom := &CustomAgentMessage{Content: []ai.Content{ai.TextContent{Text: "指针自定义"}}, Timestamp: ts}
 	got := messageRoles{}.convertToLlm([]agent.AgentMessage{
 		CompactionSummaryMessage{Summary: "压缩摘要", Timestamp: ts},
 		&BranchSummaryMessage{Summary: "分支摘要", Timestamp: ts},
 		CustomAgentMessage{Content: []ai.Content{ai.TextContent{Text: "内置自定义"}}, Timestamp: ts},
+		&CompactionSummaryMessage{Summary: "指针摘要", Timestamp: ts}, custom,
 		CompactionSummaryMessage{},
 		&CustomAgentMessage{},
 		(*BranchSummaryMessage)(nil),
 	})
-	if len(got) != 3 {
-		t.Fatalf("内置非标准消息数量 = %d，期望 3: %#v", len(got), got)
+	if len(got) != 5 {
+		t.Fatalf("内置非标准消息数量 = %d，期望 5: %#v", len(got), got)
 	}
-	for i, want := range []string{"压缩摘要", "分支摘要", "内置自定义"} {
+	for i, want := range []string{"压缩摘要", "分支摘要", "内置自定义", "指针摘要", "指针自定义"} {
 		u, ok := got[i].(*ai.UserMessage)
 		if !ok || len(u.Content) != 1 || u.Content[0].(ai.TextContent).Text != want || !u.Timestamp.Equal(ts) {
 			t.Fatalf("第 %d 条转换结果不符: %#v", i, got[i])
 		}
+	}
+	got[4].(*ai.UserMessage).Content[0] = ai.TextContent{Text: "modified"}
+	if custom.Content[0].(ai.TextContent).Text != "指针自定义" {
+		t.Fatal("修改模型输入影响了原消息")
+	}
+}
+
+func TestConvertInterruptedToolCalls(t *testing.T) {
+	done := ai.ToolCall{ID: "done"}
+	missing := &ai.ToolCall{ID: "missing"}
+	partial := &ai.AssistantMessage{StopReason: ai.StopReasonToolUse, Content: []ai.Content{done, missing}}
+	result := &ai.ToolResultMessage{ToolCallID: done.ID}
+	interrupted := &ai.AssistantMessage{StopReason: ai.StopReasonToolUse, Content: []ai.Content{ai.ToolCall{ID: "missing"}}}
+	next := ai.NewUserText("新的问题")
+	got := messageRoles{}.convertToLlm([]agent.AgentMessage{
+		agent.WrapMessage(partial), agent.WrapMessage(result),
+		agent.WrapMessage(&ai.ToolResultMessage{ToolCallID: "orphan"}),
+		agent.WrapMessage(interrupted), agent.WrapMessage(next),
+	})
+	if len(got) != 3 || got[1] != result || got[2] != next {
+		t.Fatalf("未正确保留配对结果和新输入: %#v", got)
+	}
+	content := got[0].(*ai.AssistantMessage).Content
+	if len(content) != 1 || content[0].(ai.ToolCall).ID != done.ID || len(partial.Content) != 2 || len(interrupted.Content) != 1 {
+		t.Fatal("应仅从模型上下文移除未配对调用")
 	}
 }

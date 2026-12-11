@@ -31,7 +31,7 @@ func noteRole() MessageRole {
 }
 
 func TestMessageRoleRegistration(t *testing.T) {
-	for _, name := range []string{"", "assistant", "compactionSummary", "note"} {
+	for _, name := range []string{"", "assistant", RoleCompactionSummary, RoleBranchSummary, RoleCustom, "note"} {
 		role := noteRole()
 		role.Role = name
 		opts := testOptions()

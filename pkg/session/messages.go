@@ -7,6 +7,21 @@ import (
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/session/transcript"
+)
+
+// 内置非标准 AgentMessage 角色常量。
+const (
+	RoleCompactionSummary = transcript.RoleCompactionSummary
+	RoleBranchSummary     = transcript.RoleBranchSummary
+	RoleCustom            = transcript.RoleCustom
+)
+
+// 内置非标准 AgentMessage 类型别名导出，避免循环依赖。
+type (
+	CompactionSummaryMessage = transcript.CompactionSummaryMessage
+	BranchSummaryMessage     = transcript.BranchSummaryMessage
+	CustomAgentMessage       = transcript.CustomAgentMessage
 )
 
 // messageRoles 按角色保存当前会话的自定义消息构造与转换规则。
@@ -20,7 +35,7 @@ func newMessageRoles(roles []MessageRole) (messageRoles, error) {
 		}
 		switch role.Role {
 		case string(ai.RoleUser), string(ai.RoleAssistant), string(ai.RoleToolResult),
-			"compactionSummary", "branchSummary", "custom":
+			RoleCompactionSummary, RoleBranchSummary, RoleCustom:
 			return nil, fmt.Errorf("%w: reserved message role %q", ErrInvalidOptions, role.Role)
 		}
 		if _, ok := byRole[role.Role]; ok {

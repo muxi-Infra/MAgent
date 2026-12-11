@@ -141,34 +141,15 @@ var (
 	ErrInvalidOptions     = errors.New("session: invalid options")
 	ErrInvalidInput       = errors.New("session: invalid input")
 	ErrInvalidState       = errors.New("session: cannot continue from current transcript")
-	ErrNoEntry            = errors.New("session: entry not found")
-	ErrUnknownRole        = errors.New("session: unknown message role")
-	ErrLocked             = errors.New("session: store locked")
-	ErrUnsupportedVersion = errors.New("session: unsupported session version")
+	ErrNoEntry            = store.ErrNoEntry
+	ErrUnknownRole        = store.ErrUnknownRole
+	ErrLocked             = store.ErrLocked
+	ErrUnsupportedVersion = store.ErrUnsupportedVersion
 	ErrNotImplemented     = errors.New("session: not implemented")
 )
 
 // CorruptSessionError 表示持久化会话文件中存在损坏记录。
-type CorruptSessionError struct {
-	Line int
-	Err  error
-}
-
-// Error 返回包含行号与底层错误的描述。
-func (e *CorruptSessionError) Error() string {
-	if e == nil {
-		return "<nil>"
-	}
-	return fmt.Sprintf("session: corrupt entry at line %d: %v", e.Line, e.Err)
-}
-
-// Unwrap 返回底层解析或校验错误。
-func (e *CorruptSessionError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Err
-}
+type CorruptSessionError = store.CorruptSessionError
 
 // 2. Run 结算错误分类（直接复用 agent.RunErrorKind 并补充会话层新增 3 类）
 const (

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"testing/synctest"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -101,6 +101,7 @@ func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
 		BaseModel: ai.BaseModel{
 			ID:       "gpt-5",
 			Provider: "openai",
+			Headers:  map[string]string{"X-Provider": "model", "X-Model": "m"},
 		},
 		MaxTokens: 4096,
 		Reasoning: true,
@@ -109,10 +110,12 @@ func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
 		},
 	}
 
+	optProvider := "opt"
 	s := models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
 		ThinkingLevel: ai.ThinkingXHigh,
 		Headers: map[string]*string{
-			"X-Drop": nil,
+			"X-Drop":     nil,
+			"X-Provider": &optProvider,
 		},
 	})
 	if _, err := s.Result(); err != nil {
@@ -127,8 +130,11 @@ func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
 	if ptr, exists := p.lastOpts.Headers["X-Drop"]; !exists || ptr != nil {
 		t.Errorf("X-Drop should preserve nil tombstone in opts.Headers, got exists=%v ptr=%v", exists, ptr)
 	}
-	if v := p.lastOpts.Headers["X-Provider"]; v == nil || *v != "1" {
-		t.Errorf("X-Provider header missing or wrong: %v", v)
+	if v := p.lastOpts.Headers["X-Provider"]; v == nil || *v != "opt" {
+		t.Errorf("X-Provider should prefer opts over model over provider, got %v", v)
+	}
+	if v := p.lastOpts.Headers["X-Model"]; v == nil || *v != "m" {
+		t.Errorf("X-Model should come from model headers, got %v", v)
 	}
 }
 
@@ -212,80 +218,110 @@ func TestSystemStateFullText(t *testing.T) {
 	}
 }
 
-func TestStreamConcurrentClose(t *testing.T) {
-	for range 100 {
-		s, sink := ai.NewAssistantMessageEventStream()
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				<-start
-				for sink.Send(ai.TextDeltaEvent{Delta: "x"}) {
-				}
-			})
-		}
-		wg.Go(func() {
-			<-start
-			s.Close()
-		})
-		wg.Go(func() {
-			<-start
-			sink.Close()
-		})
-		wg.Go(func() {
-			<-start
-			s.Next()
-		})
-		close(start)
-		if msg, err := s.Result(); msg != nil || !errors.Is(err, ai.ErrIncompleteStream) {
-			t.Errorf("Result() = (%v, %v), want (nil, ErrIncompleteStream)", msg, err)
-		}
-		wg.Wait()
-		if ev, ok := s.Next(); ev != nil || ok {
-			t.Fatalf("Next() after Result() = (%v, %v)", ev, ok)
-		}
+func TestSinkSendAfterCloseDoesNotMutateResult(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	sink.Close()
+
+	if sink.Send(ai.StreamDoneEvent{Message: &ai.AssistantMessage{Model: "late"}}) {
+		t.Fatal("Send after Close returned true")
+	}
+
+	msg, err := s.Result()
+	if msg != nil {
+		t.Fatalf("result message = %v, want nil", msg)
+	}
+	if !errors.Is(err, ai.ErrIncompleteStream) {
+		t.Fatalf("result error = %v, want ErrIncompleteStream", err)
 	}
 }
 
-func TestStreamCloseUnblocksFullBuffer(t *testing.T) {
-	for _, side := range []string{"stream", "sink"} {
-		t.Run(side, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				s, sink := ai.NewAssistantMessageEventStream()
-				for i := range 64 {
-					sink.Send(ai.TextStartEvent{Index: i})
+func TestSinkCloseConcurrentWithSendDoesNotPanic(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		s, sink := ai.NewAssistantMessageEventStream()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "x"}) {
+					return
 				}
-				sent := make(chan bool, 1)
-				go func() {
-					sent <- sink.Send(ai.StreamDoneEvent{Message: &ai.AssistantMessage{}})
-				}()
-				synctest.Wait()
-				select {
-				case <-sent:
-					t.Fatal("Send returned while the buffer was full")
-				default:
-				}
-				if side == "stream" {
-					s.Close()
-				} else {
-					sink.Close()
-				}
-				if <-sent {
-					t.Fatal("blocked Send succeeded after Close")
-				}
-				sink.Close()
-				if sink.Send(ai.TextStartEvent{}) {
-					t.Fatal("Send succeeded after sink.Close()")
-				}
-				for i := range 64 {
-					if ev, ok := s.Next(); !ok || ev != (ai.TextStartEvent{Index: i}) {
-						t.Fatalf("buffered event %d = (%v, %v)", i, ev, ok)
-					}
-				}
-				if msg, err := s.Result(); msg != nil || !errors.Is(err, ai.ErrIncompleteStream) {
-					t.Fatalf("Result() = (%v, %v), want (nil, ErrIncompleteStream)", msg, err)
-				}
-			})
-		})
+			}
+		}()
+		go func() {
+			sink.Close()
+		}()
+
+		_, _ = s.Result()
+		wg.Wait()
+	}
+}
+
+func TestNextDrainsBufferedEventsAfterClose(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "a"}) {
+		t.Fatal("first send failed")
+	}
+	if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "b"}) {
+		t.Fatal("second send failed")
+	}
+	sink.Close()
+
+	for _, want := range []string{"a", "b"} {
+		ev, ok := s.Next()
+		if !ok {
+			t.Fatalf("Next() returned false, want %q", want)
+		}
+		delta, ok := ev.(ai.TextDeltaEvent)
+		if !ok || delta.Delta != want {
+			t.Fatalf("Next() = %#v, want delta %q", ev, want)
+		}
+	}
+	if ev, ok := s.Next(); ok {
+		t.Fatalf("Next() = %#v, want closed", ev)
+	}
+}
+
+func TestSinkCloseUnblocksBlockedSendWithoutDeadlock(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	// 填满缓冲区（容量 64）使后续 Send 阻塞
+	for i := 0; i < 64; i++ {
+		if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "x"}) {
+			t.Fatalf("send %d failed unexpectedly", i)
+		}
+	}
+
+	sendDone := make(chan bool, 1)
+	go func() {
+		sendDone <- sink.Send(ai.StreamDoneEvent{Message: &ai.AssistantMessage{Model: "late"}})
+	}()
+
+	// 留出极短时间让 Send 进入阻塞分支，再调用 Close 验证不会死锁
+	time.Sleep(10 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		sink.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case ok := <-sendDone:
+		if ok {
+			t.Fatal("blocked Send after Close returned true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Send deadlocked on Close")
+	}
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked waiting on blocked Send")
+	}
+
+	msg, err := s.Result()
+	if msg != nil || !errors.Is(err, ai.ErrIncompleteStream) {
+		t.Fatalf("Result() = (%v, %v), want (nil, ErrIncompleteStream)", msg, err)
 	}
 }

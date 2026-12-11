@@ -113,41 +113,61 @@ func (StreamErrorEvent) isAssistantMessageEvent()   {}
 type AssistantMessageEventStream struct {
 	ch         chan AssistantMessageEvent
 	closed     chan struct{}
+	done       chan struct{}
 	cancelOnce sync.Once
 
+	mu        sync.Mutex
 	resultMsg *AssistantMessage
 	resultErr error
 }
 
 // AssistantMessageEventSink 是生产端向流写入事件的句柄。
 type AssistantMessageEventSink struct {
-	stream    *AssistantMessageEventStream
-	closeOnce sync.Once
-	closing   chan struct{}
-	sendMu    sync.Mutex
+	stream   *AssistantMessageEventStream
+	closing  chan struct{} // 通知阻塞中的 Send 提前退出，避免 Close 持锁等待通道写入引发死锁
+	mu       sync.Mutex
+	wg       sync.WaitGroup
+	closed   bool
+	terminal bool
 }
 
 // NewAssistantMessageEventStream 创建一对绑定的流与写入端。
 func NewAssistantMessageEventStream() (*AssistantMessageEventStream, *AssistantMessageEventSink) {
 	s := &AssistantMessageEventStream{
-		ch:        make(chan AssistantMessageEvent, 64),
-		closed:    make(chan struct{}),
-		resultErr: ErrIncompleteStream,
+		ch:     make(chan AssistantMessageEvent, 64),
+		closed: make(chan struct{}),
+		done:   make(chan struct{}),
 	}
-	return s, &AssistantMessageEventSink{stream: s, closing: make(chan struct{})}
+	return s, &AssistantMessageEventSink{
+		stream:  s,
+		closing: make(chan struct{}),
+	}
 }
 
 // Next 读取下一个流事件；流结束时返回 (nil, false)。
 func (s *AssistantMessageEventStream) Next() (AssistantMessageEvent, bool) {
-	ev, ok := <-s.ch
-	return ev, ok
+	select {
+	case ev := <-s.ch:
+		return ev, true
+	case <-s.done:
+		select {
+		case ev := <-s.ch:
+			return ev, true
+		default:
+			return nil, false
+		}
+	}
 }
 
 // Result 排空剩余事件并等待流结束，返回最终消息或错误。
 func (s *AssistantMessageEventStream) Result() (*AssistantMessage, error) {
-	for range s.ch {
+	for {
+		if _, ok := s.Next(); !ok {
+			break
+		}
 	}
-	// 写入端在终态结果确定后才关闭事件通道，此时可直接读取结果。
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.resultMsg, s.resultErr
 }
 
@@ -164,17 +184,24 @@ func (s *AssistantMessageEventStream) Closed() <-chan struct{} {
 }
 
 // Send 向流发送事件；若消费端或写入端已关闭则返回 false。
+// 仅在短临界区内检查状态并登记活跃写者，不在通道阻塞期间持锁，避免与 Close 互相死锁。
 func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
 	s := k.stream
-	k.sendMu.Lock()
-	defer k.sendMu.Unlock()
+
+	k.mu.Lock()
+	if k.closed {
+		k.mu.Unlock()
+		return false
+	}
 	select {
 	case <-s.closed:
-		return false
-	case <-k.closing:
+		k.mu.Unlock()
 		return false
 	default:
 	}
+	k.wg.Add(1)
+	k.mu.Unlock()
+	defer k.wg.Done()
 
 	select {
 	case s.ch <- ev:
@@ -184,17 +211,28 @@ func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
 		return false
 	}
 
+	// 只有事件真正写入通道后才提交终态结果，避免“返回 false 但结果已被改写”。
 	switch e := ev.(type) {
 	case StreamDoneEvent:
+		s.mu.Lock()
 		s.resultMsg = e.Message
 		s.resultErr = nil
+		s.mu.Unlock()
+		k.mu.Lock()
+		k.terminal = true
+		k.mu.Unlock()
 	case StreamErrorEvent:
+		s.mu.Lock()
 		s.resultMsg = e.Partial
 		if e.Err != nil {
 			s.resultErr = e.Err
 		} else {
 			s.resultErr = ErrIncompleteStream
 		}
+		s.mu.Unlock()
+		k.mu.Lock()
+		k.terminal = true
+		k.mu.Unlock()
 	}
 	return true
 }
@@ -213,13 +251,30 @@ func (k *AssistantMessageEventSink) Fail(partial *AssistantMessage, err error) b
 	return ok
 }
 
-// Close 关闭写入端（幂等）。若此前未发送终态事件，Result 将返回 ErrIncompleteStream。
+// Close 关闭写入端（幂等）。先唤醒阻塞中的 Send 并等待其退出，再设置未完成错误并关闭 done。
 func (k *AssistantMessageEventSink) Close() {
-	k.closeOnce.Do(func() {
-		// 缓冲区满时 Send 仍持锁，必须先唤醒它，才能安全关闭事件通道。
-		close(k.closing)
-		k.sendMu.Lock()
-		defer k.sendMu.Unlock()
-		close(k.stream.ch)
-	})
+	k.mu.Lock()
+	if k.closed {
+		k.mu.Unlock()
+		return
+	}
+	k.closed = true
+	close(k.closing)
+	k.mu.Unlock()
+
+	k.wg.Wait()
+
+	k.mu.Lock()
+	terminal := k.terminal
+	k.mu.Unlock()
+
+	s := k.stream
+	if !terminal {
+		s.mu.Lock()
+		if s.resultErr == nil {
+			s.resultErr = ErrIncompleteStream
+		}
+		s.mu.Unlock()
+	}
+	close(s.done)
 }

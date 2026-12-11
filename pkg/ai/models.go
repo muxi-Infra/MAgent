@@ -1,6 +1,9 @@
 package ai
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 // 本文件承载 Models 运行时注册表、Provider/Translator 接口与 ModelsError 错误体系
 
@@ -72,6 +75,10 @@ type Models struct {
 	order     []ProviderID
 	providers map[ProviderID]Provider
 	store     ModelsStore
+
+	refreshMu     sync.RWMutex // 保护 dynamic
+	refreshCallMu sync.Mutex   // 串行化 Refresh，不阻塞 ChatModels
+	dynamic       map[ProviderID][]*Model
 }
 
 // NewModels 创建 Models 运行时注册表。
@@ -79,6 +86,7 @@ func NewModels(options ModelsOptions) *Models {
 	m := &Models{
 		providers: make(map[ProviderID]Provider, len(options.Providers)),
 		store:     options.Store,
+		dynamic:   make(map[ProviderID][]*Model),
 	}
 	for _, p := range options.Providers {
 		if p == nil {
@@ -114,13 +122,42 @@ func (m *Models) Provider(id ProviderID) (Provider, bool) {
 	return p, ok
 }
 
-// ChatModels 返回指定 Provider 下的全部对话模型。
+// ChatModels 返回指定 Provider 下的全部对话模型，动态刷新得到的模型会覆盖同 ID 的静态模型。
 func (m *Models) ChatModels(providerID ProviderID) []*Model {
 	p, ok := m.Provider(providerID)
 	if !ok {
 		return nil
 	}
-	return p.ChatModels()
+	base := p.ChatModels()
+
+	m.refreshMu.RLock()
+	extra := m.dynamic[providerID]
+	m.refreshMu.RUnlock()
+	if len(extra) == 0 {
+		return base
+	}
+
+	out := make([]*Model, 0, len(base)+len(extra))
+	index := make(map[ModelID]int, len(base))
+	for _, model := range base {
+		if model == nil {
+			continue
+		}
+		index[model.ID] = len(out)
+		out = append(out, model)
+	}
+	for _, model := range extra {
+		if model == nil {
+			continue
+		}
+		if i, exists := index[model.ID]; exists {
+			out[i] = model
+			continue
+		}
+		index[model.ID] = len(out)
+		out = append(out, model)
+	}
+	return out
 }
 
 // ChatModel 在指定 Provider 下按 ModelID 查找对话模型。
@@ -184,12 +221,14 @@ func errorEventStream(err error) *AssistantMessageEventStream {
 // mergeStreamOptions 合并 Provider 默认请求头（保留 opts.Headers 中的 nil 抑制标记），
 // 并处理 StreamSimple 的 MaxTokens/ThinkingLevelMap 裁剪。
 func mergeStreamOptions(providerHeaders map[string]string, model *Model, opts StreamOptions, simple bool) StreamOptions {
-	if len(providerHeaders) > 0 || len(opts.Headers) > 0 {
-		mergedHeaders := make(map[string]*string, len(providerHeaders)+len(opts.Headers))
-		for k, v := range providerHeaders {
-			val := v
-			mergedHeaders[k] = &val
-		}
+	var modelHeaders map[string]string
+	if model != nil {
+		modelHeaders = model.Headers
+	}
+	if len(providerHeaders) > 0 || len(modelHeaders) > 0 || len(opts.Headers) > 0 {
+		mergedHeaders := make(map[string]*string, len(providerHeaders)+len(modelHeaders)+len(opts.Headers))
+		mergeStringHeaders(mergedHeaders, providerHeaders)
+		mergeStringHeaders(mergedHeaders, modelHeaders)
 		for k, v := range opts.Headers {
 			if v == nil {
 				// 保留 nil 墓碑，供下游 Translator 抑制 model.Headers 中的同名默认请求头
@@ -213,6 +252,13 @@ func mergeStreamOptions(providerHeaders map[string]string, model *Model, opts St
 	}
 
 	return opts
+}
+
+func mergeStringHeaders(dst map[string]*string, src map[string]string) {
+	for k, v := range src {
+		val := v
+		dst[k] = &val
+	}
 }
 
 var thinkingOrder = []ThinkingLevel{

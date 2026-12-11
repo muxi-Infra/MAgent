@@ -124,7 +124,9 @@ type AssistantMessageEventStream struct {
 // AssistantMessageEventSink 是生产端向流写入事件的句柄。
 type AssistantMessageEventSink struct {
 	stream   *AssistantMessageEventStream
+	closing  chan struct{} // 通知阻塞中的 Send 提前退出，避免 Close 持锁等待通道写入引发死锁
 	mu       sync.Mutex
+	wg       sync.WaitGroup
 	closed   bool
 	terminal bool
 }
@@ -136,7 +138,10 @@ func NewAssistantMessageEventStream() (*AssistantMessageEventStream, *AssistantM
 		closed: make(chan struct{}),
 		done:   make(chan struct{}),
 	}
-	return s, &AssistantMessageEventSink{stream: s}
+	return s, &AssistantMessageEventSink{
+		stream:  s,
+		closing: make(chan struct{}),
+	}
 }
 
 // Next 读取下一个流事件；流结束时返回 (nil, false)。
@@ -179,26 +184,30 @@ func (s *AssistantMessageEventStream) Closed() <-chan struct{} {
 }
 
 // Send 向流发送事件；若消费端或写入端已关闭则返回 false。
-// Send 与 Close 由 sink.mu 串行化，关闭后不会再写入事件或改写终态结果。
+// 仅在短临界区内检查状态并登记活跃写者，不在通道阻塞期间持锁，避免与 Close 互相死锁。
 func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	s := k.stream
 
+	k.mu.Lock()
 	if k.closed {
+		k.mu.Unlock()
 		return false
 	}
-	s := k.stream
 	select {
 	case <-s.closed:
+		k.mu.Unlock()
 		return false
 	default:
 	}
+	k.wg.Add(1)
+	k.mu.Unlock()
+	defer k.wg.Done()
 
 	select {
 	case s.ch <- ev:
 	case <-s.closed:
 		return false
-	case <-s.done:
+	case <-k.closing:
 		return false
 	}
 
@@ -208,8 +217,10 @@ func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
 		s.mu.Lock()
 		s.resultMsg = e.Message
 		s.resultErr = nil
-		k.terminal = true
 		s.mu.Unlock()
+		k.mu.Lock()
+		k.terminal = true
+		k.mu.Unlock()
 	case StreamErrorEvent:
 		s.mu.Lock()
 		s.resultMsg = e.Partial
@@ -218,8 +229,10 @@ func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
 		} else {
 			s.resultErr = ErrIncompleteStream
 		}
-		k.terminal = true
 		s.mu.Unlock()
+		k.mu.Lock()
+		k.terminal = true
+		k.mu.Unlock()
 	}
 	return true
 }
@@ -238,21 +251,30 @@ func (k *AssistantMessageEventSink) Fail(partial *AssistantMessage, err error) b
 	return ok
 }
 
-// Close 关闭写入端（幂等）。只关闭 done，不关闭事件通道，避免发送方与关闭方竞态 panic。
+// Close 关闭写入端（幂等）。先唤醒阻塞中的 Send 并等待其退出，再设置未完成错误并关闭 done。
 func (k *AssistantMessageEventSink) Close() {
 	k.mu.Lock()
-	defer k.mu.Unlock()
-
 	if k.closed {
+		k.mu.Unlock()
 		return
 	}
 	k.closed = true
+	close(k.closing)
+	k.mu.Unlock()
+
+	k.wg.Wait()
+
+	k.mu.Lock()
+	terminal := k.terminal
+	k.mu.Unlock()
 
 	s := k.stream
-	s.mu.Lock()
-	if !k.terminal && s.resultErr == nil {
-		s.resultErr = ErrIncompleteStream
+	if !terminal {
+		s.mu.Lock()
+		if s.resultErr == nil {
+			s.resultErr = ErrIncompleteStream
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	close(s.done)
 }

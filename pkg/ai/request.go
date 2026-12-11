@@ -134,10 +134,19 @@ func EstimateTokens(messages []Message) int {
 	for _, m := range messages {
 		switch v := m.(type) {
 		case *UserMessage:
+			if v == nil {
+				continue
+			}
 			total += 4 + estimateContent(v.Content)
 		case *AssistantMessage:
+			if v == nil {
+				continue
+			}
 			total += 4 + estimateContent(v.Content)
 		case *ToolResultMessage:
+			if v == nil {
+				continue
+			}
 			total += 4 + estimateString(v.ToolName) + estimateContent(v.Content)
 		}
 	}

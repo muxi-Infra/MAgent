@@ -40,3 +40,20 @@ func TestEstimateTokensImage(t *testing.T) {
 		t.Fatalf("EstimateTokens = %d, want 89 (4 overhead + 85 image)", got)
 	}
 }
+
+func TestEstimateTokensNilMessagesDoNotPanic(t *testing.T) {
+	var nilUser *ai.UserMessage
+	var nilAssistant *ai.AssistantMessage
+	var nilToolResult *ai.ToolResultMessage
+
+	got := ai.EstimateTokens([]ai.Message{
+		nil,
+		nilUser,
+		nilAssistant,
+		nilToolResult,
+		ai.NewUserText("hi"),
+	})
+	if got != 5 {
+		t.Fatalf("EstimateTokens = %d, want 5 (4 overhead + 1 for \"hi\")", got)
+	}
+}

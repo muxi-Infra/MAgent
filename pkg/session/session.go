@@ -29,9 +29,11 @@ type updateCoalescer struct{}
 type Session struct {
 	mu sync.Mutex
 
-	opts   Options
-	ext    *extensions.Registry
-	extCtx extensions.ExtensionContext
+	opts      Options
+	ext       *extensions.Registry
+	extCtx    extensions.ExtensionContext
+	extEvents []func(ExtensionContext, Event)
+	roles     messageRoles
 
 	// 运行时配置与排队队列（由 Session 唯一持有，不再依赖下层状态）
 	model         *ai.Model
@@ -55,6 +57,37 @@ type Session struct {
 
 	closed   bool
 	closeErr error
+}
+
+// newSession 完成会话配置和扩展注册，存储读取与历史恢复由 Open 负责。
+func newSession(opts Options) (*Session, error) {
+	opts, err := normalizeOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	roles, err := newMessageRoles(opts.MessageRoles)
+	if err != nil {
+		return nil, err
+	}
+	var r registrar
+	for _, register := range opts.Extensions {
+		if register != nil {
+			register(&r)
+		}
+	}
+	// 将回调列表移交会话，扩展保留的注册器不再引用这些列表。
+	registered := r
+	r = registrar{}
+	opts.Extensions, opts.MessageRoles = nil, nil
+	return &Session{
+		opts:          opts,
+		ext:           &registered.Registry,
+		extEvents:     registered.events,
+		roles:         roles,
+		model:         opts.Model,
+		thinkingLevel: opts.ThinkingLevel,
+		tools:         opts.Tools,
+	}, nil
 }
 
 // Open 创建或恢复会话（暂未实现，保留 Schema 签名）。

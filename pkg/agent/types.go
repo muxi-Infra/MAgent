@@ -9,8 +9,8 @@ import (
 )
 
 var (
-	// ErrNotImplemented 表示该 Schema 方法尚未实现，当前仅作签名占位。
-	ErrNotImplemented = errors.New("agent: not implemented")
+	ErrInvalidRequest = errors.New("agent: invalid request")
+	ErrAborted        = errors.New("agent: aborted")
 )
 
 // AgentMessage 是 Agent 转录中的开放消息接口，支持标准 ai.Message 与业务自定义消息共存。
@@ -39,6 +39,19 @@ func WrapMessage(m ai.Message) AgentMessage {
 	return StandardMessage{Message: m}
 }
 
+// standardMessage 取出 StandardMessage 包装的模型层消息；自定义消息或 nil 包装返回 nil。
+func standardMessage(msg AgentMessage) ai.Message {
+	switch v := msg.(type) {
+	case StandardMessage:
+		return v.Message
+	case *StandardMessage:
+		if v != nil {
+			return v.Message
+		}
+	}
+	return nil
+}
+
 // AgentContext 表示单次 run 内部的局部上下文快照，仅在 loop 内流转。
 type AgentContext struct {
 	System   ai.SystemState
@@ -54,16 +67,6 @@ const (
 	ExecParallel ToolExecutionMode = "parallel"
 	// ExecSequential 要求批内工具按声明顺序串行执行。
 	ExecSequential ToolExecutionMode = "sequential"
-)
-
-// QueueMode 定义从 steering / followUp 队列取消息的消费模式。
-type QueueMode string
-
-const (
-	// QueueAll 一次性取出当前队列中的全部消息。
-	QueueAll QueueMode = "all"
-	// QueueOneAtATime 每次只取出队首一条消息（默认）。
-	QueueOneAtATime QueueMode = "one-at-a-time"
 )
 
 // ToolCallDecision 表示 BeforeToolCall 钩子的拦截决策，零值表示放行。
@@ -123,6 +126,8 @@ const (
 	RunErrorListener  RunErrorKind = "listener"
 	RunErrorHook      RunErrorKind = "hook"
 	RunErrorTransform RunErrorKind = "transform"
+	RunErrorAuth      RunErrorKind = "auth"  // GetAPIKey 返回错误或 panic。
+	RunErrorQueue     RunErrorKind = "queue" // PollSteering 或 PollFollowUp 发生 panic。
 )
 
 // RunError 是 Agent 层对外暴露的结构化运行错误。

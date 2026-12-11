@@ -10,7 +10,7 @@ import (
 
 // RunRequest 定义单次无状态执行的完整入参，分为当次运行上下文、转换、钩子与事件、执行与队列拉取、透传五组。
 type RunRequest struct {
-	// 当次运行上下文（由调用方传入；Agent 不保存也不回写；System 单次 run 内锁定不变）
+	// 当次运行上下文（由调用方传入；Agent 不保存也不回写）
 	System        ai.SystemState
 	Model         *ai.Model
 	ThinkingLevel ai.ThinkingLevel
@@ -29,12 +29,11 @@ type RunRequest struct {
 	FinishTurn      func(ctx context.Context, turn TurnSnapshot) (TurnDecision, error)
 	OnEvent         func(ctx context.Context, event AgentEvent) error
 
-	// 执行与外部队列拉取（Agent 不持有队列，在检查点向调用方按模式拉取）
-	ToolExecution ToolExecutionMode
-	SteeringMode  QueueMode
-	FollowUpMode  QueueMode
-	PollSteering  func() []AgentMessage
-	PollFollowUp  func() []AgentMessage
+	// 执行与外部队列拉取（Agent 不持有队列，在检查点向调用方拉取；出队数量由回调实现方决定）
+	ToolExecution        ToolExecutionMode
+	MaxParallelToolCalls int // 单批工具并发度上限，<=0 表示不限。超出上限的调用等待执行。
+	PollSteering         func() []AgentMessage
+	PollFollowUp         func() []AgentMessage
 
 	// 透传
 	StreamFn       StreamFn
@@ -49,7 +48,27 @@ type RunResult struct {
 	Aborted        bool
 }
 
-// Run 启动一次无状态的「模型调用 + 工具执行」循环（暂未实现，仅保留 Schema 签名）。
+// Run 的上下文与未配对事件均属于本次调用，以便多个会话共用同一组回调。
 func Run(ctx context.Context, req RunRequest) (RunResult, error) {
-	return RunResult{}, ErrNotImplemented
+	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !validTools(req.Tools) {
+		return RunResult{}, ErrInvalidRequest
+	}
+	state := newRunState(ctx, req)
+	err := state.loop()
+	if err != nil {
+		state.closeOpenEvents(err)
+	}
+	if state.agentOpen {
+		endErr := state.emit(AgentEnd{Messages: state.result.AddedMessages})
+		if err == nil {
+			err = endErr
+		}
+	}
+	if canceled := state.canceled(); canceled != nil {
+		state.result.Aborted = true
+		if err == nil {
+			err = canceled
+		}
+	}
+	return state.result, err
 }

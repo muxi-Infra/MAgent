@@ -44,7 +44,7 @@ type RunRequest struct {
 
 // RunResult 返回本轮执行产生的新增消息与结束状态。
 type RunResult struct {
-	AddedMessages  []AgentMessage       // 本轮新生成的消息序列（不含调用前已有的历史上下文）
+	AddedMessages  []AgentMessage // 本轮新生成的消息序列（不含调用前已有的历史上下文）
 	FinalAssistant *ai.AssistantMessage
 	Aborted        bool
 }

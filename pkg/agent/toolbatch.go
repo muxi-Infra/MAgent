@@ -20,9 +20,12 @@ func toolFailure(text string) ToolResult {
 }
 
 // #23 会整体替换这个顺序占位实现，主循环只依赖批次契约。
-var toolBatchRunner = sequentialToolBatch
+type toolBatchFunc func(ctx context.Context, tools []Tool, calls []ai.ToolCall, mode ToolExecutionMode,
+	before func(context.Context, ToolCall) (ToolCallDecision, error),
+	after func(context.Context, ToolCall, ToolResult) (ToolResult, error),
+	emit func(AgentEvent) error) ([]toolOutcome, error)
 
-func sequentialToolBatch(ctx context.Context, tools []Tool, calls []ai.ToolCall, _ ToolExecutionMode, _ int,
+func sequentialToolBatch(ctx context.Context, tools []Tool, calls []ai.ToolCall, _ ToolExecutionMode,
 	before func(context.Context, ToolCall) (ToolCallDecision, error),
 	after func(context.Context, ToolCall, ToolResult) (ToolResult, error),
 	emit func(AgentEvent) error) ([]toolOutcome, error) {

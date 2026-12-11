@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -29,16 +30,20 @@ type RunRequest struct {
 	FinishTurn      func(ctx context.Context, turn TurnSnapshot) (TurnDecision, error)
 	OnEvent         func(ctx context.Context, event AgentEvent) error
 
-	// 执行与外部队列拉取（Agent 不持有队列，在检查点向调用方拉取；出队数量由回调实现方决定）
-	ToolExecution        ToolExecutionMode
-	MaxParallelToolCalls int // 单批工具并发度上限，<=0 表示不限。超出上限的调用等待执行。
-	PollSteering         func() []AgentMessage
-	PollFollowUp         func() []AgentMessage
+	// 执行与外部队列拉取（Agent 不持有队列，在检查点向调用方按模式拉取）
+	ToolExecution ToolExecutionMode
+	SteeringMode  QueueMode
+	FollowUpMode  QueueMode
+	PollSteering  func() []AgentMessage
+	PollFollowUp  func() []AgentMessage
 
 	// 透传
 	StreamFn       StreamFn
 	StreamDefaults StreamDefaults
 	GetAPIKey      func(ctx context.Context, provider ai.ProviderID) (string, error)
+
+	// batchRunner 供包内测试替换批次执行实现，零值使用顺序占位实现。
+	batchRunner toolBatchFunc
 }
 
 // RunResult 返回本轮执行产生的新增消息与结束状态。
@@ -50,24 +55,30 @@ type RunResult struct {
 
 // Run 的上下文与未配对事件均属于本次调用，以便多个会话共用同一组回调。
 func Run(ctx context.Context, req RunRequest) (RunResult, error) {
-	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !validTools(req.Tools) {
+	valid, err := validTools(req.Tools)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !valid {
 		return RunResult{}, ErrInvalidRequest
 	}
 	state := newRunState(ctx, req)
-	err := state.loop()
+	err = state.loop()
 	if err != nil {
-		state.closeOpenEvents(err)
+		err = join(err, state.closeOpenEvents(err))
 	}
+	// 已经出队但尚未轮到交付的消息不能因运行结束而丢失。
+	err = join(err, state.flushQueues())
 	if state.agentOpen {
-		endErr := state.emit(AgentEnd{Messages: state.result.AddedMessages})
-		if err == nil {
-			err = endErr
-		}
+		err = join(err, state.emit(AgentEnd{Messages: state.result.AddedMessages}))
 	}
 	if canceled := state.canceled(); canceled != nil {
 		state.result.Aborted = true
+		// Aborted 为 true 时错误里一定带得上 ErrAborted，已有错误的 Kind 保持为根因。
 		if err == nil {
 			err = canceled
+		} else if !errors.Is(err, ErrAborted) {
+			err = errors.Join(err, canceled)
 		}
 	}
 	return state.result, err

@@ -21,3 +21,11 @@ func panicCause(p any) error {
 	}
 	return fmt.Errorf("panic: %v", p)
 }
+
+// primary 取出合并错误中的首个错误，写进助手消息的错误文本只记根因。
+func primary(err error) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		return joined.Unwrap()[0]
+	}
+	return err
+}

@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"errors"
 	"slices"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -12,7 +14,9 @@ type eventTracker struct {
 	messageOpen         bool
 	message             AgentMessage
 	partial             *ai.AssistantMessage
+	turnAssistant       *ai.AssistantMessage // 本轮已经结束并登记的助手消息
 	openTools           []ToolExecutionStart
+	turnTools           map[string]bool // 本轮已经发出 ToolExecutionStart 的工具调用
 	turnResults         []*ai.ToolResultMessage
 	turnMessages        int
 }
@@ -24,7 +28,9 @@ func (s *runState) emit(event AgentEvent) (err error) {
 	case AgentEnd:
 		s.agentOpen = false
 	case TurnStart:
-		s.turnOpen, s.turnResults, s.partial, s.turnMessages = true, nil, nil, 0
+		s.turnOpen, s.turnMessages = true, 0
+		s.turnResults, s.partial, s.turnAssistant = nil, nil, nil
+		s.turnTools = map[string]bool{}
 	case TurnEnd:
 		s.turnOpen = false
 	case MessageStart:
@@ -36,6 +42,7 @@ func (s *runState) emit(event AgentEvent) (err error) {
 		s.record(e.Message)
 	case ToolExecutionStart:
 		s.openTools = append(s.openTools, e)
+		s.turnTools[e.ToolCallID] = true
 	case ToolExecutionEnd:
 		for i, start := range s.openTools {
 			if start.ToolCallID == e.ToolCallID {
@@ -49,9 +56,6 @@ func (s *runState) emit(event AgentEvent) (err error) {
 	}
 	defer func() {
 		if p := recover(); p != nil {
-			if _, start := event.(AgentStart); start {
-				s.agentOpen = false
-			}
 			err = panicCause(p)
 		}
 		if err != nil {
@@ -67,7 +71,7 @@ func (s *runState) record(msg AgentMessage) {
 	case *ai.AssistantMessage:
 		s.result.FinalAssistant = v
 		if s.turnOpen {
-			s.partial = v
+			s.partial, s.turnAssistant = v, v
 		}
 	case *ai.ToolResultMessage:
 		if s.turnOpen {
@@ -76,10 +80,12 @@ func (s *runState) record(msg AgentMessage) {
 	}
 }
 
-func (s *runState) closeOpenEvents(cause error) {
+func (s *runState) closeOpenEvents(cause error) error {
+	cause = primary(cause)
+	var errs []error
 	for len(s.openTools) > 0 {
 		start := s.openTools[0]
-		_ = s.emit(ToolExecutionEnd{ToolCallID: start.ToolCallID, ToolName: start.ToolName, Result: toolFailure(cause.Error())})
+		errs = append(errs, s.emit(ToolExecutionEnd{ToolCallID: start.ToolCallID, ToolName: start.ToolName, Result: toolFailure(cause.Error())}))
 	}
 	var failed *ai.AssistantMessage
 	if s.turnOpen {
@@ -95,16 +101,48 @@ func (s *runState) closeOpenEvents(cause error) {
 		if _, ok := standardMessage(message).(*ai.AssistantMessage); ok && failed != nil {
 			message = WrapMessage(failed)
 		}
-		_ = s.emit(MessageEnd{Message: message})
+		errs = append(errs, s.emit(MessageEnd{Message: message}))
 	case failed != nil && s.turnMessages == 0:
 		// 本轮还没发出过任何消息事件，合成的错误 assistant 需要自己补齐一对。
-		_ = s.emit(MessageStart{Message: WrapMessage(failed)})
-		_ = s.emit(MessageEnd{Message: WrapMessage(failed)})
+		errs = append(errs, s.emit(MessageStart{Message: WrapMessage(failed)}), s.emit(MessageEnd{Message: WrapMessage(failed)}))
 	}
 	if failed != nil {
-		if s.result.FinalAssistant != failed {
-			s.record(WrapMessage(failed))
+		errs = append(errs, s.closeToolResults(cause)...)
+		if s.turnAssistant != nil {
+			s.replaceAssistant(failed)
 		}
-		_ = s.emit(TurnEnd{TurnIndex: s.index, Message: failed, ToolResults: s.turnResults})
+		errs = append(errs, s.emit(TurnEnd{TurnIndex: s.index, Message: failed, ToolResults: s.turnResults}))
 	}
+	return errors.Join(errs...)
+}
+
+// closeToolResults 为本轮还没有结果消息的工具调用补发失败结果，
+// 使转录里的每个 toolCall 都有对应结果；从未启动的调用同时补齐成对的工具事件。
+func (s *runState) closeToolResults(cause error) []error {
+	failure := toolFailure(cause.Error())
+	var errs []error
+	for _, call := range toolCalls(s.turnAssistant) {
+		if slices.ContainsFunc(s.turnResults, func(m *ai.ToolResultMessage) bool { return m.ToolCallID == call.ID }) {
+			continue
+		}
+		if !s.turnTools[call.ID] {
+			errs = append(errs,
+				s.emit(ToolExecutionStart{ToolCallID: call.ID, ToolName: call.Name, Arguments: call.Arguments}),
+				s.emit(ToolExecutionEnd{ToolCallID: call.ID, ToolName: call.Name, Result: failure}))
+		}
+		m := WrapMessage(&ai.ToolResultMessage{ToolCallID: call.ID, ToolName: call.Name, Content: failure.Content, IsError: true, Timestamp: time.Now()})
+		errs = append(errs, s.emit(MessageStart{Message: m}), s.emit(MessageEnd{Message: m}))
+	}
+	return errs
+}
+
+// replaceAssistant 让失败副本取代本轮已结束的助手消息，AddedMessages 与消息事件保持一一对应。
+func (s *runState) replaceAssistant(failed *ai.AssistantMessage) {
+	for i, msg := range s.result.AddedMessages {
+		if standardMessage(msg) == ai.Message(s.turnAssistant) {
+			s.result.AddedMessages[i] = WrapMessage(failed)
+			break
+		}
+	}
+	s.result.FinalAssistant, s.turnAssistant = failed, failed
 }

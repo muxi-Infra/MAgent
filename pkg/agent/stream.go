@@ -48,6 +48,7 @@ func (a *accumulator) update(event ai.AssistantMessageEvent) bool {
 		return true
 	case ai.TextEndEvent:
 		a.blocks[e.Index] = ai.TextContent{Text: e.Content}
+		return true
 	case ai.ThinkingStartEvent:
 		a.blocks[e.Index] = ai.ThinkingContent{}
 	case ai.ThinkingDeltaEvent:
@@ -57,6 +58,7 @@ func (a *accumulator) update(event ai.AssistantMessageEvent) bool {
 		return true
 	case ai.ThinkingEndEvent:
 		a.blocks[e.Index] = ai.ThinkingContent{Thinking: e.Content}
+		return true
 	case ai.ToolCallStartEvent:
 		a.blocks[e.Index] = ai.ToolCall{ID: e.ID, Name: e.Name}
 	case ai.ToolCallDeltaEvent:
@@ -139,6 +141,7 @@ func (s *runState) streamTurn(request modelRequest) (*ai.AssistantMessage, error
 }
 
 func failedAssistant(partial *ai.AssistantMessage, reason ai.StopReason, err error) (*ai.AssistantMessage, error) {
+	err = primary(err)
 	msg := *partial
 	msg.StopReason = reason
 	msg.ErrorMessage = err.Error()

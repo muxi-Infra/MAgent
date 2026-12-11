@@ -35,7 +35,6 @@ func TestRequestAndNextTurnHooks(t *testing.T) {
 	req.PrepareRequest = func(_ context.Context, s RequestSnapshot) (RequestSnapshot, error) {
 		order = append(order, "request")
 		if index == 0 {
-			// 快照是浅拷贝：标量与指针/映射整体替换是安全的，就地修改会污染调用方的默认值。
 			s.Model.ID = "once"
 			s.Model.Provider = "once"
 			s.ThinkingLevel = ai.ThinkingMax
@@ -115,7 +114,8 @@ func TestRequestAndNextTurnHooks(t *testing.T) {
 			equal(t, o.ThinkingLevel, high)
 			equal(t, string(o.SamplingParams["top_p"]), "1")
 		}
-		systems := []string{"initial", "new", "reset", ""}
+		// PrepareNextTurn 传入的 System（new / reset）不生效，单次 Run 内 System 保持初始值。
+		systems := []string{"initial", "initial", "initial", "initial"}
 		names := [][]string{{"original"}, {"new"}, {"new"}, nil}
 		histories := [][]ai.Message{{standardMessage(history)}, {standardMessage(replaced), standardMessage(extra)}, {standardMessage(replaced), standardMessage(extra), final}, {}}
 		equal(t, c.System.Text, systems[index])
@@ -152,6 +152,57 @@ func TestRequestAndNextTurnHooks(t *testing.T) {
 	equal(t, req.Model.ID, ai.ModelID("base"))
 	equal(t, temp, 0.5)
 	equal(t, result.AddedMessages, []AgentMessage{WrapMessage(final), extra, WrapMessage(final), WrapMessage(final), WrapMessage(final)})
+}
+
+func TestPrepareRequestIsolation(t *testing.T) {
+	req := requestFor(t, assistant(ai.StopReasonStop), assistant(ai.StopReasonStop))
+	level := "low"
+	req.Model = &ai.Model{
+		BaseModel:        ai.BaseModel{Headers: map[string]string{"h": "v"}, Input: []ai.Modality{ai.ModalityText}, Cost: ai.ModelCost{Tiers: []ai.ModelCostTier{{Input: 1}}}},
+		ThinkingLevelMap: map[ai.ThinkingLevel]*string{ai.ThinkingLow: &level},
+		SamplingParams:   map[string]json.RawMessage{"a": json.RawMessage(`1`)},
+	}
+	want := &ai.Model{
+		BaseModel:        ai.BaseModel{Headers: map[string]string{"h": "v"}, Input: []ai.Modality{ai.ModalityText}, Cost: ai.ModelCost{Tiers: []ai.ModelCostTier{{Input: 1}}}},
+		ThinkingLevelMap: map[ai.ThinkingLevel]*string{ai.ThinkingLow: &level},
+		SamplingParams:   map[string]json.RawMessage{"a": json.RawMessage(`1`)},
+	}
+	temp := 0.5
+	req.StreamDefaults.Temperature = &temp
+	req.StreamDefaults.SamplingParams = map[string]json.RawMessage{"top_p": json.RawMessage(`1`)}
+	turns := 0
+	req.PrepareRequest = func(_ context.Context, s RequestSnapshot) (RequestSnapshot, error) {
+		if turns > 0 {
+			// 上一轮钩子的就地修改不能泄漏到后续请求。
+			equal(t, s.Model, want)
+			equal(t, *s.Temperature, 0.5)
+			equal(t, string(s.SamplingParams["top_p"]), "1")
+			return s, nil
+		}
+		turns++
+		*s.Temperature = 9
+		s.SamplingParams["top_p"][0] = '9'
+		s.Model.Headers["h"] = "changed"
+		s.Model.Input[0] = ai.ModalityImage
+		s.Model.Cost.Tiers[0].Input = 9
+		*s.Model.ThinkingLevelMap[ai.ThinkingLow] = "changed"
+		s.Model.SamplingParams["a"][0] = '9'
+		return s, nil
+	}
+	req.FinishTurn = func(_ context.Context, turn TurnSnapshot) (TurnDecision, error) {
+		if turn.TurnIndex == 0 {
+			return TurnDecision{Action: TurnActionContinue}, nil
+		}
+		return TurnDecision{}, nil
+	}
+	if _, err := Run(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, turns, 1)
+	equal(t, req.Model, want)
+	equal(t, level, "low")
+	equal(t, temp, 0.5)
+	equal(t, string(req.StreamDefaults.SamplingParams["top_p"]), "1")
 }
 
 func TestDefaultAPIKeyScope(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -82,11 +83,6 @@ func recordedRun(t *testing.T, ctx context.Context, req RunRequest) (RunResult, 
 	var events []AgentEvent
 	listener := req.OnEvent
 	req.OnEvent = func(ctx context.Context, e AgentEvent) error {
-		if _, ok := e.(AgentStart); ok && listener != nil {
-			err := listener(ctx, e)
-			events = append(events, e)
-			return err
-		}
 		events = append(events, e)
 		if listener != nil {
 			return listener(ctx, e)
@@ -206,8 +202,19 @@ func TestInvalidRequest(t *testing.T) {
 			req := requestFor(t)
 			change(&req)
 			_, events, err := recordedRun(t, t.Context(), req)
-			if err != ErrInvalidRequest || !errors.Is(err, ErrInvalidRequest) || len(events) != 0 {
-				t.Fatal(err, events)
+			if len(events) != 0 {
+				t.Fatal(events)
+			}
+			if name == "typed nil" {
+				// 工具声明阶段的 panic 属于实现缺陷，不能伪装成入参非法。
+				var runErr *RunError
+				if err == nil || errors.Is(err, ErrInvalidRequest) || errors.As(err, &runErr) || !strings.Contains(err.Error(), "Declaration panicked") {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err != ErrInvalidRequest || !errors.Is(err, ErrInvalidRequest) {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -264,7 +271,10 @@ func TestRunIsolationAndSnapshots(t *testing.T) {
 		c1 := ai.ToolCall{ID: "1", Name: "a", Arguments: json.RawMessage("{")}
 		c2 := c1
 		c2.Arguments = json.RawMessage("{x")
-		equal(t, got, [][]ai.Content{{ai.TextContent{Text: "A"}}, {ai.TextContent{Text: "AB"}}, {ai.ThinkingContent{Thinking: "think"}, text}, {thinking, c1, text}, {thinking, c2, text}, {thinking, call, text}})
+		equal(t, got, [][]ai.Content{
+			{ai.TextContent{Text: "A"}}, {ai.TextContent{Text: "AB"}}, {text},
+			{ai.ThinkingContent{Thinking: "think"}, text}, {thinking, text},
+			{thinking, c1, text}, {thinking, c2, text}, {thinking, call, text}})
 		equal(t, backing, originalMessages)
 		equal(t, req.Tools, originalTools)
 		equal(t, req.System, originalSystem)
@@ -318,6 +328,165 @@ func TestQueueCheckpoints(t *testing.T) {
 	}
 	equal(t, order, []string{"poll", "A", "model", "poll", "prepare", "B", "model", "poll", "prepare", "poll", "C", "model", "poll", "prepare", "poll", "follow", "F", "model", "poll", "prepare", "poll", "follow"})
 	equal(t, r.AddedMessages, []AgentMessage{a, WrapMessage(final), b, WrapMessage(final), c, WrapMessage(final), f, WrapMessage(final)})
+}
+
+func TestTerminateFollowUp(t *testing.T) {
+	first, last := assistant(ai.StopReasonStop, calls()...), assistant(ai.StopReasonStop)
+	req := requestFor(t, first, last)
+	req.Tools = []Tool{&testTool{name: "test", execute: func(context.Context, ToolCall, func(PartialResult)) (ToolResult, error) {
+		return ToolResult{Terminate: true}, nil
+	}}}
+	follow := WrapMessage(ai.NewUserText("follow up"))
+	polls := 0
+	req.PollFollowUp = func() []AgentMessage {
+		polls++
+		if polls == 1 {
+			return []AgentMessage{follow}
+		}
+		return nil
+	}
+	stream := req.StreamFn
+	req.StreamFn = func(m *ai.Model, c ai.RequestContext, o ai.StreamOptions) *ai.AssistantMessageEventStream {
+		if polls > 0 {
+			equal(t, c.Messages[len(c.Messages)-1], standardMessage(follow))
+		}
+		return stream(m, c, o)
+	}
+	r, _, err := recordedRun(t, t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, polls, 2)
+	equal(t, r.FinalAssistant, last)
+}
+
+func TestQueueModes(t *testing.T) {
+	final := assistant(ai.StopReasonStop)
+	a, b := WrapMessage(ai.NewUserText("a")), WrapMessage(ai.NewUserText("b"))
+	texts := func(c ai.RequestContext) []string {
+		var out []string
+		for _, m := range c.Messages {
+			if u, ok := m.(*ai.UserMessage); ok {
+				out = append(out, u.Content[0].(ai.TextContent).Text)
+			}
+		}
+		return out
+	}
+	modes := []struct {
+		name string
+		mode QueueMode
+		one  bool
+	}{{"one-at-a-time", QueueOneAtATime, true}, {"default", "", true}, {"all", QueueAll, false}}
+	for _, source := range []string{"steering", "follow up"} {
+		for _, mode := range modes {
+			t.Run(source+"/"+mode.name, func(t *testing.T) {
+				req := requestFor(t, final, final, final)
+				batch := []AgentMessage{a, b}
+				calls := 0
+				poll := func() []AgentMessage {
+					calls++
+					if calls == 1 {
+						return batch
+					}
+					return nil
+				}
+				if source == "steering" {
+					req.SteeringMode, req.PollSteering = mode.mode, poll
+				} else {
+					req.FollowUpMode, req.PollFollowUp = mode.mode, poll
+				}
+				var got [][]string
+				stream := req.StreamFn
+				req.StreamFn = func(m *ai.Model, c ai.RequestContext, o ai.StreamOptions) *ai.AssistantMessageEventStream {
+					got = append(got, texts(c))
+					return stream(m, c, o)
+				}
+				r, _, err := recordedRun(t, t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode.one {
+					// 回调多返回的消息留到后续检查点逐条交付，缓冲清空之前不再调用回调。
+					if source == "steering" {
+						equal(t, calls, 3)
+						equal(t, got, [][]string{{"a"}, {"a", "b"}})
+						equal(t, r.AddedMessages, []AgentMessage{a, WrapMessage(final), b, WrapMessage(final)})
+					} else {
+						equal(t, calls, 2)
+						equal(t, got, [][]string{nil, {"a"}, {"a", "b"}})
+						equal(t, r.AddedMessages, []AgentMessage{WrapMessage(final), a, WrapMessage(final), b, WrapMessage(final)})
+					}
+				} else {
+					if source == "steering" {
+						equal(t, calls, 3)
+						equal(t, got, [][]string{{"a", "b"}})
+						equal(t, r.AddedMessages, []AgentMessage{a, b, WrapMessage(final)})
+					} else {
+						equal(t, calls, 2)
+						equal(t, got, [][]string{nil, {"a", "b"}})
+						equal(t, r.AddedMessages, []AgentMessage{WrapMessage(final), a, b, WrapMessage(final)})
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestQueueLeftoverDeliveredOnEnd(t *testing.T) {
+	req := requestFor(t, assistant(ai.StopReasonStop))
+	a, b := WrapMessage(ai.NewUserText("a")), WrapMessage(ai.NewUserText("b"))
+	calls := 0
+	req.PollSteering = func() []AgentMessage {
+		calls++
+		if calls == 1 {
+			return []AgentMessage{a, b}
+		}
+		return nil
+	}
+	req.FinishTurn = func(context.Context, TurnSnapshot) (TurnDecision, error) {
+		return TurnDecision{Action: TurnActionEnd}, nil
+	}
+	r, _, err := recordedRun(t, t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// end 直接结束循环，尚未轮到的 b 仍要在 AgentEnd 之前交付。
+	equal(t, calls, 1)
+	equal(t, r.AddedMessages, []AgentMessage{a, WrapMessage(r.FinalAssistant), b})
+}
+
+func TestNextTurnToolDeclarationPanic(t *testing.T) {
+	req := requestFor(t, assistant(ai.StopReasonStop))
+	req.PrepareNextTurn = func(context.Context, TurnSnapshot) (NextTurnSnapshot, error) {
+		return NextTurnSnapshot{Context: &AgentContext{Tools: []Tool{(*testTool)(nil)}}}, nil
+	}
+	_, _, err := recordedRun(t, t.Context(), req)
+	requireKind(t, err, RunErrorHook)
+	if errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "Declaration panicked") {
+		t.Fatal(err)
+	}
+}
+
+func TestSystemSectionsNotSharedAcrossTurns(t *testing.T) {
+	req := requestFor(t, assistant(ai.StopReasonStop), assistant(ai.StopReasonStop))
+	req.System = ai.SystemState{Sections: []ai.PromptSection{{Text: "original"}}}
+	req.FinishTurn = func(_ context.Context, turn TurnSnapshot) (TurnDecision, error) {
+		if turn.TurnIndex == 0 {
+			return TurnDecision{Action: TurnActionContinue}, nil
+		}
+		return TurnDecision{}, nil
+	}
+	var got []string
+	stream := req.StreamFn
+	req.StreamFn = func(m *ai.Model, c ai.RequestContext, o ai.StreamOptions) *ai.AssistantMessageEventStream {
+		got = append(got, c.System.Sections[0].Text)
+		c.System.Sections[0].Text = "changed"
+		return stream(m, c, o)
+	}
+	if _, _, err := recordedRun(t, t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got, []string{"original", "original"})
 }
 
 func TestRunCopiesInputSlices(t *testing.T) {

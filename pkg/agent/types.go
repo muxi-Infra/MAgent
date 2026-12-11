@@ -69,6 +69,16 @@ const (
 	ExecSequential ToolExecutionMode = "sequential"
 )
 
+// QueueMode 定义从 steering / followUp 队列取消息的消费模式。
+type QueueMode string
+
+const (
+	// QueueAll 一次性取出当前队列中的全部消息。
+	QueueAll QueueMode = "all"
+	// QueueOneAtATime 每次只取出队首一条消息（零值即默认）。
+	QueueOneAtATime QueueMode = "one-at-a-time"
+)
+
 // ToolCallDecision 表示 BeforeToolCall 钩子的拦截决策，零值表示放行。
 type ToolCallDecision struct {
 	Block     bool // true = 阻止执行，Reason 成为错误结果文本
@@ -95,6 +105,7 @@ type TurnSnapshot struct {
 
 // NextTurnSnapshot 允许 PrepareNextTurn 替换下一轮上下文、模型、思考级别并追加消息。
 // 可选替换字段使用指针：nil 表示保持当前值不变，避免 Go 零值与“清空”混淆。
+// Context.System 会被忽略：单次 Run 内 System 保持为 RunRequest.System。
 type NextTurnSnapshot struct {
 	Context       *AgentContext
 	Model         *ai.Model

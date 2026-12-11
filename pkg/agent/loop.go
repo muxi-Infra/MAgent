@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -16,7 +17,47 @@ type runState struct {
 	thinking ai.ThinkingLevel
 	index    int
 	result   RunResult
+	steering runQueue
+	followUp runQueue
 	eventTracker
+}
+
+// runQueue 在检查点向调用方拉取消息；one-at-a-time 下回调多返回的消息留到后续检查点逐条交付。
+type runQueue struct {
+	mode QueueMode
+	fn   func() []AgentMessage
+	rest []AgentMessage
+}
+
+func (q *runQueue) poll() ([]AgentMessage, error) {
+	if len(q.rest) > 0 {
+		head := q.rest[0]
+		q.rest = q.rest[1:]
+		return []AgentMessage{head}, nil
+	}
+	batch, err := poll(q.fn)
+	if err != nil {
+		return nil, err
+	}
+	if q.mode != QueueAll && len(batch) > 1 {
+		q.rest = slices.Clone(batch[1:])
+		batch = batch[:1]
+	}
+	return batch, nil
+}
+
+func (q *runQueue) flush() []AgentMessage {
+	rest := q.rest
+	q.rest = nil
+	return rest
+}
+
+// join 把收尾阶段的二次错误接在原始错误之后，原始错误始终排在首位。
+func join(err, secondary error) error {
+	if secondary == nil {
+		return err
+	}
+	return errors.Join(err, secondary)
 }
 
 type turnOutcome struct {
@@ -37,28 +78,37 @@ func newRunState(ctx context.Context, req RunRequest) *runState {
 			Tools:    req.Tools,
 			System:   cloneSystem(req.System),
 		},
+		steering: runQueue{mode: req.SteeringMode, fn: req.PollSteering},
+		followUp: runQueue{mode: req.FollowUpMode, fn: req.PollFollowUp},
 	}
 }
 
-func validTools(tools []Tool) (valid bool) {
-	// 自定义工具的声明也可能不可用，此时运行尚未开始。
+// declarationName 捕获工具声明阶段的 panic，交给调用方区分工具实现缺陷与入参非法。
+func declarationName(index int, tool Tool) (name string, err error) {
 	defer func() {
-		if recover() != nil {
-			valid = false
+		if p := recover(); p != nil {
+			err = fmt.Errorf("agent: tool %d (%T) Declaration panicked: %w", index, tool, panicCause(p))
 		}
 	}()
+	return tool.Declaration().Name, nil
+}
+
+func validTools(tools []Tool) (valid bool, err error) {
 	names := make(map[string]bool, len(tools))
-	for _, tool := range tools {
+	for i, tool := range tools {
 		if tool == nil {
-			return false
+			return false, nil
 		}
-		name := tool.Declaration().Name
+		name, err := declarationName(i, tool)
+		if err != nil {
+			return false, err
+		}
 		if names[name] {
-			return false
+			return false, nil
 		}
 		names[name] = true
 	}
-	return true
+	return true, nil
 }
 
 func cloneSystem(system ai.SystemState) ai.SystemState {
@@ -85,7 +135,7 @@ func (s *runState) loop() error {
 	if err := s.emit(AgentStart{}); err != nil {
 		return err
 	}
-	pending, err := poll(s.req.PollSteering)
+	pending, err := s.steering.poll()
 	if err != nil {
 		return err
 	}
@@ -108,7 +158,7 @@ func (s *runState) loop() error {
 			return nil
 		}
 
-		pending, err = poll(s.req.PollSteering)
+		pending, err = s.steering.poll()
 		if err != nil {
 			return err
 		}
@@ -118,11 +168,7 @@ func (s *runState) loop() error {
 			})
 			if hookErr != nil {
 				// 检查点 B 已经出队的消息不能因后续钩子失败而丢失。
-				_ = s.deliver(pending, RunErrorQueue)
-				if err := s.canceled(); err != nil {
-					return err
-				}
-				return hookErr
+				return join(hookErr, s.deliver(pending, RunErrorQueue))
 			}
 			if err := s.apply(next); err != nil {
 				return err
@@ -130,7 +176,7 @@ func (s *runState) loop() error {
 		}
 		// 检查点 C：仅在 B 未取到消息时再拉一次，避免 one-at-a-time 在一圈内交付两条。
 		if len(pending) == 0 && s.ctx.Err() == nil {
-			pending, err = poll(s.req.PollSteering)
+			pending, err = s.steering.poll()
 			if err != nil {
 				return err
 			}
@@ -144,11 +190,7 @@ func (s *runState) loop() error {
 		if err := s.canceled(); err != nil {
 			return err
 		}
-		// 本轮有工具调用就不拉 followUp：只在无工具、无 steering、本要停下时才拉取。
-		if len(turn.snapshot.ToolResults) > 0 {
-			return nil
-		}
-		followUp, err := poll(s.req.PollFollowUp)
+		followUp, err := s.followUp.poll()
 		if err != nil {
 			return err
 		}
@@ -161,15 +203,23 @@ func (s *runState) loop() error {
 	}
 }
 
+// flushQueues 交付已出队但尚未轮到的消息，避免运行结束时丢失。
+func (s *runState) flushQueues() error {
+	return join(s.deliver(s.steering.flush(), RunErrorQueue), s.deliver(s.followUp.flush(), RunErrorQueue))
+}
+
 func (s *runState) apply(next NextTurnSnapshot) error {
-	// Context 非 nil 即整体替换 System；Messages/Tools 为 nil 表示保持当前值，空切片表示清空。
+	// Context 非 nil 时 Messages/Tools 为 nil 表示保持当前值，空切片表示清空；System 不被替换。
 	if c := next.Context; c != nil {
-		s.current.System = cloneSystem(c.System)
 		if c.Messages != nil {
 			s.current.Messages = slices.Clone(c.Messages)
 		}
 		if c.Tools != nil {
-			if !validTools(c.Tools) {
+			valid, err := validTools(c.Tools)
+			if err != nil {
+				return &RunError{Kind: RunErrorHook, Cause: err}
+			}
+			if !valid {
 				return &RunError{Kind: RunErrorHook, Cause: ErrInvalidRequest}
 			}
 			s.current.Tools = slices.Clone(c.Tools)
@@ -214,7 +264,7 @@ func (s *runState) runTurn() (turnOutcome, error) {
 		return turn, streamErr
 	}
 	if err := s.emit(MessageEnd{Message: WrapMessage(msg)}); err != nil {
-		return turn, err
+		return turn, join(streamErr, err)
 	}
 	turn.snapshot.Message = msg
 	if streamErr == nil {
@@ -225,25 +275,21 @@ func (s *runState) runTurn() (turnOutcome, error) {
 		if err != nil {
 			return turn, err
 		}
-	}
-	if s.req.FinishTurn != nil {
-		decision, err := invoke(RunErrorHook, func() (TurnDecision, error) {
-			return s.req.FinishTurn(s.ctx, turn.snapshot)
-		})
-		// 硬退出路径也会调用 FinishTurn，但它的错误不得覆盖原始 RunError。
-		if err != nil && streamErr == nil {
-			return turn, err
+		if s.req.FinishTurn != nil {
+			decision, err := invoke(RunErrorHook, func() (TurnDecision, error) {
+				return s.req.FinishTurn(s.ctx, turn.snapshot)
+			})
+			if err != nil {
+				return turn, err
+			}
+			turn.action = decision.Action
 		}
-		turn.action = decision.Action
 	}
-	endErr := s.emit(TurnEnd{TurnIndex: s.index, Message: msg, ToolResults: s.turnResults})
-	if streamErr != nil {
-		return turn, streamErr
-	}
-	return turn, endErr
+	// 流失败是根因，收尾事件的监听器错误接在它后面。
+	return turn, join(streamErr, s.emit(TurnEnd{TurnIndex: s.index, Message: msg, ToolResults: s.turnResults}))
 }
 
-func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error) {
+func toolCalls(msg *ai.AssistantMessage) []ai.ToolCall {
 	var calls []ai.ToolCall
 	for _, content := range msg.Content {
 		switch c := content.(type) {
@@ -255,6 +301,11 @@ func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error
 			}
 		}
 	}
+	return calls
+}
+
+func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error) {
+	calls := toolCalls(msg)
 	truncated := len(calls) > 0 && msg.StopReason == ai.StopReasonLength
 	// 被截断的 assistant 与合成结果不进入工作上下文，下一轮模型请求看不到。
 	if !truncated {
@@ -268,8 +319,12 @@ func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error
 	if truncated {
 		outcomes, err = truncatedToolBatch(calls, s.emit)
 	} else {
-		outcomes, err = toolBatchRunner(s.ctx, s.current.Tools, calls, s.req.ToolExecution,
-			s.req.MaxParallelToolCalls, s.req.BeforeToolCall, s.req.AfterToolCall, s.emit)
+		run := s.req.batchRunner
+		if run == nil {
+			run = sequentialToolBatch
+		}
+		outcomes, err = run(s.ctx, s.current.Tools, calls, s.req.ToolExecution,
+			s.req.BeforeToolCall, s.req.AfterToolCall, s.emit)
 	}
 	if err != nil {
 		return nil, false, err

@@ -23,13 +23,10 @@ func TestToolBatchContinuation(t *testing.T) {
 				return ToolResult{StructuredContent: call.ID, Details: call.ID, Terminate: allTerminate || call.ID == "B"}, nil
 			}}}
 			// 这个接缝同时约束 #23 收到的批次配置和 loop 对返回值的解释。
-			original := toolBatchRunner
-			defer func() { toolBatchRunner = original }()
-			req.ToolExecution, req.MaxParallelToolCalls = ExecParallel, 5
-			toolBatchRunner = func(ctx context.Context, ts []Tool, cs []ai.ToolCall, mode ToolExecutionMode, max int, before func(context.Context, ToolCall) (ToolCallDecision, error), after func(context.Context, ToolCall, ToolResult) (ToolResult, error), emit func(AgentEvent) error) ([]toolOutcome, error) {
+			req.ToolExecution = ExecParallel
+			req.batchRunner = func(ctx context.Context, ts []Tool, cs []ai.ToolCall, mode ToolExecutionMode, before func(context.Context, ToolCall) (ToolCallDecision, error), after func(context.Context, ToolCall, ToolResult) (ToolResult, error), emit func(AgentEvent) error) ([]toolOutcome, error) {
 				equal(t, mode, ExecParallel)
-				equal(t, max, 5)
-				return original(ctx, ts, cs, mode, max, before, after, emit)
+				return sequentialToolBatch(ctx, ts, cs, mode, before, after, emit)
 			}
 			stream := req.StreamFn
 			requests := 0
@@ -63,7 +60,7 @@ func TestToolBatchContinuation(t *testing.T) {
 			}
 			if allTerminate {
 				equal(t, requests, 1)
-				equal(t, follow, 0)
+				equal(t, follow, 1)
 				equal(t, r.FinalAssistant, first)
 			} else {
 				equal(t, requests, 2)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func TestStreamTerminals(t *testing.T) {
 				req.PollFollowUp = func() []AgentMessage { t.Fatal("polled after error"); return nil }
 				r, events, err := recordedRun(t, t.Context(), req)
 				requireKind(t, err, tc.kind)
-				equal(t, finish, 1)
+				equal(t, finish, 0)
 				equal(t, r.Aborted, false)
 				if tc.cause != nil && !errors.Is(err, tc.cause) {
 					t.Fatal(err)
@@ -175,7 +176,7 @@ func TestCancellation(t *testing.T) {
 			case "checkpoint B", "checkpoint C", "follow up":
 				equal(t, r.AddedMessages, []AgentMessage{WrapMessage(first), queue})
 			default:
-				equal(t, finished, 1)
+				equal(t, finished, 0)
 				equal(t, r.FinalAssistant.StopReason, ai.StopReasonAborted)
 				equal(t, len(r.AddedMessages), 1)
 				if where == "stream error" {
@@ -256,6 +257,18 @@ func TestCallbackFailures(t *testing.T) {
 				switch {
 				case tc.inside:
 					equal(t, r.FinalAssistant.StopReason, ai.StopReasonError)
+					if tc.name == "finish" {
+						// 失败副本取代已结束的助手消息，AddedMessages 不多出第二条。
+						equal(t, r.AddedMessages, []AgentMessage{WrapMessage(r.FinalAssistant)})
+					} else {
+						var ended []AgentMessage
+						for _, e := range events {
+							if end, ok := e.(MessageEnd); ok {
+								ended = append(ended, end.Message)
+							}
+						}
+						equal(t, ended, r.AddedMessages)
+					}
 					if tc.name != "stream" && tc.name != "finish" {
 						equal(t, requests, 0)
 						equal(t, eventTypes(events), []AgentEventType{EventAgentStart, EventTurnStart, EventMessageStart, EventMessageEnd, EventTurnEnd, EventAgentEnd})
@@ -308,11 +321,7 @@ func TestListenerFailurePairing(t *testing.T) {
 				}
 				switch target {
 				case EventAgentStart:
-					if doPanic {
-						equal(t, len(events), 0)
-					} else {
-						equal(t, len(events), 2)
-					}
+					equal(t, len(events), 2)
 				case EventAgentEnd, EventTurnEnd:
 					equal(t, r.FinalAssistant, first)
 				default:
@@ -327,6 +336,70 @@ func TestListenerFailurePairing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCleanupToolResults(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		start  []string // 批次失败前已经发出的 tool_execution_start
+		labels []string
+	}{
+		{"both open", []string{"B", "A"}, []string{"startB", "startA", "endB", "endA", "msgB", "msgA"}},
+		{"one finished", []string{"B"}, []string{"startB", "endB", "msgB", "startA", "endA", "msgA"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := requestFor(t, assistant(ai.StopReasonStop, calls()...))
+			req.Tools = []Tool{&testTool{name: "test"}}
+			req.batchRunner = func(_ context.Context, _ []Tool, cs []ai.ToolCall, _ ToolExecutionMode,
+				_ func(context.Context, ToolCall) (ToolCallDecision, error),
+				_ func(context.Context, ToolCall, ToolResult) (ToolResult, error),
+				emit func(AgentEvent) error) ([]toolOutcome, error) {
+				for _, c := range cs {
+					if slices.Contains(tc.start, c.ID) {
+						if err := emit(ToolExecutionStart{ToolCallID: c.ID, ToolName: c.Name}); err != nil {
+							return nil, err
+						}
+					}
+				}
+				return nil, &RunError{Kind: RunErrorListener, Cause: errors.New("listener failed")}
+			}
+			r, events, err := recordedRun(t, t.Context(), req)
+			var runErr *RunError
+			if !errors.As(err, &runErr) || runErr.Kind != RunErrorListener {
+				t.Fatal(err)
+			}
+			var labels []string
+			for _, e := range events {
+				switch ev := e.(type) {
+				case ToolExecutionStart:
+					labels = append(labels, "start"+ev.ToolCallID)
+				case ToolExecutionEnd:
+					labels = append(labels, "end"+ev.ToolCallID)
+					equal(t, ev.Result.IsError, true)
+				case MessageEnd:
+					if m, ok := standardMessage(ev.Message).(*ai.ToolResultMessage); ok {
+						equal(t, m.IsError, true)
+						labels = append(labels, "msg"+m.ToolCallID)
+					}
+				case TurnEnd:
+					var ids []string
+					for _, m := range ev.ToolResults {
+						ids = append(ids, m.ToolCallID)
+					}
+					equal(t, ids, []string{"B", "A"})
+				}
+			}
+			// 每个工具调用都有成对的工具事件和一条失败结果消息，从未启动的调用也不例外。
+			equal(t, labels, tc.labels)
+			equal(t, r.FinalAssistant.StopReason, ai.StopReasonError)
+			equal(t, len(r.AddedMessages), 3)
+			for i, id := range []string{"B", "A"} {
+				m := standardMessage(r.AddedMessages[i+1]).(*ai.ToolResultMessage)
+				equal(t, m.ToolCallID, id)
+				equal(t, m.IsError, true)
+			}
+		})
 	}
 }
 
@@ -383,6 +456,120 @@ func TestCancelAfterToolResults(t *testing.T) {
 	equal(t, standardMessage(r.AddedMessages[1]).(*ai.ToolResultMessage).ToolCallID, "B")
 	equal(t, standardMessage(r.AddedMessages[2]).(*ai.ToolResultMessage).ToolCallID, "A")
 	equal(t, r.AddedMessages[3], pending)
+}
+
+func TestCleanupErrorsAreKept(t *testing.T) {
+	t.Run("pending delivery", func(t *testing.T) {
+		hookErr, listenerErr := errors.New("hook failed"), errors.New("listener failed")
+		req := requestFor(t, assistant(ai.StopReasonStop))
+		pending := WrapMessage(ai.NewUserText("pending"))
+		polls := 0
+		req.PollSteering = func() []AgentMessage {
+			polls++
+			if polls == 2 {
+				return []AgentMessage{pending}
+			}
+			return nil
+		}
+		req.PrepareNextTurn = func(context.Context, TurnSnapshot) (NextTurnSnapshot, error) {
+			return NextTurnSnapshot{}, hookErr
+		}
+		req.OnEvent = func(_ context.Context, e AgentEvent) error {
+			if start, ok := e.(MessageStart); ok && start.Message == pending {
+				return listenerErr
+			}
+			return nil
+		}
+		_, _, err := recordedRun(t, t.Context(), req)
+		requireKind(t, err, RunErrorHook)
+		if !errors.Is(err, hookErr) || !errors.Is(err, listenerErr) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("agent end", func(t *testing.T) {
+		startErr, endErr := errors.New("start failed"), errors.New("end failed")
+		req := requestFor(t, assistant(ai.StopReasonStop))
+		req.OnEvent = func(_ context.Context, e AgentEvent) error {
+			if _, ok := e.(AgentStart); ok {
+				return startErr
+			}
+			return endErr
+		}
+		_, _, err := recordedRun(t, t.Context(), req)
+		requireKind(t, err, RunErrorListener)
+		if !errors.Is(err, startErr) || !errors.Is(err, endErr) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("hook failure with cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		hookErr := errors.New("hook failed")
+		req := requestFor(t, assistant(ai.StopReasonStop))
+		pending := WrapMessage(ai.NewUserText("pending"))
+		polls := 0
+		req.PollSteering = func() []AgentMessage {
+			polls++
+			if polls == 2 {
+				return []AgentMessage{pending}
+			}
+			return nil
+		}
+		req.PrepareNextTurn = func(context.Context, TurnSnapshot) (NextTurnSnapshot, error) {
+			cancel()
+			return NextTurnSnapshot{}, hookErr
+		}
+		r, _, err := recordedRun(t, ctx, req)
+		requireKind(t, err, RunErrorHook)
+		if !errors.Is(err, hookErr) || !errors.Is(err, ErrAborted) || !errors.Is(err, context.Canceled) || !r.Aborted {
+			t.Fatal(err, r)
+		}
+		equal(t, r.AddedMessages, []AgentMessage{WrapMessage(r.FinalAssistant), pending})
+	})
+}
+
+func TestRunErrorAssembly(t *testing.T) {
+	modelErr := errors.New("model broke")
+	broken := assistant(ai.StopReasonError)
+	broken.ErrorMessage = modelErr.Error()
+	listenerErr := errors.New("listener failed")
+	for _, target := range []AgentEventType{EventMessageEnd, EventTurnEnd} {
+		t.Run(string(target), func(t *testing.T) {
+			req := requestFor(t, broken)
+			fired := false
+			req.OnEvent = func(_ context.Context, e AgentEvent) error {
+				if e.Type() == target && !fired {
+					fired = true
+					return listenerErr
+				}
+				return nil
+			}
+			r, _, err := recordedRun(t, t.Context(), req)
+			// 模型失败是根因：Kind 与助手消息的错误文本都以它为准，监听器错误排在后面。
+			var runErr *RunError
+			if !errors.As(err, &runErr) || runErr.Kind != RunErrorModel || runErr.Message != modelErr.Error() || !errors.Is(err, listenerErr) {
+				t.Fatal(err)
+			}
+			if !strings.Contains(r.FinalAssistant.ErrorMessage, modelErr.Error()) || strings.Contains(r.FinalAssistant.ErrorMessage, listenerErr.Error()) {
+				t.Fatal(r.FinalAssistant.ErrorMessage)
+			}
+		})
+	}
+	t.Run("callback error on cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := requestFor(t)
+		req.TransformContext = func(ctx context.Context, _ []AgentMessage) ([]AgentMessage, error) {
+			cancel()
+			return nil, ctx.Err()
+		}
+		r, _, err := recordedRun(t, ctx, req)
+		// 已有错误保留根因的 Kind，同时 Aborted 为 true 时一定带得上 ErrAborted。
+		requireKind(t, err, RunErrorTransform)
+		if !r.Aborted || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrAborted) {
+			t.Fatal(err, r)
+		}
+	})
 }
 
 func TestPendingDelivery(t *testing.T) {

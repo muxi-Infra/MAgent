@@ -113,10 +113,8 @@ func (StreamErrorEvent) isAssistantMessageEvent()   {}
 type AssistantMessageEventStream struct {
 	ch         chan AssistantMessageEvent
 	closed     chan struct{}
-	done       chan struct{}
 	cancelOnce sync.Once
 
-	mu        sync.Mutex
 	resultMsg *AssistantMessage
 	resultErr error
 }
@@ -125,17 +123,18 @@ type AssistantMessageEventStream struct {
 type AssistantMessageEventSink struct {
 	stream    *AssistantMessageEventStream
 	closeOnce sync.Once
-	terminal  bool
+	closing   chan struct{}
+	sendMu    sync.Mutex
 }
 
 // NewAssistantMessageEventStream 创建一对绑定的流与写入端。
 func NewAssistantMessageEventStream() (*AssistantMessageEventStream, *AssistantMessageEventSink) {
 	s := &AssistantMessageEventStream{
-		ch:     make(chan AssistantMessageEvent, 64),
-		closed: make(chan struct{}),
-		done:   make(chan struct{}),
+		ch:        make(chan AssistantMessageEvent, 64),
+		closed:    make(chan struct{}),
+		resultErr: ErrIncompleteStream,
 	}
-	return s, &AssistantMessageEventSink{stream: s}
+	return s, &AssistantMessageEventSink{stream: s, closing: make(chan struct{})}
 }
 
 // Next 读取下一个流事件；流结束时返回 (nil, false)。
@@ -148,9 +147,7 @@ func (s *AssistantMessageEventStream) Next() (AssistantMessageEvent, bool) {
 func (s *AssistantMessageEventStream) Result() (*AssistantMessage, error) {
 	for range s.ch {
 	}
-	<-s.done
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// 写入端在终态结果确定后才关闭事件通道，此时可直接读取结果。
 	return s.resultMsg, s.resultErr
 }
 
@@ -169,41 +166,37 @@ func (s *AssistantMessageEventStream) Closed() <-chan struct{} {
 // Send 向流发送事件；若消费端或写入端已关闭则返回 false。
 func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
 	s := k.stream
+	k.sendMu.Lock()
+	defer k.sendMu.Unlock()
 	select {
 	case <-s.closed:
 		return false
-	case <-s.done:
+	case <-k.closing:
 		return false
 	default:
 	}
 
+	select {
+	case s.ch <- ev:
+	case <-s.closed:
+		return false
+	case <-k.closing:
+		return false
+	}
+
 	switch e := ev.(type) {
 	case StreamDoneEvent:
-		s.mu.Lock()
 		s.resultMsg = e.Message
 		s.resultErr = nil
-		k.terminal = true
-		s.mu.Unlock()
 	case StreamErrorEvent:
-		s.mu.Lock()
 		s.resultMsg = e.Partial
 		if e.Err != nil {
 			s.resultErr = e.Err
 		} else {
 			s.resultErr = ErrIncompleteStream
 		}
-		k.terminal = true
-		s.mu.Unlock()
 	}
-
-	select {
-	case s.ch <- ev:
-		return true
-	case <-s.closed:
-		return false
-	case <-s.done:
-		return false
-	}
+	return true
 }
 
 // Done 发送 StreamDoneEvent 并关闭写入端。
@@ -223,13 +216,10 @@ func (k *AssistantMessageEventSink) Fail(partial *AssistantMessage, err error) b
 // Close 关闭写入端（幂等）。若此前未发送终态事件，Result 将返回 ErrIncompleteStream。
 func (k *AssistantMessageEventSink) Close() {
 	k.closeOnce.Do(func() {
-		s := k.stream
-		s.mu.Lock()
-		if !k.terminal && s.resultErr == nil {
-			s.resultErr = ErrIncompleteStream
-		}
-		s.mu.Unlock()
-		close(s.ch)
-		close(s.done)
+		// 缓冲区满时 Send 仍持锁，必须先唤醒它，才能安全关闭事件通道。
+		close(k.closing)
+		k.sendMu.Lock()
+		defer k.sendMu.Unlock()
+		close(k.stream.ch)
 	})
 }

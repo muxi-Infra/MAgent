@@ -2,7 +2,9 @@ package ai_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -207,5 +209,83 @@ func TestSystemStateFullText(t *testing.T) {
 	want := "intro\n\nfollow rules\n\nuse skills"
 	if got := sys.FullText(); got != want {
 		t.Fatalf("FullText() = %q, want %q", got, want)
+	}
+}
+
+func TestStreamConcurrentClose(t *testing.T) {
+	for range 100 {
+		s, sink := ai.NewAssistantMessageEventStream()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				<-start
+				for sink.Send(ai.TextDeltaEvent{Delta: "x"}) {
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			s.Close()
+		})
+		wg.Go(func() {
+			<-start
+			sink.Close()
+		})
+		wg.Go(func() {
+			<-start
+			s.Next()
+		})
+		close(start)
+		if msg, err := s.Result(); msg != nil || !errors.Is(err, ai.ErrIncompleteStream) {
+			t.Errorf("Result() = (%v, %v), want (nil, ErrIncompleteStream)", msg, err)
+		}
+		wg.Wait()
+		if ev, ok := s.Next(); ev != nil || ok {
+			t.Fatalf("Next() after Result() = (%v, %v)", ev, ok)
+		}
+	}
+}
+
+func TestStreamCloseUnblocksFullBuffer(t *testing.T) {
+	for _, side := range []string{"stream", "sink"} {
+		t.Run(side, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, sink := ai.NewAssistantMessageEventStream()
+				for i := range 64 {
+					sink.Send(ai.TextStartEvent{Index: i})
+				}
+				sent := make(chan bool, 1)
+				go func() {
+					sent <- sink.Send(ai.StreamDoneEvent{Message: &ai.AssistantMessage{}})
+				}()
+				synctest.Wait()
+				select {
+				case <-sent:
+					t.Fatal("Send returned while the buffer was full")
+				default:
+				}
+				if side == "stream" {
+					s.Close()
+				} else {
+					sink.Close()
+				}
+				if <-sent {
+					t.Fatal("blocked Send succeeded after Close")
+				}
+				sink.Close()
+				if sink.Send(ai.TextStartEvent{}) {
+					t.Fatal("Send succeeded after sink.Close()")
+				}
+				for i := range 64 {
+					if ev, ok := s.Next(); !ok || ev != (ai.TextStartEvent{Index: i}) {
+						t.Fatalf("buffered event %d = (%v, %v)", i, ev, ok)
+					}
+				}
+				if msg, err := s.Result(); msg != nil || !errors.Is(err, ai.ErrIncompleteStream) {
+					t.Fatalf("Result() = (%v, %v), want (nil, ErrIncompleteStream)", msg, err)
+				}
+			})
+		})
 	}
 }

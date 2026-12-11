@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 )
 
 // ErrNotImplemented 表示接口仍未实现；保留给尚未落地的扩展能力使用。
@@ -40,17 +41,24 @@ func (m *Models) Refresh(ctx context.Context, opts RefreshOptions) (RefreshResul
 		return result, &ModelsError{Code: ModelsErrorValidation, Message: "ai: nil models"}
 	}
 
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
+	m.refreshCallMu.Lock()
+	defer m.refreshCallMu.Unlock()
 
 	targets := opts.Providers
-	if len(targets) == 0 {
+	explicit := len(targets) > 0
+	if !explicit {
 		targets = append([]ProviderID(nil), m.order...)
 	}
 
 	for _, id := range targets {
 		p, ok := m.providers[id]
 		if !ok {
+			if explicit {
+				return result, &ModelsError{
+					Code:    ModelsErrorValidation,
+					Message: fmt.Sprintf("ai: unknown provider %q", id),
+				}
+			}
 			continue
 		}
 		refresher, ok := p.(ModelRefresher)
@@ -59,7 +67,7 @@ func (m *Models) Refresh(ctx context.Context, opts RefreshOptions) (RefreshResul
 		}
 
 		var state json.RawMessage
-		if m.store != nil {
+		if m.store != nil && !opts.Force {
 			loaded, err := m.store.Load(ctx, id)
 			if err != nil {
 				return result, err
@@ -77,7 +85,9 @@ func (m *Models) Refresh(ctx context.Context, opts RefreshOptions) (RefreshResul
 			}
 		}
 
+		m.refreshMu.Lock()
 		m.dynamic[id] = models
+		m.refreshMu.Unlock()
 		result.Providers = append(result.Providers, id)
 		result.Models += len(models)
 	}

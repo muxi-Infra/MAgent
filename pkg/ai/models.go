@@ -76,8 +76,9 @@ type Models struct {
 	providers map[ProviderID]Provider
 	store     ModelsStore
 
-	refreshMu sync.RWMutex
-	dynamic   map[ProviderID][]*Model
+	refreshMu     sync.RWMutex // 保护 dynamic
+	refreshCallMu sync.Mutex   // 串行化 Refresh，不阻塞 ChatModels
+	dynamic       map[ProviderID][]*Model
 }
 
 // NewModels 创建 Models 运行时注册表。
@@ -226,14 +227,8 @@ func mergeStreamOptions(providerHeaders map[string]string, model *Model, opts St
 	}
 	if len(providerHeaders) > 0 || len(modelHeaders) > 0 || len(opts.Headers) > 0 {
 		mergedHeaders := make(map[string]*string, len(providerHeaders)+len(modelHeaders)+len(opts.Headers))
-		for k, v := range providerHeaders {
-			val := v
-			mergedHeaders[k] = &val
-		}
-		for k, v := range modelHeaders {
-			val := v
-			mergedHeaders[k] = &val
-		}
+		mergeStringHeaders(mergedHeaders, providerHeaders)
+		mergeStringHeaders(mergedHeaders, modelHeaders)
 		for k, v := range opts.Headers {
 			if v == nil {
 				// 保留 nil 墓碑，供下游 Translator 抑制 model.Headers 中的同名默认请求头
@@ -257,6 +252,13 @@ func mergeStreamOptions(providerHeaders map[string]string, model *Model, opts St
 	}
 
 	return opts
+}
+
+func mergeStringHeaders(dst map[string]*string, src map[string]string) {
+	for k, v := range src {
+		val := v
+		dst[k] = &val
+	}
 }
 
 var thinkingOrder = []ThinkingLevel{

@@ -123,9 +123,10 @@ type AssistantMessageEventStream struct {
 
 // AssistantMessageEventSink 是生产端向流写入事件的句柄。
 type AssistantMessageEventSink struct {
-	stream    *AssistantMessageEventStream
-	closeOnce sync.Once
-	terminal  bool
+	stream   *AssistantMessageEventStream
+	mu       sync.Mutex
+	closed   bool
+	terminal bool
 }
 
 // NewAssistantMessageEventStream 创建一对绑定的流与写入端。
@@ -156,20 +157,13 @@ func (s *AssistantMessageEventStream) Next() (AssistantMessageEvent, bool) {
 // Result 排空剩余事件并等待流结束，返回最终消息或错误。
 func (s *AssistantMessageEventStream) Result() (*AssistantMessage, error) {
 	for {
-		select {
-		case <-s.ch:
-		case <-s.done:
-			for {
-				select {
-				case <-s.ch:
-				default:
-					s.mu.Lock()
-					defer s.mu.Unlock()
-					return s.resultMsg, s.resultErr
-				}
-			}
+		if _, ok := s.Next(); !ok {
+			break
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resultMsg, s.resultErr
 }
 
 // Close 由消费端调用，通知生产端提前中止发送。
@@ -185,16 +179,30 @@ func (s *AssistantMessageEventStream) Closed() <-chan struct{} {
 }
 
 // Send 向流发送事件；若消费端或写入端已关闭则返回 false。
+// Send 与 Close 由 sink.mu 串行化，关闭后不会再写入事件或改写终态结果。
 func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if k.closed {
+		return false
+	}
 	s := k.stream
 	select {
 	case <-s.closed:
 		return false
-	case <-s.done:
-		return false
 	default:
 	}
 
+	select {
+	case s.ch <- ev:
+	case <-s.closed:
+		return false
+	case <-s.done:
+		return false
+	}
+
+	// 只有事件真正写入通道后才提交终态结果，避免“返回 false 但结果已被改写”。
 	switch e := ev.(type) {
 	case StreamDoneEvent:
 		s.mu.Lock()
@@ -213,15 +221,7 @@ func (k *AssistantMessageEventSink) Send(ev AssistantMessageEvent) bool {
 		k.terminal = true
 		s.mu.Unlock()
 	}
-
-	select {
-	case s.ch <- ev:
-		return true
-	case <-s.closed:
-		return false
-	case <-s.done:
-		return false
-	}
+	return true
 }
 
 // Done 发送 StreamDoneEvent 并关闭写入端。
@@ -240,13 +240,19 @@ func (k *AssistantMessageEventSink) Fail(partial *AssistantMessage, err error) b
 
 // Close 关闭写入端（幂等）。只关闭 done，不关闭事件通道，避免发送方与关闭方竞态 panic。
 func (k *AssistantMessageEventSink) Close() {
-	k.closeOnce.Do(func() {
-		s := k.stream
-		s.mu.Lock()
-		if !k.terminal && s.resultErr == nil {
-			s.resultErr = ErrIncompleteStream
-		}
-		s.mu.Unlock()
-		close(s.done)
-	})
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if k.closed {
+		return
+	}
+	k.closed = true
+
+	s := k.stream
+	s.mu.Lock()
+	if !k.terminal && s.resultErr == nil {
+		s.resultErr = ErrIncompleteStream
+	}
+	s.mu.Unlock()
+	close(s.done)
 }

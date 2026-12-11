@@ -217,6 +217,23 @@ func TestSystemStateFullText(t *testing.T) {
 	}
 }
 
+func TestSinkSendAfterCloseDoesNotMutateResult(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	sink.Close()
+
+	if sink.Send(ai.StreamDoneEvent{Message: &ai.AssistantMessage{Model: "late"}}) {
+		t.Fatal("Send after Close returned true")
+	}
+
+	msg, err := s.Result()
+	if msg != nil {
+		t.Fatalf("result message = %v, want nil", msg)
+	}
+	if !errors.Is(err, ai.ErrIncompleteStream) {
+		t.Fatalf("result error = %v, want ErrIncompleteStream", err)
+	}
+}
+
 func TestSinkCloseConcurrentWithSendDoesNotPanic(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		s, sink := ai.NewAssistantMessageEventStream()

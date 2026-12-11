@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -97,5 +98,26 @@ func TestConvertToLlmReusedToolCallID(t *testing.T) {
 	})
 	if len(got) != 2 || got[0] != retry || got[1] != result {
 		t.Fatalf("重试成功的工具结果被误删: %#v", got)
+	}
+}
+
+func TestConvertToLlmBuiltinMessages(t *testing.T) {
+	ts := time.Unix(1700000000, 0)
+	got := messageRoles{}.convertToLlm([]agent.AgentMessage{
+		CompactionSummaryMessage{Summary: "压缩摘要", Timestamp: ts},
+		&BranchSummaryMessage{Summary: "分支摘要", Timestamp: ts},
+		CustomAgentMessage{Content: []ai.Content{ai.TextContent{Text: "内置自定义"}}, Timestamp: ts},
+		CompactionSummaryMessage{},
+		&CustomAgentMessage{},
+		(*BranchSummaryMessage)(nil),
+	})
+	if len(got) != 3 {
+		t.Fatalf("内置非标准消息数量 = %d，期望 3: %#v", len(got), got)
+	}
+	for i, want := range []string{"压缩摘要", "分支摘要", "内置自定义"} {
+		u, ok := got[i].(*ai.UserMessage)
+		if !ok || len(u.Content) != 1 || u.Content[0].(ai.TextContent).Text != want || !u.Timestamp.Equal(ts) {
+			t.Fatalf("第 %d 条转换结果不符: %#v", i, got[i])
+		}
 	}
 }

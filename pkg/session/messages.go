@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -89,6 +90,24 @@ func (roles messageRoles) convertToLlm(messages []agent.AgentMessage) []ai.Messa
 			if m != nil {
 				appendMessage(m.Message)
 			}
+		case CompactionSummaryMessage:
+			appendMessage(summaryUserMessage(m.Summary, m.Timestamp))
+		case *CompactionSummaryMessage:
+			if m != nil {
+				appendMessage(summaryUserMessage(m.Summary, m.Timestamp))
+			}
+		case BranchSummaryMessage:
+			appendMessage(summaryUserMessage(m.Summary, m.Timestamp))
+		case *BranchSummaryMessage:
+			if m != nil {
+				appendMessage(summaryUserMessage(m.Summary, m.Timestamp))
+			}
+		case CustomAgentMessage:
+			appendMessage(customAgentUserMessage(m))
+		case *CustomAgentMessage:
+			if m != nil {
+				appendMessage(customAgentUserMessage(*m))
+			}
 		default:
 			for _, converted := range roles.convertCustom(m) {
 				appendMessage(converted)
@@ -132,4 +151,26 @@ func (roles messageRoles) convertCustom(message agent.AgentMessage) []ai.Message
 		return role.Convert(message)
 	}
 	return nil
+}
+
+// summaryUserMessage 将压缩或分支摘要转为模型可读的用户消息，空摘要时跳过。
+func summaryUserMessage(summary string, ts time.Time) ai.Message {
+	if summary == "" {
+		return nil
+	}
+	return &ai.UserMessage{
+		Content:   []ai.Content{ai.TextContent{Text: summary}},
+		Timestamp: ts,
+	}
+}
+
+// customAgentUserMessage 将内置自定义消息转为模型可读的用户消息，空内容时跳过。
+func customAgentUserMessage(m CustomAgentMessage) ai.Message {
+	if len(m.Content) == 0 {
+		return nil
+	}
+	return &ai.UserMessage{
+		Content:   m.Content,
+		Timestamp: m.Timestamp,
+	}
 }

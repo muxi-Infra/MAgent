@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -278,5 +279,49 @@ func TestNextDrainsBufferedEventsAfterClose(t *testing.T) {
 	}
 	if ev, ok := s.Next(); ok {
 		t.Fatalf("Next() = %#v, want closed", ev)
+	}
+}
+
+func TestSinkCloseUnblocksBlockedSendWithoutDeadlock(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	// 填满缓冲区（容量 64）使后续 Send 阻塞
+	for i := 0; i < 64; i++ {
+		if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "x"}) {
+			t.Fatalf("send %d failed unexpectedly", i)
+		}
+	}
+
+	sendDone := make(chan bool, 1)
+	go func() {
+		sendDone <- sink.Send(ai.StreamDoneEvent{Message: &ai.AssistantMessage{Model: "late"}})
+	}()
+
+	// 留出极短时间让 Send 进入阻塞分支，再调用 Close 验证不会死锁
+	time.Sleep(10 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		sink.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case ok := <-sendDone:
+		if ok {
+			t.Fatal("blocked Send after Close returned true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Send deadlocked on Close")
+	}
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked waiting on blocked Send")
+	}
+
+	msg, err := s.Result()
+	if msg != nil || !errors.Is(err, ai.ErrIncompleteStream) {
+		t.Fatalf("Result() = (%v, %v), want (nil, ErrIncompleteStream)", msg, err)
 	}
 }

@@ -152,3 +152,25 @@ func TestModelsRefreshRejectsUnknownProvider(t *testing.T) {
 		t.Fatalf("code = %q, want %q", modelsErr.Code, ai.ModelsErrorValidation)
 	}
 }
+
+func TestModelsRefreshNilModelsPreservesCache(t *testing.T) {
+	provider := &refreshProvider{
+		id:        "fake",
+		refreshed: []*ai.Model{{BaseModel: ai.BaseModel{ID: "cached", Provider: "fake"}}},
+	}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}})
+
+	if _, err := models.Refresh(context.Background(), ai.RefreshOptions{}); err != nil {
+		t.Fatalf("first Refresh error: %v", err)
+	}
+	// 模拟 ETag 未变更时返回 nil 模型列表
+	provider.refreshed = nil
+	if _, err := models.Refresh(context.Background(), ai.RefreshOptions{}); err != nil {
+		t.Fatalf("second Refresh error: %v", err)
+	}
+
+	got := models.ChatModels("fake")
+	if len(got) != 1 || got[0].ID != "cached" {
+		t.Fatalf("ChatModels = %+v, want cached model preserved", got)
+	}
+}

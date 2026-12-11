@@ -3,14 +3,11 @@ package ai
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 )
 
-// ErrNotImplemented 表示接口仍未实现；保留给尚未落地的扩展能力使用。
-var ErrNotImplemented = errors.New("ai: not implemented")
-
 // ModelRefresher 定义厂商动态拉取模型目录的可选扩展接口。
+// 若模型目录未变更（如命中 ETag 304），可返回 models=nil 以保留已缓存的动态模型。
 type ModelRefresher interface {
 	Refresh(ctx context.Context, state json.RawMessage) (models []*Model, newState json.RawMessage, err error)
 }
@@ -85,9 +82,11 @@ func (m *Models) Refresh(ctx context.Context, opts RefreshOptions) (RefreshResul
 			}
 		}
 
-		m.refreshMu.Lock()
-		m.dynamic[id] = models
-		m.refreshMu.Unlock()
+		if models != nil {
+			m.refreshMu.Lock()
+			m.dynamic[id] = models
+			m.refreshMu.Unlock()
+		}
 		result.Providers = append(result.Providers, id)
 		result.Models += len(models)
 	}

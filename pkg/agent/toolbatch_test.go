@@ -26,7 +26,7 @@ func TestToolBatchContinuation(t *testing.T) {
 			req.ToolExecution = ExecParallel
 			req.batchRunner = func(ctx context.Context, ts []Tool, cs []ai.ToolCall, mode ToolExecutionMode, before func(context.Context, ToolCall) (ToolCallDecision, error), after func(context.Context, ToolCall, ToolResult) (ToolResult, error), emit func(AgentEvent) error) ([]toolOutcome, error) {
 				equal(t, mode, ExecParallel)
-				return sequentialToolBatch(ctx, ts, cs, mode, before, after, emit)
+				return runToolBatch(ctx, ts, cs, ExecSequential, before, after, emit)
 			}
 			stream := req.StreamFn
 			requests := 0

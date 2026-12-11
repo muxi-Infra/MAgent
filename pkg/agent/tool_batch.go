@@ -8,16 +8,91 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
-// toolBatchItem 保存批内单次工具调用的内存态 ToolResult 与模型层 *ai.ToolResultMessage。
-type toolBatchItem struct {
+// toolOutcome 保存批内单次工具调用的内存态 ToolResult 与模型层 *ai.ToolResultMessage。
+type toolOutcome struct {
 	Result  ToolResult
 	Message *ai.ToolResultMessage
 }
 
+// toolBatchFunc 定义无状态 Run 主循环依赖的批执行契约。
+type toolBatchFunc func(ctx context.Context, tools []Tool, calls []ai.ToolCall, mode ToolExecutionMode,
+	before func(context.Context, ToolCall) (ToolCallDecision, error),
+	after func(context.Context, ToolCall, ToolResult) (ToolResult, error),
+	emit func(AgentEvent) error) ([]toolOutcome, error)
+
 // toolBatchResult 保存整批工具调度的有序结果及是否全批终止（AllTerminated）的判定。
 type toolBatchResult struct {
-	Items         []toolBatchItem
+	Items         []toolOutcome
 	AllTerminated bool
+}
+
+// runToolBatch 按执行模式调度批内工具调用，并在收尾阶段按原序派发 ToolResultMessage 生命周期事件。
+func runToolBatch(ctx context.Context, tools []Tool, calls []ai.ToolCall, mode ToolExecutionMode,
+	before func(context.Context, ToolCall) (ToolCallDecision, error),
+	after func(context.Context, ToolCall, ToolResult) (ToolResult, error),
+	emit func(AgentEvent) error) ([]toolOutcome, error) {
+	exec := newToolExecutor(toolExecutorConfig{
+		Tools:          tools,
+		Mode:           mode,
+		BeforeToolCall: before,
+		AfterToolCall:  after,
+		Emit:           emit,
+	})
+	batch, err := exec.executeBatch(ctx, calls)
+	if err != nil {
+		return nil, err
+	}
+	if err := emitToolMessages(batch.Items, emit); err != nil {
+		return nil, err
+	}
+	return batch.Items, nil
+}
+
+// truncatedToolBatch 为被长度截断而未执行的工具调用生成错误占位结果并派发对应事件。
+func truncatedToolBatch(calls []ai.ToolCall, emit func(AgentEvent) error) ([]toolOutcome, error) {
+	outcomes := make([]toolOutcome, 0, len(calls))
+	for _, call := range calls {
+		started := time.Now()
+		if err := emit(ToolExecutionStart{ToolCallID: call.ID, ToolName: call.Name, Arguments: call.Arguments}); err != nil {
+			return nil, err
+		}
+		r := ToolResult{
+			IsError: true,
+			Content: []ai.Content{ai.TextContent{Text: "响应被截断（stopReason = length），该工具调用未执行。"}},
+		}
+		m := &ai.ToolResultMessage{
+			ToolCallID: call.ID,
+			ToolName:   call.Name,
+			Content:    r.Content,
+			IsError:    true,
+			Timestamp:  started,
+			Duration:   time.Since(started),
+		}
+		if err := emit(ToolExecutionEnd{ToolCallID: call.ID, ToolName: call.Name, Result: r}); err != nil {
+			return nil, err
+		}
+		outcomes = append(outcomes, toolOutcome{Result: r, Message: m})
+	}
+	if err := emitToolMessages(outcomes, emit); err != nil {
+		return nil, err
+	}
+	return outcomes, nil
+}
+
+func emitToolMessages(outcomes []toolOutcome, emit func(AgentEvent) error) error {
+	if emit == nil {
+		return nil
+	}
+	for _, outcome := range outcomes {
+		m := WrapMessage(outcome.Message)
+		if err := emit(MessageStart{Message: m}); err != nil {
+			return err
+		}
+		if err := emit(MessageEnd{Message: m}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // shouldRunSequential 判断当前批次是否必须按串行模式执行。
@@ -27,10 +102,8 @@ func (e *toolExecutor) shouldRunSequential(calls []ai.ToolCall) bool {
 	}
 	for _, raw := range calls {
 		if tool, ok := e.tools[raw.Name]; ok {
-			if _, ok := tool.(SequentialTool); ok {
-				if tool.(SequentialTool).Sequential() {
-					return true
-				}
+			if seq, ok := tool.(SequentialTool); ok && seq.Sequential() {
+				return true
 			}
 		}
 	}
@@ -50,14 +123,14 @@ func (e *toolExecutor) executeBatch(ctx context.Context, calls []ai.ToolCall) (t
 
 // executeBatchSequential 按原始顺序逐个执行批内工具调用。
 func (e *toolExecutor) executeBatchSequential(ctx context.Context, calls []ai.ToolCall) (toolBatchResult, error) {
-	items := make([]toolBatchItem, 0, len(calls))
+	items := make([]toolOutcome, 0, len(calls))
 	allTerminate := len(calls) > 0
 	for _, raw := range calls {
 		res, msg, err := e.executeSingle(ctx, raw)
 		if err != nil {
 			return toolBatchResult{}, err
 		}
-		items = append(items, toolBatchItem{Result: res, Message: msg})
+		items = append(items, toolOutcome{Result: res, Message: msg})
 		allTerminate = allTerminate && res.Terminate
 	}
 	return toolBatchResult{Items: items, AllTerminated: allTerminate}, nil
@@ -110,7 +183,7 @@ func (e *toolExecutor) executeBatchParallel(ctx context.Context, calls []ai.Tool
 	if emitErr != nil {
 		return toolBatchResult{}, emitErr
 	}
-	items := make([]toolBatchItem, len(calls))
+	items := make([]toolOutcome, len(calls))
 	allTerminate := len(calls) > 0
 	for i := range calls {
 		res, msg := e.finalizeToolCall(ctx, prepared[i], execResults[i], execDurations[i])
@@ -118,7 +191,7 @@ func (e *toolExecutor) executeBatchParallel(ctx context.Context, calls []ai.Tool
 		if err != nil {
 			return toolBatchResult{}, err
 		}
-		items[i] = toolBatchItem{Result: res, Message: msg}
+		items[i] = toolOutcome{Result: res, Message: msg}
 		allTerminate = allTerminate && res.Terminate
 	}
 	return toolBatchResult{Items: items, AllTerminated: allTerminate}, nil

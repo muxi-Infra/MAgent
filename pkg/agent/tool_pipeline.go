@@ -33,7 +33,8 @@ type toolExecutor struct {
 	emitFn         func(AgentEvent) error
 
 	// emitMu 串行化并发场景下的事件派发，避免下游监听器遭遇并发重入。
-	emitMu sync.Mutex
+	emitMu  sync.Mutex
+	emitErr error
 }
 
 // preparedToolCall 保存单次工具调用在准备阶段（步骤 1-3）的结果。
@@ -75,14 +76,38 @@ func newToolExecutor(cfg toolExecutorConfig) *toolExecutor {
 	}
 }
 
-// emit 串行派发单个生命周期事件；若上层未注入 emitFn 则直接放行。
+// emit 串行派发单个生命周期事件；若上层未注入 emitFn 则直接放行，监听器首次失败后短路后续派发。
 func (e *toolExecutor) emit(ev AgentEvent) error {
 	if e.emitFn == nil {
 		return nil
 	}
 	e.emitMu.Lock()
 	defer e.emitMu.Unlock()
-	return e.emitFn(ev)
+	if e.emitErr != nil {
+		return e.emitErr
+	}
+	if err := e.emitFn(ev); err != nil {
+		e.emitErr = err
+		return err
+	}
+	return nil
+}
+
+// toolFailure 构造一个标准错误工具结果。
+func toolFailure(text string) ToolResult {
+	return ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: text}}}
+}
+
+// callWithRecover 在工具边界内执行回调，将意外 panic 统一转为普通 error。
+func callWithRecover[T any](fn func() (T, error)) (val T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			val = zero
+			err = panicCause(r)
+		}
+	}()
+	return fn()
 }
 
 // prepareToolCall 执行五步管道的准备阶段（工具查找、参数预处理、Schema 校验与 BeforeToolCall 拦截）。
@@ -99,15 +124,9 @@ func (e *toolExecutor) prepareToolCall(ctx context.Context, raw ai.ToolCall) pre
 	}
 	args := slices.Clone(raw.Arguments)
 	if argumentPreparer, ok := tool.(ArgumentPreparer); ok {
-		nextargs, err := func() (nextargs json.RawMessage, err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("panic: %v", r)
-				}
-			}()
-			nextargs, err = argumentPreparer.PrepareArguments(args)
-			return nextargs, err
-		}()
+		nextargs, err := callWithRecover(func() (json.RawMessage, error) {
+			return argumentPreparer.PrepareArguments(args)
+		})
 		if err != nil {
 			return preparedToolCall{rawCall: raw, errResult: toolFailure(err.Error(), false)}
 		}
@@ -118,7 +137,9 @@ func (e *toolExecutor) prepareToolCall(ctx context.Context, raw ai.ToolCall) pre
 	}
 	toolCall := ToolCall{ID: raw.ID, Name: raw.Name, Arguments: args}
 	if e.beforeToolCall != nil {
-		d, err := e.beforeToolCall(ctx, toolCall)
+		d, err := callWithRecover(func() (ToolCallDecision, error) {
+			return e.beforeToolCall(ctx, toolCall)
+		})
 		if err != nil || d.Block {
 			if d.Reason != "" {
 				return preparedToolCall{rawCall: raw, errResult: toolFailure(d.Reason, d.Terminate)}
@@ -147,7 +168,7 @@ func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) 
 		defer close(finished)
 		defer func() {
 			if r := recover(); r != nil {
-				res = ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: fmt.Sprintf("tool panic: %v", r)}}}
+				res = ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: panicCause(r).Error()}}}
 			}
 		}()
 		var err error
@@ -191,11 +212,14 @@ func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) 
 func (e *toolExecutor) finalizeToolCall(ctx context.Context, p preparedToolCall, res ToolResult, duration time.Duration) (ToolResult, *ai.ToolResultMessage) {
 	current := res
 	if p.errResult == nil && e.afterToolCall != nil {
-		var err error
-		current, err = e.afterToolCall(ctx, p.call, current)
+		next, err := callWithRecover(func() (ToolResult, error) {
+			return e.afterToolCall(ctx, p.call, current)
+		})
 		if err != nil {
 			current.IsError = true
 			current.Content = []ai.Content{ai.TextContent{Text: err.Error()}}
+		} else {
+			current = next
 		}
 	}
 	return buildToolResultMessage(p.rawCall, current, duration)
@@ -206,15 +230,9 @@ func buildToolResultMessage(raw ai.ToolCall, res ToolResult, duration time.Durat
 	current := res
 	var details json.RawMessage
 	if res.Details != nil {
-		bytes, err := func() (bytes []byte, err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					bytes = nil
-					err = fmt.Errorf("panic: %v", r)
-				}
-			}()
+		bytes, err := callWithRecover(func() ([]byte, error) {
 			return json.Marshal(res.Details)
-		}()
+		})
 		if err != nil {
 			current.IsError = true
 			current.Content = []ai.Content{ai.TextContent{Text: err.Error()}}

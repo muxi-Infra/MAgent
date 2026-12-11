@@ -12,7 +12,7 @@ type StreamFn func(model *ai.Model, context ai.RequestContext, opts ai.StreamOpt
 // StreamDefaults 保存应用启动时设定一次的默认模型调用选项。
 // 每次请求由循环将其与当前 run 状态、PrepareRequest 结果合并为 ai.StreamOptions。
 type StreamDefaults struct {
-	APIKey                string
+	APIKey                string // 仅用于与 RunRequest.Model 相同的 Provider 和 BaseURL。
 	SessionID             string
 	ThinkingBudgets       map[ai.ThinkingLevel]int
 	Temperature           *float64

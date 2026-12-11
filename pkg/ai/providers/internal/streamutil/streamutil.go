@@ -183,7 +183,9 @@ func (e *Emitter) AppendToolCall(idx int, id, name, argsDelta, thoughtSig string
 	}
 	tb, ok := e.tools[idx]
 	if !ok {
-		blockIdx := len(e.partial.Content) + len(e.toolOrder)
+		blockIdx := len(e.partial.Content)
+		// 后续文本可能先于工具参数结束，需在首次出现时保留工具块的位置。
+		e.partial.Content = append(e.partial.Content, ai.ToolCall{})
 		tb = &toolCallBuffer{
 			blockIdx: blockIdx,
 			id:       id,
@@ -222,7 +224,7 @@ func (e *Emitter) AddToolCall(id, name string, args json.RawMessage, thoughtSig 
 	if rawArgs == "" || rawArgs == "null" {
 		rawArgs = "{}"
 	}
-	blockIdx := len(e.partial.Content) + len(e.toolOrder)
+	blockIdx := len(e.partial.Content)
 	if !e.emit(ai.ToolCallStartEvent{Index: blockIdx, ID: id, Name: name}) {
 		return false
 	}
@@ -242,7 +244,7 @@ func (e *Emitter) closeToolCalls() bool {
 		}
 		tb.closed = true
 		blk := buildToolCall(tb.id, tb.name, tb.args.String(), tb.sig)
-		e.partial.Content = append(e.partial.Content, blk)
+		e.partial.Content[tb.blockIdx] = blk
 		if !e.emit(ai.ToolCallEndEvent{Index: tb.blockIdx, ToolCall: blk}) {
 			return false
 		}

@@ -140,18 +140,36 @@ func NewAssistantMessageEventStream() (*AssistantMessageEventStream, *AssistantM
 
 // Next 读取下一个流事件；流结束时返回 (nil, false)。
 func (s *AssistantMessageEventStream) Next() (AssistantMessageEvent, bool) {
-	ev, ok := <-s.ch
-	return ev, ok
+	select {
+	case ev := <-s.ch:
+		return ev, true
+	case <-s.done:
+		select {
+		case ev := <-s.ch:
+			return ev, true
+		default:
+			return nil, false
+		}
+	}
 }
 
 // Result 排空剩余事件并等待流结束，返回最终消息或错误。
 func (s *AssistantMessageEventStream) Result() (*AssistantMessage, error) {
-	for range s.ch {
+	for {
+		select {
+		case <-s.ch:
+		case <-s.done:
+			for {
+				select {
+				case <-s.ch:
+				default:
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					return s.resultMsg, s.resultErr
+				}
+			}
+		}
 	}
-	<-s.done
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.resultMsg, s.resultErr
 }
 
 // Close 由消费端调用，通知生产端提前中止发送。
@@ -220,7 +238,7 @@ func (k *AssistantMessageEventSink) Fail(partial *AssistantMessage, err error) b
 	return ok
 }
 
-// Close 关闭写入端（幂等）。若此前未发送终态事件，Result 将返回 ErrIncompleteStream。
+// Close 关闭写入端（幂等）。只关闭 done，不关闭事件通道，避免发送方与关闭方竞态 panic。
 func (k *AssistantMessageEventSink) Close() {
 	k.closeOnce.Do(func() {
 		s := k.stream
@@ -229,7 +247,6 @@ func (k *AssistantMessageEventSink) Close() {
 			s.resultErr = ErrIncompleteStream
 		}
 		s.mu.Unlock()
-		close(s.ch)
 		close(s.done)
 	})
 }

@@ -321,7 +321,7 @@ func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error
 	} else {
 		run := s.req.batchRunner
 		if run == nil {
-			run = sequentialToolBatch
+			run = runToolBatch
 		}
 		outcomes, err = run(s.ctx, s.current.Tools, calls, s.req.ToolExecution,
 			s.req.BeforeToolCall, s.req.AfterToolCall, s.emit)

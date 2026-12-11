@@ -126,7 +126,59 @@ func filterUserOrToolContent(in []Content) []Content {
 	return out
 }
 
-// EstimateTokens 估算消息列表的本地 token 占用（暂未实现，保留供 compaction 引用的占位签名）。
+// EstimateTokens 估算消息列表的本地 token 占用。
+// 文本按 Schema 文档 §4.4 的规则估算：ASCII 4 字符/token，非 ASCII 1.5 字符/token；
+// 每条消息加固定开销，图片按固定 token 估算，避免 base64 长度把结果放大。
 func EstimateTokens(messages []Message) int {
-	return 0
+	total := 0
+	for _, m := range messages {
+		switch v := m.(type) {
+		case *UserMessage:
+			if v == nil {
+				continue
+			}
+			total += 4 + estimateContent(v.Content)
+		case *AssistantMessage:
+			if v == nil {
+				continue
+			}
+			total += 4 + estimateContent(v.Content)
+		case *ToolResultMessage:
+			if v == nil {
+				continue
+			}
+			total += 4 + estimateString(v.ToolName) + estimateContent(v.Content)
+		}
+	}
+	return total
+}
+
+func estimateContent(blocks []Content) int {
+	total := 0
+	for _, b := range blocks {
+		switch v := b.(type) {
+		case TextContent:
+			total += estimateString(v.Text)
+		case ThinkingContent:
+			total += estimateString(v.Thinking)
+		case ImageContent:
+			total += 85
+		case ToolCall:
+			total += 8 + estimateString(v.Name) + estimateString(string(v.Arguments))
+		}
+	}
+	return total
+}
+
+func estimateString(s string) int {
+	ascii, nonASCII := 0, 0
+	for _, r := range s {
+		if r < 0x80 {
+			ascii++
+		} else {
+			nonASCII++
+		}
+	}
+	// 与 Schema 文档 §4.4 一致：ASCII 4 字符/token，非 ASCII 1.5 字符/token。
+	return (ascii+3)/4 + (nonASCII*2+2)/3
 }

@@ -3,10 +3,42 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
+
+// 存储与转录恢复共享哨兵错误。
+var (
+	ErrNoEntry            = errors.New("session: entry not found")
+	ErrUnknownRole        = errors.New("session: unknown message role")
+	ErrLocked             = errors.New("session: store locked")
+	ErrUnsupportedVersion = errors.New("session: unsupported session version")
+)
+
+// CorruptSessionError 表示持久化会话文件中存在损坏记录。
+type CorruptSessionError struct {
+	Line int
+	Err  error
+}
+
+// Error 返回包含行号与底层错误的描述。
+func (e *CorruptSessionError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("session: corrupt entry at line %d: %v", e.Line, e.Err)
+}
+
+// Unwrap 返回底层解析或校验错误。
+func (e *CorruptSessionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // EntryID 是会话条目的不透明唯一标识（<毫秒时间戳 base36>-<4 位随机字符>）。
 type EntryID string
@@ -33,9 +65,12 @@ type Store interface {
 	Close() error
 }
 
+// RecordTypeLeaf 是持久化文件中分支指针切换行记录的类型标识。
+const RecordTypeLeaf = "leaf"
+
 // LeafRecord 是持久化文件中的分支指针切换行记录。
 type LeafRecord struct {
-	Type   string  `json:"type"` // 固定为 "leaf"
+	Type   string  `json:"type"` // 固定为 RecordTypeLeaf ("leaf")
 	LeafID EntryID `json:"leafId"`
 }
 

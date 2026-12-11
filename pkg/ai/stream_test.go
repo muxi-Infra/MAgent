@@ -2,6 +2,7 @@ package ai_test
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -99,6 +100,7 @@ func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
 		BaseModel: ai.BaseModel{
 			ID:       "gpt-5",
 			Provider: "openai",
+			Headers:  map[string]string{"X-Provider": "model", "X-Model": "m"},
 		},
 		MaxTokens: 4096,
 		Reasoning: true,
@@ -107,10 +109,12 @@ func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
 		},
 	}
 
+	optProvider := "opt"
 	s := models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
 		ThinkingLevel: ai.ThinkingXHigh,
 		Headers: map[string]*string{
-			"X-Drop": nil,
+			"X-Drop":     nil,
+			"X-Provider": &optProvider,
 		},
 	})
 	if _, err := s.Result(); err != nil {
@@ -125,8 +129,11 @@ func TestModelsStreamSimpleClampsAndMergesHeaders(t *testing.T) {
 	if ptr, exists := p.lastOpts.Headers["X-Drop"]; !exists || ptr != nil {
 		t.Errorf("X-Drop should preserve nil tombstone in opts.Headers, got exists=%v ptr=%v", exists, ptr)
 	}
-	if v := p.lastOpts.Headers["X-Provider"]; v == nil || *v != "1" {
-		t.Errorf("X-Provider header missing or wrong: %v", v)
+	if v := p.lastOpts.Headers["X-Provider"]; v == nil || *v != "opt" {
+		t.Errorf("X-Provider should prefer opts over model over provider, got %v", v)
+	}
+	if v := p.lastOpts.Headers["X-Model"]; v == nil || *v != "m" {
+		t.Errorf("X-Model should come from model headers, got %v", v)
 	}
 }
 
@@ -207,5 +214,52 @@ func TestSystemStateFullText(t *testing.T) {
 	want := "intro\n\nfollow rules\n\nuse skills"
 	if got := sys.FullText(); got != want {
 		t.Fatalf("FullText() = %q, want %q", got, want)
+	}
+}
+
+func TestSinkCloseConcurrentWithSendDoesNotPanic(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		s, sink := ai.NewAssistantMessageEventStream()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "x"}) {
+					return
+				}
+			}
+		}()
+		go func() {
+			sink.Close()
+		}()
+
+		_, _ = s.Result()
+		wg.Wait()
+	}
+}
+
+func TestNextDrainsBufferedEventsAfterClose(t *testing.T) {
+	s, sink := ai.NewAssistantMessageEventStream()
+	if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "a"}) {
+		t.Fatal("first send failed")
+	}
+	if !sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "b"}) {
+		t.Fatal("second send failed")
+	}
+	sink.Close()
+
+	for _, want := range []string{"a", "b"} {
+		ev, ok := s.Next()
+		if !ok {
+			t.Fatalf("Next() returned false, want %q", want)
+		}
+		delta, ok := ev.(ai.TextDeltaEvent)
+		if !ok || delta.Delta != want {
+			t.Fatalf("Next() = %#v, want delta %q", ev, want)
+		}
+	}
+	if ev, ok := s.Next(); ok {
+		t.Fatalf("Next() = %#v, want closed", ev)
 	}
 }

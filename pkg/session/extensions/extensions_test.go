@@ -3,11 +3,14 @@ package extensions
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/session/transcript"
 )
 
 type stubContext struct{ ExtensionContext }
@@ -32,6 +35,42 @@ func TestTransformChain(t *testing.T) {
 	got := r.Input(t.Context(), stubContext{}, in)
 	if got.Text != "s1: hello!" || got.Images[0].Data[0] != 1 || in.Images[0].Data[0] != 1 {
 		t.Fatalf("转换链未保留上一次成功的结果: %+v", got)
+	}
+}
+
+func TestExtensionErrorLogs(t *testing.T) {
+	var logs strings.Builder
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	var r Registry
+	r.OnInput(func(context.Context, ExtensionContext, InputEvent) (InputEvent, error) {
+		return InputEvent{}, errors.New("input unavailable")
+	})
+	r.OnAgentStart(func(context.Context, ExtensionContext, StartEvent) error {
+		return errors.New("startup unavailable")
+	})
+	failure := errors.New("policy unavailable")
+	r.OnToolCall(func(context.Context, ExtensionContext, ToolCallEvent) (ToolCallDecision, error) {
+		return ToolCallDecision{Reason: failure.Error()}, failure
+	})
+	ctx, ec := t.Context(), stubContext{}
+	r.Input(ctx, ec, InputEvent{})
+	r.AgentStart(ctx, ec, StartEvent{})
+	decision, err := r.ToolCall(ctx, ec, ToolCallEvent{})
+	if !decision.Block || decision.Reason != "" || !errors.Is(err, failure) {
+		t.Fatalf("拦截错误应与拒绝理由分离: %+v, %v", decision, err)
+	}
+	if strings.Count(logs.String(), "handler=0") != 3 {
+		t.Fatalf("每条扩展错误日志都应标明处理器索引: %s", logs.String())
+	}
+	for _, field := range []string{
+		"hook=OnInput", "hook=OnAgentStart", "hook=OnToolCall",
+		"input unavailable", "startup unavailable", "policy unavailable",
+	} {
+		if !strings.Contains(logs.String(), field) {
+			t.Errorf("扩展错误日志缺少 %q: %s", field, logs.String())
+		}
 	}
 }
 
@@ -74,6 +113,25 @@ func TestContextRollback(t *testing.T) {
 	if !reflect.DeepEqual(got, in) || user.Content[0].(ai.TextContent).Text != "原文" ||
 		string(call.Arguments) != "{}" || string(result.Details) != "{}" {
 		t.Fatal("失败的转换修改了原始消息或后续上下文")
+	}
+}
+
+func TestBuiltinMessageRollback(t *testing.T) {
+	var r Registry
+	r.OnContext(func(_ context.Context, _ ExtensionContext, ev ContextEvent) (ContextEvent, error) {
+		custom := ev.Messages[0].(transcript.CustomAgentMessage)
+		custom.Content[0].(ai.ImageContent).Data[0] = 0
+		custom.Details[0] = '!'
+		ev.Messages[1].(*transcript.BranchSummaryMessage).Summary = "改写"
+		return ev, errors.New("转换失败")
+	})
+	custom := transcript.CustomAgentMessage{Content: []ai.Content{ai.ImageContent{Data: []byte{1}}}, Details: []byte("{}")}
+	summary := &transcript.BranchSummaryMessage{Summary: "原摘要"}
+	in := ContextEvent{Messages: []agent.AgentMessage{custom, summary}}
+	got := r.Context(t.Context(), stubContext{}, in)
+	if !reflect.DeepEqual(got, in) || custom.Content[0].(ai.ImageContent).Data[0] != 1 ||
+		string(custom.Details) != "{}" || summary.Summary != "原摘要" {
+		t.Fatal("失败的转换修改了内置消息或原始摘要")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"text/template"
@@ -132,26 +133,37 @@ func (s *Session) notifyExtensions(event Event) {
 	}
 }
 
+// Reason 和钩子返回的错误都可能进入模型上下文，内部故障统一使用固定文案。
+var errToolAuthorization = errors.New("tool authorization failed")
+
 // beforeToolCall 只将扩展放行的调用交给审批器，两个环节均不能改写已校验参数。
 func (s *Session) beforeToolCall(ctx context.Context, call ToolCall) (decision agent.ToolCallDecision, err error) {
+	blocked := agent.ToolCallDecision{Block: true, Reason: errToolAuthorization.Error()}
+	hook := "OnToolCall"
 	defer func() {
 		if v := recover(); v != nil {
-			err = fmt.Errorf("session: tool approval panic: %v", v)
-			decision = agent.ToolCallDecision{Block: true, Reason: err.Error()}
+			slog.ErrorContext(ctx, "session: tool authorization panicked", "hook", hook, "panic_type", fmt.Sprintf("%T", v))
+			decision, err = blocked, errToolAuthorization
 		}
 	}()
-	d := s.ext.ToolCall(ctx, s.extCtx, ToolCallEvent{
+	d, err := s.ext.ToolCall(ctx, s.extCtx, ToolCallEvent{
 		ToolCallID: call.ID, ToolName: call.Name, Arguments: call.Arguments,
 	})
+	if err != nil {
+		blocked.Terminate = d.Terminate
+		return blocked, errToolAuthorization
+	}
 	decision = agent.ToolCallDecision(d)
 	if decision.Block || s.opts.Approver == nil {
 		return decision, nil
 	}
+	hook = "Approver.Approve"
 	approval, err := s.opts.Approver.Approve(ctx, ApprovalRequest{
 		ToolCallID: call.ID, ToolName: call.Name, Arguments: bytes.Clone(call.Arguments),
 	})
 	if err != nil {
-		return agent.ToolCallDecision{Block: true, Reason: err.Error()}, err
+		slog.ErrorContext(ctx, "session: tool authorization failed", "hook", hook, "error", err)
+		return blocked, errToolAuthorization
 	}
 	if !approval.Allow {
 		decision.Block = true

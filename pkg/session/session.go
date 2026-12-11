@@ -60,6 +60,7 @@ type Session struct {
 }
 
 // newSession 完成会话配置和扩展注册，存储读取与历史恢复由 Open 负责。
+// 此时 extCtx 尚未绑定，Open 必须在首次派发扩展回调前完成初始化。
 func newSession(opts Options) (*Session, error) {
 	opts, err := normalizeOptions(opts)
 	if err != nil {

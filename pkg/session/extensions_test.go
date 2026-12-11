@@ -48,21 +48,26 @@ func TestBeforeToolCallWithoutApprover(t *testing.T) {
 }
 
 func TestBeforeToolCall(t *testing.T) {
-	failure := errors.New("权限检查失败")
+	failure := errors.New("internal approval service unavailable")
+	const safeReason = "tool authorization failed"
 	for _, tc := range []struct {
-		name         string
-		decision     ToolCallDecision
-		hookErr      error
-		approval     Approval
-		approvalErr  error
-		wantApproval bool
-		wantReason   string
+		name          string
+		decision      ToolCallDecision
+		hookErr       error
+		hookPanic     bool
+		approval      Approval
+		approvalErr   error
+		approvalPanic bool
+		wantApproval  bool
+		wantReason    string
 	}{
 		{name: "allowed", approval: Approval{Allow: true}, wantApproval: true},
 		{name: "blocked", decision: ToolCallDecision{Block: true, Reason: "禁止写入", Terminate: true}, wantReason: "禁止写入"},
-		{name: "extension error", hookErr: failure, wantReason: failure.Error()},
+		{name: "extension error", hookErr: failure, decision: ToolCallDecision{Terminate: true}, wantReason: safeReason},
+		{name: "extension panic", hookPanic: true, wantReason: safeReason},
 		{name: "denied", approval: Approval{Reason: "拒绝"}, wantApproval: true, wantReason: "拒绝"},
-		{name: "approval error", approvalErr: failure, wantApproval: true, wantReason: failure.Error()},
+		{name: "approval error", approvalErr: failure, wantApproval: true, wantReason: safeReason},
+		{name: "approval panic", approvalPanic: true, wantApproval: true, wantReason: safeReason},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := testOptions()
@@ -70,6 +75,9 @@ func TestBeforeToolCall(t *testing.T) {
 			opts.Extensions = []Extension{func(r Registrar) {
 				r.OnToolCall(func(_ context.Context, _ ExtensionContext, ev ToolCallEvent) (ToolCallDecision, error) {
 					ev.Arguments[0] = '!'
+					if tc.hookPanic {
+						panic(failure)
+					}
 					return tc.decision, tc.hookErr
 				})
 			}, func(r Registrar) {
@@ -83,6 +91,9 @@ func TestBeforeToolCall(t *testing.T) {
 				approvalCalled = true
 				if req.ToolName != "write" || req.ToolCallID != "t1" || string(req.Arguments) != "{}" {
 					t.Fatalf("审批请求不符: %+v", req)
+				}
+				if tc.approvalPanic {
+					panic(failure)
 				}
 				return tc.approval, tc.approvalErr
 			})
@@ -98,8 +109,15 @@ func TestBeforeToolCall(t *testing.T) {
 			if approvalCalled != tc.wantApproval {
 				t.Fatalf("审批器调用 = %v，期望 %v", approvalCalled, tc.wantApproval)
 			}
-			if got.Block != (tc.wantReason != "") || got.Reason != tc.wantReason || got.Terminate != tc.decision.Terminate || !errors.Is(err, tc.approvalErr) {
+			if got.Block != (tc.wantReason != "") || got.Reason != tc.wantReason || got.Terminate != tc.decision.Terminate {
 				t.Fatalf("决策 = %+v, 错误 = %v", got, err)
+			}
+			if tc.wantReason == safeReason {
+				if err == nil || err.Error() != safeReason || errors.Is(err, failure) {
+					t.Fatalf("内部故障应返回脱敏错误，实际: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("正常审批不应返回错误: %v", err)
 			}
 			if string(call.Arguments) != "{}" {
 				t.Fatal("拦截回调修改了原始参数")

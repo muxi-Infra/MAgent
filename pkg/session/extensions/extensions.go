@@ -52,7 +52,7 @@ type SystemPromptEvent struct {
 }
 
 // ContextEvent 承载扩展 OnContext 钩子的消息列表（不触碰头部 System）。
-// 标准消息按快照传递，业务自定义消息按只读对象使用。
+// 标准消息和 SDK 内置消息按快照传递，业务自定义消息按只读对象使用。
 type ContextEvent struct {
 	Messages []agent.AgentMessage
 }
@@ -124,38 +124,42 @@ func (r *Registry) OnAgentStart(fn func(context.Context, ExtensionContext, Start
 	r.starts = append(r.starts, fn)
 }
 
-// ToolCall 在首个拦截或错误处停止，后续扩展不能覆盖拒绝结果。
-func (r *Registry) ToolCall(ctx context.Context, ec ExtensionContext, ev ToolCallEvent) ToolCallDecision {
-	for _, fn := range r.toolCalls {
+// ToolCall 在首个拦截或错误处停止，内部错误交给 Session 处理，不写入拒绝理由。
+func (r *Registry) ToolCall(ctx context.Context, ec ExtensionContext, ev ToolCallEvent) (ToolCallDecision, error) {
+	for i, fn := range r.toolCalls {
 		input := ev
 		input.Arguments = bytes.Clone(ev.Arguments)
 		d, err := fn(ctx, ec, input)
 		if err != nil {
-			d.Block, d.Reason = true, err.Error()
+			slog.ErrorContext(ctx, "session: extension failed", "hook", "OnToolCall", "handler", i, "error", err)
+			return ToolCallDecision{Block: true, Terminate: d.Terminate}, err
 		}
 		if d.Block {
-			return d
+			return d, nil
 		}
 	}
-	return ToolCallDecision{}
+	return ToolCallDecision{}, nil
 }
 
 // chain 跳过返回错误的处理器，panic 交由 Session 或 Agent 的运行边界处理。
-func chain[T any](ctx context.Context, ec ExtensionContext, ev T, handlers []transform[T], clone func(T) T) T {
-	for _, fn := range handlers {
-		if next, err := fn(ctx, ec, clone(ev)); err == nil {
-			ev = next
+func chain[T any](ctx context.Context, ec ExtensionContext, hook string, ev T, handlers []transform[T], clone func(T) T) T {
+	for i, fn := range handlers {
+		next, err := fn(ctx, ec, clone(ev))
+		if err != nil {
+			slog.ErrorContext(ctx, "session: extension failed", "hook", hook, "handler", i, "error", err)
+			continue
 		}
+		ev = next
 	}
 	return ev
 }
 
 // Input 依次转换用户输入。
 func (r *Registry) Input(ctx context.Context, ec ExtensionContext, ev InputEvent) InputEvent {
-	return chain(ctx, ec, ev, r.inputs, func(v InputEvent) InputEvent {
+	return chain(ctx, ec, "OnInput", ev, r.inputs, func(v InputEvent) InputEvent {
 		v.Images = slices.Clone(v.Images)
 		for i := range v.Images {
-			v.Images[i].Data = bytes.Clone(v.Images[i].Data)
+			v.Images[i] = v.Images[i].Clone()
 		}
 		return v
 	})
@@ -163,7 +167,7 @@ func (r *Registry) Input(ctx context.Context, ec ExtensionContext, ev InputEvent
 
 // SystemPrompt 依次转换系统导言与有序分段。
 func (r *Registry) SystemPrompt(ctx context.Context, ec ExtensionContext, ev SystemPromptEvent) SystemPromptEvent {
-	return chain(ctx, ec, ev, r.prompts, func(v SystemPromptEvent) SystemPromptEvent {
+	return chain(ctx, ec, "OnSystemPrompt", ev, r.prompts, func(v SystemPromptEvent) SystemPromptEvent {
 		v.Sections = slices.Clone(v.Sections)
 		return v
 	})
@@ -171,18 +175,10 @@ func (r *Registry) SystemPrompt(ctx context.Context, ec ExtensionContext, ev Sys
 
 // Context 仅转换消息列表，系统提示词由会话单独持有。
 func (r *Registry) Context(ctx context.Context, ec ExtensionContext, ev ContextEvent) ContextEvent {
-	return chain(ctx, ec, ev, r.contexts, func(v ContextEvent) ContextEvent {
+	return chain(ctx, ec, "OnContext", ev, r.contexts, func(v ContextEvent) ContextEvent {
 		v.Messages = slices.Clone(v.Messages)
 		for i, message := range v.Messages {
-			switch m := message.(type) {
-			case agent.StandardMessage:
-				m.Message = cloneMessage(m.Message)
-				v.Messages[i] = m
-			case *agent.StandardMessage:
-				if m != nil {
-					v.Messages[i] = &agent.StandardMessage{Message: cloneMessage(m.Message)}
-				}
-			}
+			v.Messages[i] = cloneAgentMessage(message)
 		}
 		return v
 	})
@@ -190,9 +186,9 @@ func (r *Registry) Context(ctx context.Context, ec ExtensionContext, ev ContextE
 
 // ToolResult 将每次成功返回的完整结果传给下一个扩展。
 func (r *Registry) ToolResult(ctx context.Context, ec ExtensionContext, ev ToolResultEvent) ToolResultEvent {
-	return chain(ctx, ec, ev, r.results, func(v ToolResultEvent) ToolResultEvent {
-		v.Content = cloneContent(v.Content)
-		v.Usage = cloneUsage(v.Usage)
+	return chain(ctx, ec, "OnToolResult", ev, r.results, func(v ToolResultEvent) ToolResultEvent {
+		v.Content = ai.CloneContents(v.Content)
+		v.Usage = v.Usage.Clone()
 		return v
 	})
 }
@@ -206,7 +202,9 @@ func (r *Registry) AgentStart(ctx context.Context, ec ExtensionContext, ev Start
 					slog.ErrorContext(ctx, "session: OnAgentStart panicked", "handler", i)
 				}
 			}()
-			_ = fn(ctx, ec, ev)
+			if err := fn(ctx, ec, ev); err != nil {
+				slog.ErrorContext(ctx, "session: extension failed", "hook", "OnAgentStart", "handler", i, "error", err)
+			}
 		}()
 	}
 }

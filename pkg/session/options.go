@@ -2,6 +2,8 @@ package session
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -39,6 +41,50 @@ type Options struct {
 	Extensions          []Extension
 	Approver            Approver
 	MessageRoles        []MessageRole
+}
+
+// normalizeOptions 在配置副本上填充默认值，保留调用方显式设置的零次重试。
+func normalizeOptions(opts Options) (Options, error) {
+	if opts.Models == nil || opts.Model == nil || opts.Store == nil {
+		return Options{}, fmt.Errorf("%w: Models, Model and Store are required", ErrInvalidOptions)
+	}
+	if opts.ThinkingLevel == "" {
+		opts.ThinkingLevel = ai.ThinkingOff
+	}
+	if opts.SystemPromptBuilder == nil {
+		opts.SystemPromptBuilder = StaticSystemPrompt("")
+	}
+
+	var policy CompactionPolicy
+	if opts.Compaction != nil {
+		policy = *opts.Compaction
+	}
+	if policy.ReserveTokens < 0 || policy.KeepRecentTokens < 0 {
+		return Options{}, fmt.Errorf("%w: negative compaction token count", ErrInvalidOptions)
+	}
+	if policy.ReserveTokens == 0 {
+		policy.ReserveTokens = 16384
+	}
+	if policy.KeepRecentTokens == 0 {
+		policy.KeepRecentTokens = 20000
+	}
+	opts.Compaction = &policy
+
+	transport, runs := 2, 1
+	if opts.Retry != nil {
+		if opts.Retry.MaxTransportRetries != nil {
+			transport = *opts.Retry.MaxTransportRetries
+		}
+		if opts.Retry.MaxRunRetries != nil {
+			runs = *opts.Retry.MaxRunRetries
+		}
+	}
+	if transport < 0 || runs < 0 {
+		return Options{}, fmt.Errorf("%w: negative retry count", ErrInvalidOptions)
+	}
+	opts.Retry = &RetryPolicy{MaxTransportRetries: &transport, MaxRunRetries: &runs}
+	opts.Tools = slices.Clone(opts.Tools)
+	return opts, nil
 }
 
 // CompactionPolicy 配置自动上下文压缩的开关、阈值与额外提示指令。

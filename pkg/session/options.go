@@ -83,6 +83,7 @@ func normalizeOptions(opts Options) (Options, error) {
 		return Options{}, fmt.Errorf("%w: negative retry count", ErrInvalidOptions)
 	}
 	opts.Retry = &RetryPolicy{MaxTransportRetries: &transport, MaxRunRetries: &runs}
+	opts.Model = cloneModel(opts.Model)
 	opts.Tools = slices.Clone(opts.Tools)
 	return opts, nil
 }

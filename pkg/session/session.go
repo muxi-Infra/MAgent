@@ -3,6 +3,8 @@ package session
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
@@ -12,9 +14,12 @@ import (
 )
 
 type sessionRun struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    *RunError
+	ctx          context.Context
+	cancel       context.CancelFunc
+	finishing    bool
+	clearedQueue bool
+	done         chan struct{}
+	err          *RunError
 }
 
 type sessionSubscriber struct {
@@ -22,18 +27,18 @@ type sessionSubscriber struct {
 	fn func(context.Context, Event)
 }
 
-type updateCoalescer struct{}
-
 // Session 是一次会话的唯一对外并发安全门面。
 // 外部只能通过 State / Entries / Tree 读取快照，变更必须走公开方法。
 type Session struct {
 	mu sync.Mutex
 
-	opts      Options
-	ext       *extensions.Registry
-	extCtx    extensions.ExtensionContext
-	extEvents []func(ExtensionContext, Event)
-	roles     messageRoles
+	opts         Options
+	ext          *extensions.Registry
+	extCtx       extensions.ExtensionContext
+	extEvents    []func(ExtensionContext, Event)
+	roles        messageRoles
+	runAgent     func(context.Context, agent.RunRequest) (agent.RunResult, error)
+	systemPrompt string
 
 	// 运行时配置与排队队列（由 Session 唯一持有，不再依赖下层状态）
 	model         *ai.Model
@@ -43,6 +48,7 @@ type Session struct {
 	followUp      []agent.AgentMessage
 
 	header                store.SessionHeader
+	entries               []store.Entry
 	leafID                store.EntryID
 	uncommitted           []store.Entry
 	hasCommittedAssistant bool
@@ -51,9 +57,14 @@ type Session struct {
 	state    State
 	lastErr  *RunError
 
-	nextSubID uint64
-	subs      []sessionSubscriber
-	coalescer *updateCoalescer
+	nextSubID   uint64
+	subs        []sessionSubscriber
+	coalescer   updateCoalescer
+	dispatching bool
+	deliveries  []delivery
+
+	changing  chan struct{}
+	closeDone chan struct{}
 
 	closed   bool
 	closeErr error
@@ -82,6 +93,7 @@ func newSession(opts Options) (*Session, error) {
 	opts.Extensions, opts.MessageRoles = nil, nil
 	return &Session{
 		opts:          opts,
+		runAgent:      agent.Run,
 		ext:           &registered.Registry,
 		extEvents:     registered.events,
 		roles:         roles,
@@ -91,92 +103,245 @@ func newSession(opts Options) (*Session, error) {
 	}, nil
 }
 
-// Open 创建或恢复会话（暂未实现，保留 Schema 签名）。
+// Open 从 Store 恢复激活分支，模型与思考级别以转录中的最后一次变更为准。
 func Open(ctx context.Context, opts Options) (*Session, error) {
-	return nil, ErrNotImplemented
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s, err := newSession(opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.restore(ctx); err != nil {
+		return nil, err
+	}
+	s.state.Tools, err = toolNames(s.tools)
+	if err != nil {
+		return nil, err
+	}
+	s.extCtx = extensionContext{s: s}
+	return s, nil
 }
 
-// Close 幂等关闭会话并释放底层存储（暂未实现，保留 Schema 签名）。
+// Close 取消在途运行并等待回调结束。调用方超时只停止本次等待。
 func (s *Session) Close(ctx context.Context) error {
-	return ErrNotImplemented
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.closeDone = make(chan struct{})
+		wait := s.changing
+		if r := s.settling; r != nil {
+			s.cancelRun(r)
+			wait = r.done
+		}
+		go func() {
+			if wait != nil {
+				<-wait
+			}
+			s.closeErr = s.opts.Store.Close()
+			close(s.closeDone)
+		}()
+	}
+	done := s.closeDone
+	s.mu.Unlock()
+	select {
+	case <-done:
+		return s.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-// Prompt 接收用户输入并启动或入队执行（暂未实现，保留 Schema 签名）。
+func (s *Session) idleError(ctx context.Context) error {
+	if s.closed {
+		return ErrClosed
+	}
+	if s.settling != nil || s.changing != nil {
+		return ErrBusy
+	}
+	return ctx.Err()
+}
+
+// Prompt 接受用户输入并异步启动一次运行。
 func (s *Session) Prompt(ctx context.Context, in Input) (Disposition, error) {
-	return "", ErrNotImplemented
+	return s.start(ctx, &in)
 }
 
-// Continue 从现有转录继续执行（暂未实现，保留 Schema 签名）。
+// Continue 从激活分支继续执行，不重复投递历史输入。
 func (s *Session) Continue(ctx context.Context) (Disposition, error) {
-	return "", ErrNotImplemented
+	return s.start(ctx, nil)
 }
 
-// Steer 在运行中插入紧急引导消息（暂未实现，保留 Schema 签名）。
+func (s *Session) start(ctx context.Context, in *Input) (Disposition, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.idleError(ctx); err != nil {
+		return "", err
+	}
+	if in == nil {
+		if len(s.steering)+len(s.followUp) == 0 && !s.canContinue() {
+			return "", ErrInvalidState
+		}
+	} else {
+		if !validInput(*in) {
+			return "", ErrInvalidInput
+		}
+		in.Images = slices.Clone(in.Images)
+		for i := range in.Images {
+			in.Images[i] = in.Images[i].Clone()
+		}
+	}
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	r := &sessionRun{ctx: runCtx, cancel: cancel, done: make(chan struct{})}
+	// 上一次存储失败留下的后缀不参与新请求，已写入的前缀由转录重放。
+	s.uncommitted = nil
+	s.settling, s.lastErr = r, nil
+	s.state.IsStreaming, s.state.ErrorMessage = true, ""
+	s.systemPrompt = ""
+	go s.execute(r, in)
+	return DispositionStarted, nil
+}
+
+func validInput(in Input) bool {
+	return strings.TrimSpace(in.Text) != "" || len(in.Images) > 0
+}
+
+// Steer 在下一轮开始前插入引导消息。
 func (s *Session) Steer(ctx context.Context, in Input) (Disposition, error) {
-	return "", ErrNotImplemented
+	return s.enqueue(ctx, in, &s.steering)
 }
 
-// FollowUp 在运行即将结束时追加后续消息（暂未实现，保留 Schema 签名）。
+// FollowUp 在当前任务即将结束时追加消息。
 func (s *Session) FollowUp(ctx context.Context, in Input) (Disposition, error) {
-	return "", ErrNotImplemented
+	return s.enqueue(ctx, in, &s.followUp)
 }
 
-// Abort 取消当前 settling context、清空队列、抑制恢复轮并等待结算完成（暂未实现，保留 Schema 签名）。
+func (s *Session) enqueue(ctx context.Context, in Input, queue *[]agent.AgentMessage) (Disposition, error) {
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		s.mu.Unlock()
+		return "", ErrClosed
+	case ctx.Err() != nil:
+		s.mu.Unlock()
+		return "", ctx.Err()
+	case s.settling == nil || s.settling.finishing || s.settling.ctx.Err() != nil:
+		s.mu.Unlock()
+		return "", ErrNotRunning
+	case !validInput(in):
+		s.mu.Unlock()
+		return "", ErrInvalidInput
+	}
+	*queue = append(*queue, inputMessage(in))
+	s.queueChanged()
+	return DispositionQueued, nil
+}
+
+func (s *Session) poll(r *sessionRun, queue *[]agent.AgentMessage) []agent.AgentMessage {
+	s.mu.Lock()
+	if s.settling != r || r.ctx.Err() != nil || len(*queue) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	msg := (*queue)[0]
+	(*queue)[0] = nil
+	*queue = (*queue)[1:]
+	s.queueChanged()
+	return []agent.AgentMessage{msg}
+}
+
+// Abort 清空队列并等待本次结算，运行结果由 WaitForIdle 返回。
 func (s *Session) Abort(ctx context.Context) error {
-	return ErrNotImplemented
+	r, err := s.requestAbort()
+	if err != nil {
+		return err
+	}
+	select {
+	case <-r.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-// WaitForIdle 等待直到会话结算完成（暂未实现，保留 Schema 签名）。
+func (s *Session) requestAbort() (*sessionRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	r := s.settling
+	if r == nil {
+		return nil, ErrNotRunning
+	}
+	s.cancelRun(r)
+	return r, nil
+}
+
+// cancelRun 在持锁时清空队列，通知由运行协程在结算前发出。
+func (s *Session) cancelRun(r *sessionRun) {
+	r.cancel()
+	if len(s.steering)+len(s.followUp) > 0 {
+		s.steering, s.followUp = nil, nil
+		r.clearedQueue = true
+	}
+}
+
+// WaitForIdle 等待 AgentSettled 广播完成，后续运行不会覆盖本次等待结果。
 func (s *Session) WaitForIdle(ctx context.Context) error {
-	return ErrNotImplemented
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
+	r, err := s.settling, s.lastErr
+	s.mu.Unlock()
+	if r != nil {
+		select {
+		case <-r.done:
+			err = r.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err != nil {
+		v := *err
+		return &v
+	}
+	return nil
 }
 
-// State 返回当前会话状态快照（暂未实现，保留 Schema 签名）。
+// State 返回独立的当前状态快照，允许在订阅回调中调用。
 func (s *Session) State() State {
-	return State{}
-}
-
-// Subscribe 注册会话事件监听器并返回取消订阅函数（暂未实现，保留 Schema 签名）。
-func (s *Session) Subscribe(fn func(ctx context.Context, event Event)) (unsubscribe func()) {
-	return func() {}
-}
-
-// Entries 按全局追加序返回增量条目（暂未实现，保留 Schema 签名）。
-func (s *Session) Entries(ctx context.Context, since store.EntryID) (Entries, error) {
-	return Entries{}, ErrNotImplemented
-}
-
-// ActivePath 返回从根到当前 leafID 的激活分支历史（暂未实现，保留 Schema 签名）。
-func (s *Session) ActivePath(ctx context.Context) (Entries, error) {
-	return Entries{}, ErrNotImplemented
-}
-
-// Tree 返回完整树形会话视图（暂未实现，保留 Schema 签名）。
-func (s *Session) Tree(ctx context.Context) ([]TreeNode, error) {
-	return nil, ErrNotImplemented
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.state
+	v.SessionID, v.LeafID = s.header.ID, s.leafID
+	v.Model, v.ThinkingLevel = cloneModel(s.model), s.thinkingLevel
+	v.Tools = slices.Clone(v.Tools)
+	v.PendingToolCalls = slices.Clone(v.PendingToolCalls)
+	if v.StreamingMessage != nil {
+		v.StreamingMessage = ai.CloneMessage(v.StreamingMessage).(*ai.AssistantMessage)
+	}
+	return v
 }
 
 // Rewind 将当前分支指针回退至指定条目（暂未实现，保留 Schema 签名）。
 func (s *Session) Rewind(ctx context.Context, entryID store.EntryID, opts RewindOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.idleError(ctx); err != nil {
+		return err
+	}
 	return ErrNotImplemented
 }
 
 // Compact 手动触发一次上下文压缩（暂未实现，保留 Schema 签名）。
 func (s *Session) Compact(ctx context.Context, opts CompactOptions) (CompactionResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.idleError(ctx); err != nil {
+		return CompactionResult{}, err
+	}
 	return CompactionResult{}, ErrNotImplemented
-}
-
-// SetModel 在空闲状态下切换当前会话模型（暂未实现，保留 Schema 签名）。
-func (s *Session) SetModel(ctx context.Context, model *ai.Model) error {
-	return ErrNotImplemented
-}
-
-// SetThinkingLevel 在空闲状态下切换思考级别（暂未实现，保留 Schema 签名）。
-func (s *Session) SetThinkingLevel(ctx context.Context, level ThinkingLevel) error {
-	return ErrNotImplemented
-}
-
-// SetTools 在空闲状态下更新运行时工具集合（暂未实现，保留 Schema 签名）。
-func (s *Session) SetTools(ctx context.Context, tools []Tool) error {
-	return ErrNotImplemented
 }

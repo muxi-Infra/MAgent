@@ -50,8 +50,6 @@ func newMessageRoles(roles []MessageRole) (messageRoles, error) {
 // convertToLlm 只过滤模型输入，保留转录中失败或截断的回复及其配对结果。
 func (roles messageRoles) convertToLlm(messages []agent.AgentMessage) []ai.Message {
 	out := make([]ai.Message, 0, len(messages))
-	// 自定义转换也可能产出助手消息和工具结果，统一按转录顺序过滤。
-	excluded := make(map[string]bool)
 	appendMessage := func(message ai.Message) {
 		switch m := message.(type) {
 		case *ai.UserMessage:
@@ -62,16 +60,8 @@ func (roles messageRoles) convertToLlm(messages []agent.AgentMessage) []ai.Messa
 			if m == nil {
 				return
 			}
-			failed := m.StopReason == ai.StopReasonError ||
-				m.StopReason == ai.StopReasonAborted || m.StopReason == ai.StopReasonLength
-			if failed || len(excluded) > 0 {
-				updateExcluded(excluded, m.Content, failed)
-			}
-			if failed {
-				return
-			}
 		case *ai.ToolResultMessage:
-			if m == nil || excluded[m.ToolCallID] {
+			if m == nil {
 				return
 			}
 		default:
@@ -114,30 +104,81 @@ func (roles messageRoles) convertToLlm(messages []agent.AgentMessage) []ai.Messa
 			}
 		}
 	}
+	return filterToolTurns(out)
+}
+
+// filterToolTurns 在转换后的消息切片上按轮配对，避免不同轮次复用调用 ID 时相互影响。
+func filterToolTurns(messages []ai.Message) []ai.Message {
+	out := messages[:0]
+	for i := 0; i < len(messages); i++ {
+		switch m := messages[i].(type) {
+		case *ai.UserMessage:
+			out = append(out, m)
+		case *ai.AssistantMessage:
+			start := i + 1
+			for i+1 < len(messages) && messages[i+1].Role() == ai.RoleToolResult {
+				i++
+			}
+			if m.StopReason == ai.StopReasonError || m.StopReason == ai.StopReasonAborted || m.StopReason == ai.StopReasonLength {
+				continue
+			}
+
+			out = appendToolTurn(out, m, messages[start:i+1])
+		}
+	}
 	return out
 }
 
-// 后续成功的调用可能复用先前失败的 ID。
-func updateExcluded(excluded map[string]bool, content []ai.Content, failed bool) {
-	for _, block := range content {
-		var id string
-		switch call := block.(type) {
-		case ai.ToolCall:
-			id = call.ID
-		case *ai.ToolCall:
-			if call == nil {
+// appendToolTurn 仅保留调用和结果都存在的工具对。取消或写入失败时，原转录仍然保留。
+func appendToolTurn(out []ai.Message, reply *ai.AssistantMessage, results []ai.Message) []ai.Message {
+	paired := make(map[string]bool, len(results))
+	for _, result := range results {
+		paired[result.(*ai.ToolResultMessage).ToolCallID] = false
+	}
+	var content []ai.Content
+	for i, block := range reply.Content {
+		id, call := toolCallID(block)
+		if call {
+			if _, ok := paired[id]; !ok {
+				if content == nil {
+					content = make([]ai.Content, i, len(reply.Content))
+					copy(content, reply.Content[:i])
+				}
 				continue
 			}
-			id = call.ID
-		default:
-			continue
+			paired[id] = true
 		}
-		if failed {
-			excluded[id] = true
-		} else {
-			delete(excluded, id)
+		if content != nil {
+			content = append(content, block)
 		}
 	}
+	if content != nil {
+		if len(content) == 0 {
+			return out
+		}
+		v := *reply
+		v.Content = content
+		reply = &v
+	}
+	out = append(out, reply)
+	for _, result := range results {
+		if paired[result.(*ai.ToolResultMessage).ToolCallID] {
+			out = append(out, result)
+		}
+	}
+	return out
+}
+
+func toolCallID(block ai.Content) (string, bool) {
+	switch call := block.(type) {
+	case ai.ToolCall:
+		return call.ID, true
+	case *ai.ToolCall:
+		if call != nil {
+			return call.ID, true
+		}
+	}
+	return "", false
 }
 
 func (roles messageRoles) convertCustom(message agent.AgentMessage) []ai.Message {
@@ -170,7 +211,7 @@ func customAgentUserMessage(m CustomAgentMessage) ai.Message {
 		return nil
 	}
 	return &ai.UserMessage{
-		Content:   m.Content,
+		Content:   ai.CloneContents(m.Content),
 		Timestamp: m.Timestamp,
 	}
 }

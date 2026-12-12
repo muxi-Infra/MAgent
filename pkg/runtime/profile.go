@@ -12,17 +12,18 @@ import (
 
 // AgentProfile 描述声明式的 Agent 配置，用于装配 session.Options。
 type AgentProfile struct {
-	Name          string                    `yaml:"name"`
-	Description   string                    `yaml:"description"`
-	Provider      ai.ProviderID             `yaml:"provider"`
-	Model         ai.ModelID                `yaml:"model"`
-	ThinkingLevel ai.ThinkingLevel          `yaml:"thinkingLevel"`
-	Tools         []string                  `yaml:"tools"`
-	Skills        []string                  `yaml:"skills"`
-	Approval      ApprovalPolicy            `yaml:"approval"`
-	Compaction    *session.CompactionPolicy `yaml:"compaction"`
-	Retry         *session.RetryPolicy      `yaml:"retry"`
-	SystemPrompt  string                    `yaml:"systemPrompt"`
+	Name             string                    `yaml:"name"`
+	Description      string                    `yaml:"description"`
+	Provider         ai.ProviderID             `yaml:"provider"`
+	Model            ai.ModelID                `yaml:"model"`
+	ThinkingLevel    ai.ThinkingLevel          `yaml:"thinkingLevel"`
+	Tools            []string                  `yaml:"tools"`
+	Skills           []string                  `yaml:"skills"`
+	Approval         ApprovalPolicy            `yaml:"approval"`
+	Compaction       *session.CompactionPolicy `yaml:"compaction"`
+	Retry            *session.RetryPolicy      `yaml:"retry"`
+	SystemPrompt     string                    `yaml:"systemPrompt"`
+	SystemPromptFile string                    `yaml:"systemPromptFile"`
 }
 
 // ApprovalAction 定义工具调用审批策略动作。

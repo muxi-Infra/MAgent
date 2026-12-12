@@ -37,3 +37,6 @@ go.work.sum
 
 # OS
 .DS_Store
+
+# Example local session transcript
+chat-session.jsonl

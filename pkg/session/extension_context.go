@@ -55,17 +55,26 @@ func (ec extensionContext) RequestAbort() {
 }
 
 func (ec extensionContext) RequestCompact(instructions string) {
+	opts := CompactOptions{CustomInstructions: instructions}
 	ec.s.mu.Lock()
-	run := ec.s.settling
-	ec.s.mu.Unlock()
-	go func() {
-		if run != nil {
-			<-run.done
-			if run.err != nil && run.err.Kind == RunErrorAborted {
-				return
-			}
+	defer ec.s.mu.Unlock()
+	if run := ec.s.settling; run != nil {
+		if run.ctx.Err() == nil {
+			run.compact = &opts
 		}
-		if _, err := ec.s.Compact(context.Background(), CompactOptions{CustomInstructions: instructions}); err != nil {
+		return
+	}
+	ec.s.startCompactLocked(opts)
+}
+
+// 异步执行前先占用空闲状态，避免并发 Rewind 将压缩请求带到另一条分支。
+func (s *Session) startCompactLocked(opts CompactOptions) {
+	ctx := context.Background()
+	if err := s.beginChangeLocked(ctx); err != nil {
+		return
+	}
+	go func() {
+		if _, err := s.compactManual(ctx, opts); err != nil {
 			slog.Warn("session: extension compaction request failed", "error", err)
 		}
 	}()

@@ -18,6 +18,7 @@ type sessionRun struct {
 	cancel       context.CancelFunc
 	finishing    bool
 	clearedQueue bool
+	compact      *CompactOptions
 	done         chan struct{}
 	err          *RunError
 }
@@ -243,11 +244,16 @@ func (s *Session) poll(r *sessionRun, queue *[]agent.AgentMessage) []agent.Agent
 		s.mu.Unlock()
 		return nil
 	}
+	return []agent.AgentMessage{s.dequeueLocked(queue)}
+}
+
+// dequeueLocked 移除队首后广播队列长度，queueChanged 负责释放锁。
+func (s *Session) dequeueLocked(queue *[]agent.AgentMessage) agent.AgentMessage {
 	msg := (*queue)[0]
 	(*queue)[0] = nil
 	*queue = (*queue)[1:]
 	s.queueChanged()
-	return []agent.AgentMessage{msg}
+	return msg
 }
 
 // Abort 清空队列并等待本次结算，运行结果由 WaitForIdle 返回。
@@ -324,24 +330,4 @@ func (s *Session) State() State {
 		v.StreamingMessage = ai.CloneMessage(v.StreamingMessage).(*ai.AssistantMessage)
 	}
 	return v
-}
-
-// Rewind 将当前分支指针回退至指定条目（暂未实现，保留 Schema 签名）。
-func (s *Session) Rewind(ctx context.Context, entryID store.EntryID, opts RewindOptions) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.idleError(ctx); err != nil {
-		return err
-	}
-	return ErrNotImplemented
-}
-
-// Compact 手动触发一次上下文压缩（暂未实现，保留 Schema 签名）。
-func (s *Session) Compact(ctx context.Context, opts CompactOptions) (CompactionResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.idleError(ctx); err != nil {
-		return CompactionResult{}, err
-	}
-	return CompactionResult{}, ErrNotImplemented
 }

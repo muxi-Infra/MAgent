@@ -1,0 +1,56 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/muxi-Infra/MAgent/pkg/agent"
+	"github.com/muxi-Infra/MAgent/pkg/ai"
+)
+
+func resultText(res agent.ToolResult) string {
+	var sb strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(ai.TextContent); ok {
+			sb.WriteString(tc.Text)
+		}
+	}
+	return sb.String()
+}
+
+func TestLoadSkillTool(t *testing.T) {
+	ctx := context.Background()
+	tool := NewLoadSkillTool(func(_ context.Context, name string) (string, error) {
+		if name == "repo-helper" {
+			return "skill body content", nil
+		}
+		return "", errors.New("not found")
+	}, "repo-helper")
+
+	res, err := tool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"name":"repo-helper"}`)}, nil)
+	if err != nil || res.IsError || resultText(res) != "skill body content" {
+		t.Fatalf("unexpected load_skill result: (%+v, %v)", res, err)
+	}
+
+	denied, err := tool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"name":"other-skill"}`)}, nil)
+	if err != nil || !denied.IsError {
+		t.Fatalf("expected IsError for unmounted skill, got (%+v, %v)", denied, err)
+	}
+
+	empty, err := tool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"name":""}`)}, nil)
+	if err != nil || !empty.IsError {
+		t.Fatalf("expected IsError for empty name, got (%+v, %v)", empty, err)
+	}
+
+	// 传入全空白 allowedSkills 不应启用空拦截名单
+	unrestricted := NewLoadSkillTool(func(_ context.Context, name string) (string, error) {
+		return "loaded:" + name, nil
+	}, "  ", "")
+	openRes, err := unrestricted.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"name":"any-skill"}`)}, nil)
+	if err != nil || openRes.IsError || resultText(openRes) != "loaded:any-skill" {
+		t.Fatalf("expected unrestricted load_skill to succeed, got (%+v, %v)", openRes, err)
+	}
+}

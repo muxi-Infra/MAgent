@@ -9,17 +9,24 @@
 
 ## 运行方式
 
+`cli_chat` 作为独立子模块维护（不向主仓库 `go.mod` 引入终端行编辑依赖）：
+
 ```bash
-# 在项目根目录或 example/cli_chat 目录下均可直接启动：
-go run ./example/cli_chat
+# 方式一：从仓库根目录使用 -C 指定子模块目录运行
+go run -C example/cli_chat .
+
+# 方式二：进入 example/cli_chat 目录运行
+cd example/cli_chat && go run .
 ```
 
 ## 交互命令与特性
 - `/help`：查看可用命令
 - `/tools`：查看当前 Profile 挂载的工具列表
 - `/skills`：查看当前 Profile 加载的技能列表
+- `/<skill> [任务]`：显式触发对应技能（如 `/repo-helper` 或 `/repo-helper 探索下仓库`），支持 `Tab` 补全
 - `/new`：清空历史并开启全新会话
 - `/exit` / `/quit`：退出程序
+- **终端行编辑**：已接入 `readline`，支持中文退格删除、方向键移动光标、历史命令上下翻阅与 `Tab` 补全。
 - **生成中断**：模型正在流式输出时按 `Ctrl+C` 仅中断当前生成，可继续下一轮对话；空闲时按 `Ctrl+C` 退出程序。
 
 ## 可选启动参数

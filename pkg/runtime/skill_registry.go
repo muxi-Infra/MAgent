@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/muxi-Infra/MAgent/pkg/agent"
+	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -312,4 +314,71 @@ func buildSkillMeta(fmBytes []byte, hasFM bool, defaultName, filePath string) (S
 		Name:        name,
 		Description: strings.TrimSpace(fm.Description),
 	}, nil
+}
+
+// FormatSkillIndex 将轻量技能元数据索引格式化为系统提示词目录，配合 load_skill 工具实现渐进式加载。
+func FormatSkillIndex(metas []SkillMeta) string {
+	if len(metas) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("Available skills (metadata only; call the load_skill tool to read full instructions when a task matches):\n")
+	for _, m := range metas {
+		if m.Description != "" {
+			fmt.Fprintf(&sb, "- %s: %s\n", m.Name, m.Description)
+		} else {
+			fmt.Fprintf(&sb, "- %s\n", m.Name)
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// NewLoadSkillTool 基于 SkillRegistry 构造内置 load_skill 工具，支持白名单限制。
+func NewLoadSkillTool(reg SkillRegistry, allowedSkills ...string) agent.Tool {
+	if reg == nil {
+		return tools.NewLoadSkillTool(nil, allowedSkills...)
+	}
+	return tools.NewLoadSkillTool(func(ctx context.Context, name string) (string, error) {
+		sk, err := reg.Get(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		return sk.Content, nil
+	}, allowedSkills...)
+}
+
+// PrepareSkills 从 SkillRegistry 校验并筛选指定技能的轻量元数据，
+// 返回格式化后的技能目录提示词与内置 load_skill 工具，实现开箱即用的渐进式加载。
+func PrepareSkills(ctx context.Context, reg SkillRegistry, skillNames []string) (indexPrompt string, metas []SkillMeta, loadTool agent.Tool, err error) {
+	if len(skillNames) == 0 {
+		return "", nil, nil, nil
+	}
+	if reg == nil {
+		return "", nil, nil, fmt.Errorf("%w: nil skill registry", ErrInvalidConfig)
+	}
+
+	allMetas, err := reg.List(ctx)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	byName := make(map[string]SkillMeta, len(allMetas))
+	for _, m := range allMetas {
+		byName[m.Name] = m
+	}
+
+	metas = make([]SkillMeta, 0, len(skillNames))
+	seen := make(map[string]struct{}, len(skillNames))
+	for _, name := range skillNames {
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		m, ok := byName[name]
+		if !ok {
+			return "", nil, nil, fmt.Errorf("%w: %s", ErrUnknownSkill, name)
+		}
+		seen[name] = struct{}{}
+		metas = append(metas, m)
+	}
+
+	return FormatSkillIndex(metas), metas, NewLoadSkillTool(reg, skillNames...), nil
 }

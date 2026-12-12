@@ -2,14 +2,19 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+
+	"github.com/muxi-Infra/MAgent/pkg/agent"
+	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
 
 func TestMemorySkillRegistry(t *testing.T) {
@@ -222,5 +227,44 @@ func TestSkillRegistry_ConcurrentRead(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	}
+}
+
+func TestPrepareSkills(t *testing.T) {
+	ctx := context.Background()
+	reg := NewMemorySkillRegistry(
+		Skill{SkillMeta: SkillMeta{Name: "repo-helper", Description: "探索仓库"}, Content: "先看目录再读文件"},
+		Skill{SkillMeta: SkillMeta{Name: "hidden", Description: "未挂载技能"}, Content: "secret"},
+	)
+
+	prompt, metas, tool, err := PrepareSkills(ctx, reg, []string{"repo-helper", "repo-helper"})
+	if err != nil {
+		t.Fatalf("PrepareSkills failed: %v", err)
+	}
+	if len(metas) != 1 || metas[0].Name != "repo-helper" {
+		t.Fatalf("unexpected metas: %+v", metas)
+	}
+	if !strings.Contains(prompt, "repo-helper: 探索仓库") || strings.Contains(prompt, "先看目录再读文件") {
+		t.Fatalf("expected lightweight index prompt without body, got %q", prompt)
+	}
+	if tool == nil || tool.Declaration().Name != "load_skill" {
+		t.Fatalf("expected load_skill tool")
+	}
+
+	res, err := tool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"name":"repo-helper"}`)}, nil)
+	if err != nil || res.IsError || res.Content[0].(ai.TextContent).Text != "先看目录再读文件" {
+		t.Fatalf("unexpected load_skill execute result: (%+v, %v)", res, err)
+	}
+
+	denied, err := tool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"name":"hidden"}`)}, nil)
+	if err != nil || !denied.IsError {
+		t.Fatalf("expected unmounted skill to be denied, got (%+v, %v)", denied, err)
+	}
+
+	if _, _, _, err := PrepareSkills(ctx, reg, []string{"missing"}); !errors.Is(err, ErrUnknownSkill) {
+		t.Fatalf("expected ErrUnknownSkill, got %v", err)
+	}
+	if _, _, _, err := PrepareSkills(ctx, nil, []string{"repo-helper"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for nil registry, got %v", err)
 	}
 }

@@ -4,8 +4,10 @@ package arch_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,13 +22,102 @@ type testApprover struct {
 	t      *testing.T
 	allow  bool
 	reason string
-	calls  int
+	calls  sync.Mutex
+	count  int
 }
 
 func (a *testApprover) Approve(_ context.Context, req session.ApprovalRequest) (session.Approval, error) {
-	a.calls++
+	a.calls.Lock()
+	a.count++
+	a.calls.Unlock()
 	a.t.Logf("[session-trace] approver id=%s tool=%s args=%s -> allow=%v", req.ToolCallID, req.ToolName, req.Arguments, a.allow)
 	return session.Approval{Allow: a.allow, Reason: a.reason}, nil
+}
+
+func (a *testApprover) callCount() int {
+	a.calls.Lock()
+	defer a.calls.Unlock()
+	return a.count
+}
+
+// sessionRecorder 在后台订阅回调与主测试协程之间提供互斥保护，避免事件切片与状态读写竞态。
+type sessionRecorder struct {
+	mu         sync.Mutex
+	events     []session.Event
+	finalReply string
+	sawToolErr bool
+	settled    bool
+	settledErr *session.RunError
+}
+
+func (r *sessionRecorder) subscribe(t *testing.T, s *session.Session, onEvent func(session.Event)) func() {
+	t.Helper()
+	return s.Subscribe(func(_ context.Context, ev session.Event) {
+		logSessionEvent(t, ev)
+		r.mu.Lock()
+		r.events = append(r.events, ev)
+		switch e := ev.(type) {
+		case session.ToolExecutionEnd:
+			if e.Result.IsError {
+				r.sawToolErr = true
+			}
+		case session.MessageEnd:
+			if text := assistantTextFromAgentMsg(e.Message); text != "" {
+				r.finalReply = text
+			}
+		case session.AgentSettled:
+			r.settled = true
+			r.settledErr = e.Err
+		}
+		r.mu.Unlock()
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	})
+}
+
+func (r *sessionRecorder) snapshot() (events []session.Event, finalReply string, sawToolErr bool, settled bool, settledErr *session.RunError) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]session.Event, len(r.events))
+	copy(out, r.events)
+	return out, r.finalReply, r.sawToolErr, r.settled, r.settledErr
+}
+
+// openIntegrationSession 统一初始化真实模型、重试策略与会话生命周期，并在测试结束时自动关闭会话。
+func openIntegrationSession(
+	t *testing.T,
+	ctx context.Context,
+	tc providerCase,
+	st store.Store,
+	systemPrompt string,
+	mutate func(*session.Options),
+) *session.Session {
+	t.Helper()
+	models := ai.NewModels(ai.ModelsOptions{
+		Providers: []ai.Provider{tc.provider},
+	})
+	maxRunRetries := 0
+	opts := session.Options{
+		Models:              models,
+		Model:               tc.model,
+		Store:               st,
+		SystemPromptBuilder: session.StaticSystemPrompt(systemPrompt),
+		Retry: &session.RetryPolicy{
+			MaxTransportRetries: ptrInt(0),
+			MaxRunRetries:       &maxRunRetries,
+		},
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	s, err := session.Open(ctx, opts)
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("session.Open 失败: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	return s
 }
 
 // TestSessionIntegration_PromptAndPersistResume 验证 Session 创建、持久化落盘、关闭重开恢复以及多轮上下文延续。
@@ -34,10 +125,6 @@ func TestSessionIntegration_PromptAndPersistResume(t *testing.T) {
 	for _, tc := range integrationCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			requireAnyEnv(t, tc.envKeys...)
-
-			models := ai.NewModels(ai.ModelsOptions{
-				Providers: []ai.Provider{tc.provider},
-			})
 
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -51,39 +138,33 @@ func TestSessionIntegration_PromptAndPersistResume(t *testing.T) {
 				t.Fatalf("jsonl.Create 失败: %v", err)
 			}
 
-			maxRunRetries := 0
-			s, err := session.Open(ctx, session.Options{
-				Models:              models,
-				Model:               tc.model,
-				Store:               st,
-				SystemPromptBuilder: session.StaticSystemPrompt("你是一个简洁的助手，严格按用户要求回答。"),
-				Retry: &session.RetryPolicy{
-					MaxTransportRetries: ptrInt(0),
-					MaxRunRetries:       &maxRunRetries,
-				},
-			})
-			if err != nil {
-				_ = st.Close()
-				t.Fatalf("session.Open 失败: %v", err)
-			}
+			s := openIntegrationSession(t, ctx, tc, st, "你是一个简洁的助手，严格按用户要求回答。", nil)
 
-			var events1 []session.Event
-			unsub1 := s.Subscribe(func(_ context.Context, ev session.Event) {
-				logSessionEvent(t, ev)
-				events1 = append(events1, ev)
-			})
+			rec1 := &sessionRecorder{}
+			unsub1 := rec1.subscribe(t, s, nil)
 
 			disp, err := s.Prompt(ctx, session.Input{Text: "请记住我的名字叫小明，只回复：好的"})
 			if err != nil {
+				unsub1()
 				t.Fatalf("第一轮 Prompt 失败: %v", err)
 			}
 			if disp != session.DispositionStarted {
+				unsub1()
 				t.Fatalf("期望 Disposition=%q, 实际=%q", session.DispositionStarted, disp)
 			}
 			if err := s.WaitForIdle(ctx); err != nil {
+				unsub1()
 				t.Fatalf("第一轮 WaitForIdle 失败: %v", err)
 			}
 			unsub1()
+
+			events1, reply1, _, settled1, settledErr1 := rec1.snapshot()
+			if !settled1 || settledErr1 != nil {
+				t.Fatalf("第一轮结算异常: settled=%v err=%v", settled1, settledErr1)
+			}
+			if strings.TrimSpace(reply1) == "" {
+				t.Fatalf("第一轮助手回复为空")
+			}
 
 			pathAfterTurn1, err := s.ActivePath(ctx)
 			if err != nil {
@@ -105,37 +186,14 @@ func TestSessionIntegration_PromptAndPersistResume(t *testing.T) {
 			if err != nil {
 				t.Fatalf("jsonl.Open 失败: %v", err)
 			}
-			s2, err := session.Open(ctx, session.Options{
-				Models:              models,
-				Model:               tc.model,
-				Store:               reopenedStore,
-				SystemPromptBuilder: session.StaticSystemPrompt("你是一个简洁的助手，严格按用户要求回答。"),
-				Retry: &session.RetryPolicy{
-					MaxTransportRetries: ptrInt(0),
-					MaxRunRetries:       &maxRunRetries,
-				},
-			})
-			if err != nil {
-				_ = reopenedStore.Close()
-				t.Fatalf("恢复 session.Open 失败: %v", err)
-			}
-			defer func() { _ = s2.Close(context.Background()) }()
+			s2 := openIntegrationSession(t, ctx, tc, reopenedStore, "你是一个简洁的助手，严格按用户要求回答。", nil)
 
 			if s2.State().LeafID != savedLeaf {
 				t.Fatalf("恢复后 LeafID 不一致: got=%s want=%s", s2.State().LeafID, savedLeaf)
 			}
 
-			var finalReply string
-			unsub2 := s2.Subscribe(func(_ context.Context, ev session.Event) {
-				logSessionEvent(t, ev)
-				if end, ok := ev.(session.MessageEnd); ok {
-					if sm, ok := end.Message.(interface{ AgentRole() string }); ok && sm.AgentRole() == string(ai.RoleAssistant) {
-						if text := assistantTextFromAgentMsg(end.Message); text != "" {
-							finalReply = text
-						}
-					}
-				}
-			})
+			rec2 := &sessionRecorder{}
+			unsub2 := rec2.subscribe(t, s2, nil)
 			defer unsub2()
 
 			if _, err := s2.Prompt(ctx, session.Input{Text: "我叫什么名字？只回答名字本身。"}); err != nil {
@@ -143,6 +201,11 @@ func TestSessionIntegration_PromptAndPersistResume(t *testing.T) {
 			}
 			if err := s2.WaitForIdle(ctx); err != nil {
 				t.Fatalf("第二轮 WaitForIdle 失败: %v", err)
+			}
+
+			_, finalReply, _, settled2, settledErr2 := rec2.snapshot()
+			if !settled2 || settledErr2 != nil {
+				t.Fatalf("第二轮结算异常: settled=%v err=%v", settled2, settledErr2)
 			}
 			if !strings.Contains(finalReply, "小明") {
 				t.Fatalf("恢复会话后未能记住历史上下文，回复=%q", finalReply)
@@ -165,10 +228,6 @@ func TestSessionIntegration_ToolApprovalAndRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			requireAnyEnv(t, tc.envKeys...)
 
-			models := ai.NewModels(ai.ModelsOptions{
-				Providers: []ai.Provider{tc.provider},
-			})
-
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 
@@ -183,39 +242,13 @@ func TestSessionIntegration_ToolApprovalAndRoundTrip(t *testing.T) {
 
 			weatherTool := &integrationWeatherTool{}
 			approver := &testApprover{t: t, allow: true}
-			maxRunRetries := 0
-
-			s, err := session.Open(ctx, session.Options{
-				Models:              models,
-				Model:               tc.model,
-				Store:               st,
-				Tools:               []session.Tool{weatherTool},
-				Approver:            approver,
-				SystemPromptBuilder: session.StaticSystemPrompt("需要查询天气时必须调用 get_weather 工具，拿到结果后用一句话总结。"),
-				Retry: &session.RetryPolicy{
-					MaxTransportRetries: ptrInt(0),
-					MaxRunRetries:       &maxRunRetries,
-				},
+			s := openIntegrationSession(t, ctx, tc, st, "需要查询天气时必须调用 get_weather 工具，拿到结果后用一句话总结。", func(o *session.Options) {
+				o.Tools = []session.Tool{weatherTool}
+				o.Approver = approver
 			})
-			if err != nil {
-				_ = st.Close()
-				t.Fatalf("session.Open 失败: %v", err)
-			}
-			defer func() { _ = s.Close(context.Background()) }()
 
-			var (
-				events     []session.Event
-				finalReply string
-			)
-			unsub := s.Subscribe(func(_ context.Context, ev session.Event) {
-				logSessionEvent(t, ev)
-				events = append(events, ev)
-				if end, ok := ev.(session.MessageEnd); ok {
-					if text := assistantTextFromAgentMsg(end.Message); text != "" {
-						finalReply = text
-					}
-				}
-			})
+			rec := &sessionRecorder{}
+			unsub := rec.subscribe(t, s, nil)
 			defer unsub()
 
 			if _, err := s.Prompt(ctx, session.Input{Text: "帮我查一下北京今天的天气"}); err != nil {
@@ -225,11 +258,18 @@ func TestSessionIntegration_ToolApprovalAndRoundTrip(t *testing.T) {
 				t.Fatalf("WaitForIdle 失败: %v", err)
 			}
 
-			if approver.calls == 0 {
+			events, finalReply, _, settled, settledErr := rec.snapshot()
+			if !settled || settledErr != nil {
+				t.Fatalf("结算异常: settled=%v err=%v", settled, settledErr)
+			}
+			if approver.callCount() == 0 {
 				t.Fatalf("期望 Approver 至少被调用一次")
 			}
 			if weatherTool.execCount.Load() == 0 {
 				t.Fatalf("期望 get_weather 工具至少执行一次")
+			}
+			if strings.TrimSpace(finalReply) == "" {
+				t.Fatalf("期望工具执行后生成非空最终回复")
 			}
 			assertSessionEventPresent(t, events,
 				session.EventAgentStart,
@@ -247,7 +287,7 @@ func TestSessionIntegration_ToolApprovalAndRoundTrip(t *testing.T) {
 				t.Fatalf("期望至少持久化 4 条消息（user + assistant(tool) + toolResult + assistant），实际=%d", len(entries.Items))
 			}
 			t.Logf("审批次数=%d, 工具执行次数=%d, 持久化条目=%d, 最终回复=%q",
-				approver.calls, weatherTool.execCount.Load(), len(entries.Items), finalReply)
+				approver.callCount(), weatherTool.execCount.Load(), len(entries.Items), finalReply)
 		})
 	}
 }
@@ -257,10 +297,6 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 	for _, tc := range integrationCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			requireAnyEnv(t, tc.envKeys...)
-
-			models := ai.NewModels(ai.ModelsOptions{
-				Providers: []ai.Provider{tc.provider},
-			})
 
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -280,41 +316,13 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 				allow:  false,
 				reason: "当前会话策略禁止调用外部天气工具",
 			}
-			maxRunRetries := 0
-
-			s, err := session.Open(ctx, session.Options{
-				Models:              models,
-				Model:               tc.model,
-				Store:               st,
-				Tools:               []session.Tool{weatherTool},
-				Approver:            approver,
-				SystemPromptBuilder: session.StaticSystemPrompt("需要查询天气时必须调用 get_weather 工具；若工具被拒绝或失败，请直接告知用户。"),
-				Retry: &session.RetryPolicy{
-					MaxTransportRetries: ptrInt(0),
-					MaxRunRetries:       &maxRunRetries,
-				},
+			s := openIntegrationSession(t, ctx, tc, st, "需要查询天气时必须调用 get_weather 工具；若工具被拒绝或失败，请直接告知用户。", func(o *session.Options) {
+				o.Tools = []session.Tool{weatherTool}
+				o.Approver = approver
 			})
-			if err != nil {
-				_ = st.Close()
-				t.Fatalf("session.Open 失败: %v", err)
-			}
-			defer func() { _ = s.Close(context.Background()) }()
 
-			var (
-				sawToolErr bool
-				finalReply string
-			)
-			unsub := s.Subscribe(func(_ context.Context, ev session.Event) {
-				logSessionEvent(t, ev)
-				if end, ok := ev.(session.ToolExecutionEnd); ok && end.Result.IsError {
-					sawToolErr = true
-				}
-				if end, ok := ev.(session.MessageEnd); ok {
-					if text := assistantTextFromAgentMsg(end.Message); text != "" {
-						finalReply = text
-					}
-				}
-			})
+			rec := &sessionRecorder{}
+			unsub := rec.subscribe(t, s, nil)
 			defer unsub()
 
 			if _, err := s.Prompt(ctx, session.Input{Text: "帮我查一下上海今天的天气"}); err != nil {
@@ -324,7 +332,11 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 				t.Fatalf("WaitForIdle 失败: %v", err)
 			}
 
-			if approver.calls == 0 {
+			_, finalReply, sawToolErr, settled, settledErr := rec.snapshot()
+			if !settled || settledErr != nil {
+				t.Fatalf("结算异常: settled=%v err=%v", settled, settledErr)
+			}
+			if approver.callCount() == 0 {
 				t.Fatalf("期望 Approver 被触发")
 			}
 			if weatherTool.execCount.Load() != 0 {
@@ -333,7 +345,86 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 			if !sawToolErr {
 				t.Fatalf("未观察到带 IsError=true 的 ToolExecutionEnd 事件")
 			}
-			t.Logf("审批拒绝次数=%d, 最终回复=%q", approver.calls, finalReply)
+			if strings.TrimSpace(finalReply) == "" {
+				t.Fatalf("期望工具被拒绝后模型仍返回非空说明")
+			}
+			t.Logf("审批拒绝次数=%d, 最终回复=%q", approver.callCount(), finalReply)
+		})
+	}
+}
+
+// TestSessionIntegration_AbortAndContinue 验证在模型输出过程中调用 Abort 中断后，会话可正常结算并继续后续对话。
+func TestSessionIntegration_AbortAndContinue(t *testing.T) {
+	for _, tc := range integrationCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			requireAnyEnv(t, tc.envKeys...)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			storePath := filepath.Join(t.TempDir(), "session-abort.jsonl")
+			st, err := jsonl.Create(ctx, storePath, store.SessionHeader{
+				ID:      "sess-integration-abort",
+				Version: jsonl.CurrentVersion,
+			})
+			if err != nil {
+				t.Fatalf("jsonl.Create 失败: %v", err)
+			}
+
+			s := openIntegrationSession(t, ctx, tc, st, "你是一个简洁的助手。", nil)
+
+			var abortOnce sync.Once
+			abortDone := make(chan error, 1)
+			rec1 := &sessionRecorder{}
+			unsub1 := rec1.subscribe(t, s, func(ev session.Event) {
+				if ev.Type() == session.EventMessageUpdate {
+					abortOnce.Do(func() {
+						go func() {
+							abortDone <- s.Abort(ctx)
+						}()
+					})
+				}
+			})
+
+			if _, err := s.Prompt(ctx, session.Input{Text: "请从1数到100，每个数字占一行，不要省略。"}); err != nil {
+				unsub1()
+				t.Fatalf("第一轮 Prompt 失败: %v", err)
+			}
+			if err := <-abortDone; err != nil {
+				unsub1()
+				t.Fatalf("Abort 失败: %v", err)
+			}
+			waitErr := s.WaitForIdle(ctx)
+			unsub1()
+
+			var runErr *session.RunError
+			if !errors.As(waitErr, &runErr) || runErr.Kind != session.RunErrorAborted {
+				t.Fatalf("期望 Abort 后 WaitForIdle 返回 RunErrorAborted, 实际=%v", waitErr)
+			}
+			_, _, _, settled1, settledErr1 := rec1.snapshot()
+			if !settled1 || settledErr1 == nil || settledErr1.Kind != session.RunErrorAborted {
+				t.Fatalf("期望第一轮以 RunErrorAborted 结算, settled=%v err=%v", settled1, settledErr1)
+			}
+
+			// 中断后发起新的一轮正常对话，确认会话状态与持久化解耦恢复正常。
+			rec2 := &sessionRecorder{}
+			unsub2 := rec2.subscribe(t, s, nil)
+			defer unsub2()
+
+			if _, err := s.Prompt(ctx, session.Input{Text: "只回复：已恢复"}); err != nil {
+				t.Fatalf("中断后继续 Prompt 失败: %v", err)
+			}
+			if err := s.WaitForIdle(ctx); err != nil {
+				t.Fatalf("中断后继续 WaitForIdle 失败: %v", err)
+			}
+
+			_, reply2, _, settled2, settledErr2 := rec2.snapshot()
+			if !settled2 || settledErr2 != nil {
+				t.Fatalf("恢复轮结算异常: settled=%v err=%v", settled2, settledErr2)
+			}
+			if strings.TrimSpace(reply2) == "" {
+				t.Fatalf("中断后恢复轮回复为空")
+			}
 		})
 	}
 }

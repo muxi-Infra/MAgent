@@ -8,9 +8,11 @@ fmt-check:
 
 build:
 	go build ./...
+	go build -C example/cli_chat -o /dev/null .
 
 vet:
 	go vet ./...
+	go vet -C example/cli_chat .
 
 test:
 	go test -race ./...

@@ -1,0 +1,10 @@
+name: assistant
+description: 本地代码库与日常问答终端助手
+tools:
+  - get_current_time
+  - list_dir
+  - read_file
+  - grep_search
+skills:
+  - repo-helper
+systemPromptFile: prompts/assistant.md

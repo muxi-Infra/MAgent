@@ -28,10 +28,18 @@
 
 ## 4. 验证基线
 
-提交前请确保格式检查、静态检查与竞态测试全部通过（可直接运行 `make check`）：
+每次提交前请先在本地运行与 CI 一致的完整检查（格式检查、构建、静态检查、竞态测试与 Lint）：
+
+```bash
+make check
+make lint
+```
+
+其中 `make check` 等价于依次执行：
 
 ```bash
 make fmt-check
+go build ./...
 go vet ./...
 go test -race ./...
 ```

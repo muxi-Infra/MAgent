@@ -210,7 +210,7 @@ func (t *grepSearchTool) Execute(ctx context.Context, call agent.ToolCall, _ fun
 			scanWarnings = append(scanWarnings, fmt.Sprintf("打开文件失败 %s: %v", p, err))
 			return nil
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 
 		rel, _ := filepath.Rel(t.rootDir, p)
 		scanner := bufio.NewScanner(f)

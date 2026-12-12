@@ -240,7 +240,7 @@ func readSkillMetaFromFS(fsys fs.FS, filePath, defaultName string) (SkillMeta, e
 	if err != nil {
 		return SkillMeta{}, fmt.Errorf("runtime: open skill %q: %w", filePath, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fmBytes, _, hasFM, err := readFrontmatter(f)
 	if err != nil {

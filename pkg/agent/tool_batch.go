@@ -49,15 +49,7 @@ func runToolBatch(ctx context.Context, tools []Tool, calls []ai.ToolCall, mode T
 
 // runToolBatchConfig 按执行模式调度批内工具调用，并在收尾阶段按原序派发 ToolResultMessage 生命周期事件。
 func runToolBatchConfig(ctx context.Context, calls []ai.ToolCall, cfg batchConfig) ([]toolOutcome, error) {
-	exec := newToolExecutor(toolExecutorConfig{
-		Tools:          cfg.Tools,
-		Mode:           cfg.Mode,
-		MaxParallel:    cfg.MaxParallel,
-		ToolTimeout:    cfg.ToolTimeout,
-		BeforeToolCall: cfg.BeforeToolCall,
-		AfterToolCall:  cfg.AfterToolCall,
-		Emit:           cfg.Emit,
-	})
+	exec := newToolExecutor(toolExecutorConfig(cfg))
 	batch, err := exec.executeBatch(ctx, calls)
 	if err != nil {
 		return nil, err

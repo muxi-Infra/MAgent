@@ -95,7 +95,7 @@ func (s *Session) SetModel(ctx context.Context, model *ai.Model) error {
 	}
 	next := cloneModel(model)
 	if s.hasCommittedAssistant {
-		if err := s.appendEntry(ctx, &store.ModelChangeEntry{Provider: next.Provider, ModelID: next.ID}); err != nil {
+		if err := s.appendEntry(ctx, &store.ModelChangeEntry{Provider: next.Provider, ModelID: next.ID, Snapshot: cloneModel(next)}); err != nil {
 			return err
 		}
 	}

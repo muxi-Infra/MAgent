@@ -50,8 +50,13 @@ func parseAgentProfileYAML(raw []byte, defaultName string) (AgentProfile, error)
 		return AgentProfile{}, fmt.Errorf("%w: systemPrompt and systemPromptFile cannot both be set", ErrInvalidConfig)
 	}
 
-	if err := profile.Approval.Validate(); err != nil {
-		return AgentProfile{}, err
+	if profile.Approval != nil {
+		if err := profile.Approval.Validate(); err != nil {
+			return AgentProfile{}, err
+		}
+	}
+	if profile.MaxTurns < 0 || profile.MaxToolCalls < 0 {
+		return AgentProfile{}, fmt.Errorf("%w: negative profile limit", ErrInvalidConfig)
 	}
 	return profile, nil
 }

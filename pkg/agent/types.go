@@ -139,6 +139,7 @@ const (
 	RunErrorTransform RunErrorKind = "transform"
 	RunErrorAuth      RunErrorKind = "auth"  // GetAPIKey 返回错误或 panic。
 	RunErrorQueue     RunErrorKind = "queue" // PollSteering 或 PollFollowUp 发生 panic。
+	RunErrorLimit     RunErrorKind = "limit" // 超过 MaxTurns / MaxToolCalls / MaxRepeatedToolCalls 护栏。
 )
 
 // RunError 是 Agent 层对外暴露的结构化运行错误。

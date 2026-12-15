@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -137,12 +138,35 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 	if a.recovery {
 		retries = 0
 	}
+	defaults := cloneStreamDefaults(s.opts.StreamDefaults)
+	defaults.SessionID = s.header.ID
+	if s.opts.Retry != nil && s.opts.Retry.MaxTransportRetries != nil {
+		retries = *s.opts.Retry.MaxTransportRetries
+		if a.recovery {
+			retries = 0
+		}
+		defaults.MaxTransportRetries = &retries
+	}
+	defaults.Env = maps.Clone(s.opts.ProviderEnv)
+	toolTimeout := s.opts.ToolTimeout
+	if toolTimeout < 0 {
+		toolTimeout = 0
+	}
 	req := agent.RunRequest{
 		Model: cloneModel(s.model), ThinkingLevel: s.thinkingLevel, Tools: slices.Clone(s.tools),
 		System: system, Messages: history.Messages,
-		StreamFn:       s.opts.Models.StreamSimple,
-		StreamDefaults: agent.StreamDefaults{SessionID: s.header.ID, MaxTransportRetries: &retries},
-		ConvertToLlm:   s.roles.convertToLlm,
+		StreamFn:             s.opts.Models.StreamSimple,
+		StreamDefaults:       defaults,
+		GetAPIKey:            s.opts.GetAPIKey,
+		ToolExecution:        s.opts.ToolExecution,
+		SteeringMode:         s.opts.SteeringMode,
+		FollowUpMode:         s.opts.FollowUpMode,
+		MaxTurns:             s.opts.MaxTurns,
+		MaxToolCalls:         s.opts.MaxToolCalls,
+		MaxParallel:          s.opts.MaxParallel,
+		MaxRepeatedToolCalls: normalizedRepeatLimit(s.opts.MaxRepeatedToolCalls),
+		ToolTimeout:          toolTimeout,
+		ConvertToLlm:         s.roles.convertToLlm,
 		TransformContext: func(ctx context.Context, msgs []agent.AgentMessage) ([]agent.AgentMessage, error) {
 			ev := s.ext.Context(ctx, s.extCtx, ContextEvent{Messages: msgs})
 			return ev.Messages, nil
@@ -202,7 +226,10 @@ func (s *Session) onAgentEvent(r *sessionRun, input agent.AgentMessage, event ag
 	var msg agent.AgentMessage
 	switch e := event.(type) {
 	case agent.AgentStart:
-		s.emit(ctx, AgentStart{})
+		if !r.agentStarted {
+			r.agentStarted = true
+			s.emit(ctx, AgentStart{})
+		}
 		if input != nil {
 			s.emit(ctx, MessageStart{Message: input})
 			msg = input

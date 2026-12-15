@@ -97,7 +97,12 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 			s.mu.Unlock()
 			return nil
 		}
-		input = s.dequeueLocked(queue)
+		queued := s.dequeueLocked(queue)
+		msg, ok := s.transformQueuedInput(r, queued)
+		if !ok {
+			return &RunError{Kind: RunErrorTransform, Cause: ErrInvalidInput}
+		}
+		input = msg
 	}
 }
 

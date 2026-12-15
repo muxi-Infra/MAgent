@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unicode"
 
 	"github.com/chzyer/readline"
@@ -35,32 +34,40 @@ type cliConfig struct {
 
 // cliSessionHolder 线程安全地托管当前活跃 Session 与订阅句柄，消除信号协程与 /new 间的竞态。
 type cliSessionHolder struct {
-	mu           sync.Mutex
-	sess         *session.Session
-	unsub        func()
-	models       *ai.Models
-	model        *ai.Model
-	sessionFile  string
-	tools        []agent.Tool
-	systemPrompt string
-	printer      *streamPrinter
+	mu          sync.Mutex
+	sess        *session.Session
+	unsub       func()
+	rt          *runtime.Runtime
+	profileName string
+	overrides   []runtime.OpenOption
+	model       *ai.Model
+	sessionFile string
+	tools       []agent.Tool
+	printer     *streamPrinter
+	host        *cliHost
 }
 
 func (h *cliSessionHolder) open(ctx context.Context) error {
-	st, err := openOrCreateStore(ctx, h.sessionFile)
-	if err != nil {
-		return fmt.Errorf("打开会话存储失败: %w", err)
-	}
-	sess, err := session.Open(ctx, session.Options{
-		Models:              h.models,
-		Model:               h.model,
-		Store:               st,
-		Tools:               h.tools,
-		SystemPromptBuilder: session.StaticSystemPrompt(h.systemPrompt),
-	})
-	if err != nil {
-		_ = st.Close()
-		return fmt.Errorf("打开会话失败: %w", err)
+	var sess *session.Session
+	var err error
+	if _, statErr := os.Stat(h.sessionFile); statErr == nil {
+		var st store.Store
+		st, err = jsonl.OpenWithOptions(ctx, h.sessionFile, jsonl.Options{RecoverTruncatedTail: true})
+		if err != nil {
+			return fmt.Errorf("打开会话存储失败: %w", err)
+		}
+		sess, err = h.rt.OpenSession(ctx, st, h.profileName, h.overrides...)
+		if err != nil {
+			_ = st.Close()
+			return fmt.Errorf("打开会话失败: %w", err)
+		}
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		sess, err = h.rt.CreateSession(ctx, h.sessionFile, h.profileName, runtime.SessionCreateOptions{}, h.overrides...)
+		if err != nil {
+			return fmt.Errorf("创建会话失败: %w", err)
+		}
+	} else {
+		return fmt.Errorf("检查会话文件失败: %w", statErr)
 	}
 	unsub := sess.Subscribe(h.printer.onEvent)
 
@@ -145,7 +152,7 @@ func runCLI(cfg cliConfig) error {
 }
 
 func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.Model, *cliSessionHolder, []runtime.SkillMeta, error) {
-	provider, model, err := detectProviderFromEnv()
+	provider, detectedModel, err := detectProviderFromEnv()
 	if err != nil {
 		return runtime.AgentProfile{}, nil, nil, nil, err
 	}
@@ -154,47 +161,110 @@ func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.
 		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("获取工作目录失败: %w", err)
 	}
 
-	profile, err := loadSelectedProfile(cfg.profileDir, cfg.profileName)
+	allProfiles, err := runtime.LoadProfilesFromDir(cfg.profileDir)
 	if err != nil {
 		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("加载 Profile 失败: %w", err)
 	}
+	var profile runtime.AgentProfile
+	found := false
+	for i := range allProfiles {
+		if allProfiles[i].Name == cfg.profileName {
+			profile = allProfiles[i]
+			found = true
+		}
+		if allProfiles[i].Provider == "" {
+			allProfiles[i].Provider = provider.ID()
+		}
+		if allProfiles[i].Model == "" {
+			allProfiles[i].Model = detectedModel.ID
+		}
+	}
+	if !found {
+		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("%w: %s", runtime.ErrProfileNotFound, cfg.profileName)
+	}
+	if profile.Provider == "" {
+		profile.Provider = provider.ID()
+	}
+	if profile.Model == "" {
+		profile.Model = detectedModel.ID
+	}
 
-	toolReg, err := runtime.NewToolRegistry(newWorkspaceTools(cwd)...)
-	if err != nil {
-		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("注册工具失败: %w", err)
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}})
+	registered := ai.CloneModel(detectedModel)
+	if existing, ok := models.ChatModel(detectedModel.Provider, detectedModel.ID); ok {
+		registered = ai.CloneModel(existing)
+		if detectedModel.BaseURL != "" {
+			registered.BaseURL = detectedModel.BaseURL
+		}
 	}
-	selectedTools, err := toolReg.Select(profile.Tools)
-	if err != nil {
-		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("筛选工具失败: %w", err)
+	if err := models.Register(registered); err != nil {
+		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("注册模型失败: %w", err)
+	}
+	model, ok := models.ChatModel(profile.Provider, profile.Model)
+	if !ok {
+		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("%w: %s/%s", runtime.ErrUnknownModel, profile.Provider, profile.Model)
 	}
 
-	systemPrompt := profile.SystemPrompt
-	if strings.TrimSpace(cfg.systemOverride) != "" {
-		systemPrompt = cfg.systemOverride
-	}
+	var skillReg runtime.SkillRegistry
 	var skillMetas []runtime.SkillMeta
 	if len(profile.Skills) > 0 && strings.TrimSpace(cfg.skillsDir) != "" {
-		skillReg := runtime.NewSkillRegistryFromFS(os.DirFS(cfg.skillsDir), ".")
-		indexPrompt, metas, loadTool, err := runtime.PrepareSkills(ctx, skillReg, profile.Skills)
+		skillReg = runtime.NewSkillRegistryFromFS(os.DirFS(cfg.skillsDir), ".")
+		_, metas, _, err := runtime.PrepareSkills(ctx, skillReg, profile.Skills)
 		if err != nil {
 			return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("加载技能失败: %w", err)
-		}
-		if indexPrompt != "" {
-			systemPrompt = systemPrompt + "\n\n" + indexPrompt
-		}
-		if loadTool != nil {
-			selectedTools = append(selectedTools, loadTool)
 		}
 		skillMetas = metas
 	}
 
+	host := &cliHost{}
+	rt, err := runtime.New(runtime.Config{
+		Models:   models,
+		Tools:    newWorkspaceTools(cwd),
+		Profiles: allProfiles,
+		Skills:   skillReg,
+		Host:     host,
+		PromptHandler: func(ctx context.Context, req session.ApprovalRequest) (session.Approval, error) {
+			ok, err := host.Confirm(ctx, fmt.Sprintf("允许调用工具 %s?", req.ToolName), string(req.Arguments))
+			if err != nil {
+				return session.Approval{Allow: false, Reason: err.Error()}, err
+			}
+			if ok {
+				return session.Approval{Allow: true}, nil
+			}
+			return session.Approval{Allow: false, Reason: "用户拒绝"}, nil
+		},
+	})
+	if err != nil {
+		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("初始化 Runtime 失败: %w", err)
+	}
+
+	var selectedTools []agent.Tool
+	for _, name := range profile.Tools {
+		if t, ok := rt.Tool(name); ok {
+			selectedTools = append(selectedTools, t)
+		}
+	}
+
+	var overrides []runtime.OpenOption
+	if strings.TrimSpace(cfg.systemOverride) != "" {
+		prompt := cfg.systemOverride
+		if index := runtime.FormatSkillIndex(skillMetas); index != "" {
+			prompt = prompt + "\n\n" + index
+		}
+		overrides = append(overrides, func(o *session.Options) {
+			o.SystemPromptBuilder = session.StaticSystemPrompt(prompt)
+		})
+	}
+
 	holder := &cliSessionHolder{
-		models:       ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}}),
-		model:        model,
-		sessionFile:  cfg.sessionFile,
-		tools:        selectedTools,
-		systemPrompt: systemPrompt,
-		printer:      newStreamPrinter(),
+		rt:          rt,
+		profileName: profile.Name,
+		overrides:   overrides,
+		model:       model,
+		sessionFile: cfg.sessionFile,
+		tools:       selectedTools,
+		printer:     newStreamPrinter(),
+		host:        host,
 	}
 	if err := holder.open(ctx); err != nil {
 		return runtime.AgentProfile{}, nil, nil, nil, err
@@ -244,6 +314,10 @@ func runREPL(ctx context.Context, holder *cliSessionHolder, running *atomic.Bool
 		return fmt.Errorf("初始化终端行编辑器失败: %w", err)
 	}
 	defer func() { _ = rl.Close() }()
+	if holder.host != nil {
+		holder.host.setReader(rl, prompt)
+		defer holder.host.setReader(nil, prompt)
+	}
 
 	fmt.Println()
 	for {
@@ -370,18 +444,6 @@ func runPromptTurn(ctx context.Context, holder *cliSessionHolder, running *atomi
 		return
 	}
 	fmt.Println()
-}
-
-func openOrCreateStore(ctx context.Context, path string) (store.Store, error) {
-	if _, err := os.Stat(path); err == nil {
-		return jsonl.Open(ctx, path)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	return jsonl.Create(ctx, path, store.SessionHeader{
-		ID:      fmt.Sprintf("cli-%d", time.Now().Unix()),
-		Version: jsonl.CurrentVersion,
-	})
 }
 
 func resolveDefaultDir(explicit string, candidates ...string) string {

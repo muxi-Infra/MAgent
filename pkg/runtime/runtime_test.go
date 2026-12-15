@@ -1,0 +1,144 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/session"
+	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
+)
+
+type stubProvider struct {
+	id     ai.ProviderID
+	models []*ai.Model
+}
+
+func (p *stubProvider) ID() ai.ProviderID          { return p.id }
+func (p *stubProvider) Name() string               { return string(p.id) }
+func (p *stubProvider) BaseURL() string            { return "" }
+func (p *stubProvider) Headers() map[string]string { return nil }
+func (p *stubProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *stubProvider) Stream(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
+	stream, _ := ai.NewAssistantMessageEventStream()
+	return stream
+}
+func (p *stubProvider) StreamSimple(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
+	stream, _ := ai.NewAssistantMessageEventStream()
+	return stream
+}
+
+func runtimeTestModels() *ai.Models {
+	p := &stubProvider{id: "stub", models: []*ai.Model{
+		{BaseModel: ai.BaseModel{Provider: "stub", ID: "m1"}, ContextWindow: 1000, MaxTokens: 100},
+	}}
+	return ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+}
+
+func TestRuntimeProfileValidation(t *testing.T) {
+	models := runtimeTestModels()
+	if _, err := New(Config{}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("缺少 Models 应返回 ErrInvalidConfig: %v", err)
+	}
+	if _, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{Name: "a", Provider: "stub", Model: "missing"},
+	}}); !errors.Is(err, ErrUnknownModel) {
+		t.Fatalf("未知模型应返回 ErrUnknownModel: %v", err)
+	}
+	if _, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{Name: "a", Provider: "stub", Model: "m1"},
+		{Name: "a", Provider: "stub", Model: "m1"},
+	}}); !errors.Is(err, ErrDuplicateProfile) {
+		t.Fatalf("重复 Profile 应返回 ErrDuplicateProfile: %v", err)
+	}
+	if _, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{Name: "a", Provider: "stub", Model: "m1", MaxTurns: -1},
+	}}); err == nil {
+		t.Fatal("负限额应由解析/校验拒绝")
+	}
+	// 显式 Approval（包括 {}）会编译出 fail-closed approver
+	rt, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{Name: "nil-approval", Provider: "stub", Model: "m1"},
+		{Name: "explicit-approval", Provider: "stub", Model: "m1", Approval: &ApprovalPolicy{}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.compiled["nil-approval"].approver != nil {
+		t.Fatal("nil Approval 应不设置 approver")
+	}
+	if rt.compiled["explicit-approval"].approver == nil {
+		t.Fatal("显式 Approval 应编译 approver")
+	}
+	approval, err := rt.compiled["explicit-approval"].approver.Approve(context.Background(), session.ApprovalRequest{ToolName: "x"})
+	if err != nil || approval.Allow || approval.Reason == "" {
+		t.Fatalf("默认 ask 且无 PromptHandler 应 fail-closed: %+v %v", approval, err)
+	}
+}
+
+func TestRuntimeCreateOpenSession(t *testing.T) {
+	ctx := context.Background()
+	models := runtimeTestModels()
+	temp := 0.4
+	profile := AgentProfile{
+		Name:                 "assistant",
+		Provider:             "stub",
+		Model:                "m1",
+		Temperature:          &temp,
+		MaxTokens:            50,
+		MaxTurns:             4,
+		ToolTimeout:          3,
+		Approval:             nil,
+		SystemPrompt:         "sys",
+		MaxRepeatedToolCalls: -1,
+	}
+	rt, err := New(Config{Models: models, Profiles: []AgentProfile{profile}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	s, err := rt.CreateSession(ctx, path, "assistant", SessionCreateOptions{ID: "sess-1", Cwd: "/tmp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.State().Model == nil || s.State().Model.ID != "m1" {
+		t.Fatalf("模型装配异常: %+v", s.State().Model)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.OpenSession(ctx, nil, "assistant"); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("nil store: %v", err)
+	}
+	// 重新打开使用 header 中的 Profile
+	st, err := jsonl.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := rt.OpenSession(ctx, st, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s2.Close(context.Background()) }()
+	if s2.State().Model == nil || s2.State().Model.ID != "m1" {
+		t.Fatalf("恢复模型异常: %+v", s2.State().Model)
+	}
+	if _, err := rt.OpenSession(ctx, st, "other"); !errors.Is(err, ErrProfileMismatch) {
+		t.Fatalf("Profile 不匹配应报错: %v", err)
+	}
+	// override 可覆盖装配出的 options
+	var overridden int
+	s3, err := rt.OpenSession(ctx, st, "assistant", func(o *session.Options) {
+		o.MaxTurns = 9
+		overridden = o.MaxTurns
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s3.Close(context.Background()) }()
+	if overridden != 9 {
+		t.Fatalf("override 未执行: %d", overridden)
+	}
+}

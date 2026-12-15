@@ -76,17 +76,19 @@ type Models struct {
 	providers map[ProviderID]Provider
 	store     ModelsStore
 
-	refreshMu     sync.RWMutex // 保护 dynamic
+	refreshMu     sync.RWMutex // 保护 dynamic / registered
 	refreshCallMu sync.Mutex   // 串行化 Refresh，不阻塞 ChatModels
 	dynamic       map[ProviderID][]*Model
+	registered    map[ProviderID][]*Model
 }
 
 // NewModels 创建 Models 运行时注册表。
 func NewModels(options ModelsOptions) *Models {
 	m := &Models{
-		providers: make(map[ProviderID]Provider, len(options.Providers)),
-		store:     options.Store,
-		dynamic:   make(map[ProviderID][]*Model),
+		providers:  make(map[ProviderID]Provider, len(options.Providers)),
+		store:      options.Store,
+		dynamic:    make(map[ProviderID][]*Model),
+		registered: make(map[ProviderID][]*Model),
 	}
 	for _, p := range options.Providers {
 		if p == nil {
@@ -122,41 +124,78 @@ func (m *Models) Provider(id ProviderID) (Provider, bool) {
 	return p, ok
 }
 
-// ChatModels 返回指定 Provider 下的全部对话模型，动态刷新得到的模型会覆盖同 ID 的静态模型。
-func (m *Models) ChatModels(providerID ProviderID) []*Model {
-	p, ok := m.Provider(providerID)
-	if !ok {
+// Register 静态注册模型；重复的 Provider/ModelID 以后写入者覆盖先前的注册（last write wins）。
+func (m *Models) Register(models ...*Model) error {
+	if m == nil {
+		return &ModelsError{Code: ModelsErrorValidation, Message: "ai: nil models registry"}
+	}
+	for _, mdl := range models {
+		if mdl == nil {
+			return &ModelsError{Code: ModelsErrorValidation, Message: "ai: cannot register nil model"}
+		}
+		if mdl.Provider == "" || mdl.ID == "" {
+			return &ModelsError{Code: ModelsErrorValidation, Message: "ai: model provider and id are required"}
+		}
+	}
+	if len(models) == 0 {
 		return nil
 	}
-	base := p.ChatModels()
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	for _, mdl := range models {
+		cloned := CloneModel(mdl)
+		list := m.registered[cloned.Provider]
+		replaced := false
+		for i, existing := range list {
+			if existing != nil && existing.ID == cloned.ID {
+				list[i] = cloned
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			list = append(list, cloned)
+		}
+		m.registered[cloned.Provider] = list
+	}
+	return nil
+}
+
+// ChatModels 返回指定 Provider 下的全部对话模型。
+// 合并顺序：Provider 静态目录 → Register 注册（同 ID 覆盖）→ Refresh dynamic（同 ID 覆盖）。
+func (m *Models) ChatModels(providerID ProviderID) []*Model {
+	p, ok := m.Provider(providerID)
+	var base []*Model
+	if ok {
+		base = p.ChatModels()
+	}
 
 	m.refreshMu.RLock()
+	registered := m.registered[providerID]
 	extra := m.dynamic[providerID]
 	m.refreshMu.RUnlock()
-	if len(extra) == 0 {
+	if len(registered) == 0 && len(extra) == 0 {
 		return base
 	}
 
-	out := make([]*Model, 0, len(base)+len(extra))
+	out := make([]*Model, 0, len(base)+len(registered)+len(extra))
 	index := make(map[ModelID]int, len(base))
-	for _, model := range base {
-		if model == nil {
-			continue
+	merge := func(list []*Model) {
+		for _, model := range list {
+			if model == nil {
+				continue
+			}
+			if i, exists := index[model.ID]; exists {
+				out[i] = model
+				continue
+			}
+			index[model.ID] = len(out)
+			out = append(out, model)
 		}
-		index[model.ID] = len(out)
-		out = append(out, model)
 	}
-	for _, model := range extra {
-		if model == nil {
-			continue
-		}
-		if i, exists := index[model.ID]; exists {
-			out[i] = model
-			continue
-		}
-		index[model.ID] = len(out)
-		out = append(out, model)
-	}
+	merge(base)
+	merge(registered)
+	merge(extra)
 	return out
 }
 

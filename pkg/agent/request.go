@@ -89,6 +89,7 @@ func (s *runState) buildRequest() (modelRequest, error) {
 		MaxTokens:             snapshot.MaxTokens,
 		CacheRetention:        snapshot.CacheRetention,
 		SamplingParams:        snapshot.SamplingParams,
+		Env:                   maps.Clone(defaults.Env),
 	}
 	return modelRequest{model: snapshot.Model, context: rc, options: options}, nil
 }

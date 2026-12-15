@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -178,7 +179,10 @@ func (s *Session) compact(ctx context.Context, reason CompactionReason, system a
 func (s *Session) summarize(ctx context.Context, input compaction.SummaryInput, prefix []agent.AgentMessage) (compaction.Summary, json.RawMessage, error) {
 	summarizer := s.opts.Summarizer
 	if summarizer == nil {
-		opts := []compaction.SummarizerOption{compaction.WithThinkingLevel(s.thinkingLevel)}
+		opts := []compaction.SummarizerOption{
+			compaction.WithThinkingLevel(s.thinkingLevel),
+			compaction.WithStreamFunc(s.summarizerStreamFunc()),
+		}
 		if input.Mode == compaction.SummaryModeBranch {
 			opts = append(opts, compaction.WithMaxTokens(2048))
 		}
@@ -211,6 +215,49 @@ func (s *Session) summarize(ctx context.Context, input compaction.SummaryInput, 
 		details, err = json.Marshal(summary.Details)
 	}
 	return summary, details, err
+}
+
+// summarizerStreamFunc 复用 Session 凭证与 ProviderEnv 解析规则，避免摘要调用丢失鉴权配置。
+func (s *Session) summarizerStreamFunc() compaction.StreamFunc {
+	return func(ctx context.Context, mdl *ai.Model, rc ai.RequestContext, opts ai.StreamOptions) (*ai.AssistantMessage, error) {
+		opts.Ctx = ctx
+		if opts.SessionID == "" {
+			opts.SessionID = s.header.ID
+		}
+		if opts.Env == nil {
+			opts.Env = maps.Clone(s.opts.ProviderEnv)
+		}
+		if opts.APIKey == "" {
+			key, err := s.resolveAPIKey(ctx, mdl)
+			if err != nil {
+				return nil, err
+			}
+			opts.APIKey = key
+		}
+		if opts.MaxTransportRetries == nil && s.opts.StreamDefaults.MaxTransportRetries != nil {
+			v := *s.opts.StreamDefaults.MaxTransportRetries
+			opts.MaxTransportRetries = &v
+		}
+		return s.opts.Models.StreamSimple(mdl, rc, opts).Result()
+	}
+}
+
+// resolveAPIKey 优先级：GetAPIKey > StreamDefaults.APIKey（同 Provider/BaseURL）> ProviderEnv（交由 Provider 解析）。
+func (s *Session) resolveAPIKey(ctx context.Context, mdl *ai.Model) (string, error) {
+	if s.opts.GetAPIKey != nil && mdl != nil {
+		key, err := s.opts.GetAPIKey(ctx, mdl.Provider)
+		if err != nil {
+			return "", err
+		}
+		if key != "" {
+			return key, nil
+		}
+	}
+	if mdl != nil && s.opts.Model != nil &&
+		mdl.Provider == s.opts.Model.Provider && mdl.BaseURL == s.opts.Model.BaseURL {
+		return s.opts.StreamDefaults.APIKey, nil
+	}
+	return "", nil
 }
 
 // 切分 Turn 时两个摘要在不同协程生成。任一回调失败都不能把不完整摘要写入历史。

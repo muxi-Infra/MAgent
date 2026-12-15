@@ -20,6 +20,7 @@ type StreamDefaults struct {
 	Transport             ai.Transport
 	CacheRetention        ai.CacheRetention
 	SamplingParams        map[string]json.RawMessage
+	Env                   map[string]string
 	MaxRetryDelayMs       int
 	MaxTransportRetries   *int
 	Identity              ai.ClientIdentity

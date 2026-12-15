@@ -18,6 +18,7 @@ type sessionRun struct {
 	cancel       context.CancelFunc
 	finishing    bool
 	clearedQueue bool
+	agentStarted bool
 	compact      *CompactOptions
 	done         chan struct{}
 	err          *RunError
@@ -45,8 +46,8 @@ type Session struct {
 	model         *ai.Model
 	thinkingLevel ThinkingLevel
 	tools         []Tool
-	steering      []agent.AgentMessage
-	followUp      []agent.AgentMessage
+	steering      []Input
+	followUp      []Input
 
 	header                store.SessionHeader
 	entries               []store.Entry
@@ -217,7 +218,7 @@ func (s *Session) FollowUp(ctx context.Context, in Input) (Disposition, error) {
 	return s.enqueue(ctx, in, &s.followUp)
 }
 
-func (s *Session) enqueue(ctx context.Context, in Input, queue *[]agent.AgentMessage) (Disposition, error) {
+func (s *Session) enqueue(ctx context.Context, in Input, queue *[]Input) (Disposition, error) {
 	s.mu.Lock()
 	switch {
 	case s.closed:
@@ -233,24 +234,42 @@ func (s *Session) enqueue(ctx context.Context, in Input, queue *[]agent.AgentMes
 		s.mu.Unlock()
 		return "", ErrInvalidInput
 	}
-	*queue = append(*queue, inputMessage(in))
+	in.Images = slices.Clone(in.Images)
+	for i := range in.Images {
+		in.Images[i] = in.Images[i].Clone()
+	}
+	*queue = append(*queue, in)
 	s.queueChanged()
 	return DispositionQueued, nil
 }
 
-func (s *Session) poll(r *sessionRun, queue *[]agent.AgentMessage) []agent.AgentMessage {
+// transformQueuedInput 在锁外执行扩展 OnInput，保证队列消息与首条输入语义一致。
+func (s *Session) transformQueuedInput(r *sessionRun, in Input) (agent.AgentMessage, bool) {
+	ev := s.ext.Input(r.ctx, s.extCtx, InputEvent(in))
+	if !validInput(Input(ev)) {
+		return nil, false
+	}
+	return inputMessage(Input(ev)), true
+}
+
+func (s *Session) poll(r *sessionRun, queue *[]Input) []agent.AgentMessage {
 	s.mu.Lock()
 	if s.settling != r || r.ctx.Err() != nil || len(*queue) == 0 {
 		s.mu.Unlock()
 		return nil
 	}
-	return []agent.AgentMessage{s.dequeueLocked(queue)}
+	in := s.dequeueLocked(queue)
+	msg, ok := s.transformQueuedInput(r, in)
+	if !ok {
+		return nil
+	}
+	return []agent.AgentMessage{msg}
 }
 
 // dequeueLocked 移除队首后广播队列长度，queueChanged 负责释放锁。
-func (s *Session) dequeueLocked(queue *[]agent.AgentMessage) agent.AgentMessage {
+func (s *Session) dequeueLocked(queue *[]Input) Input {
 	msg := (*queue)[0]
-	(*queue)[0] = nil
+	(*queue)[0] = Input{}
 	*queue = (*queue)[1:]
 	s.queueChanged()
 	return msg

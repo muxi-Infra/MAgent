@@ -58,6 +58,9 @@ func parseAgentProfileYAML(raw []byte, defaultName string) (AgentProfile, error)
 	if profile.MaxTurns < 0 || profile.MaxToolCalls < 0 {
 		return AgentProfile{}, fmt.Errorf("%w: negative profile limit", ErrInvalidConfig)
 	}
+	if profile.MaxRepeatedToolCalls == 1 {
+		return AgentProfile{}, fmt.Errorf("%w: maxRepeatedToolCalls must not be 1", ErrInvalidConfig)
+	}
 	return profile, nil
 }
 

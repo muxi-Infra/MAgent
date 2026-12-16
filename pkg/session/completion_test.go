@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -174,5 +175,52 @@ func TestModelSnapshotRestoresMissingModel(t *testing.T) {
 	got := s2.State().Model
 	if got == nil || got.ID != next.ID || got.Provider != next.Provider || got.MaxTokens != 4096 || got.Headers["x-test"] != "1" {
 		t.Fatalf("快照恢复模型异常: %+v", got)
+	}
+}
+
+func TestSessionRejectsRepeatLimitOne(t *testing.T) {
+	opts, _ := sessionOptions(t)
+	opts.MaxRepeatedToolCalls = 1
+	if _, err := Open(t.Context(), opts); !errors.Is(err, ErrInvalidOptions) {
+		t.Fatalf("MaxRepeatedToolCalls=1 应返回 ErrInvalidOptions，实际 %v", err)
+	}
+}
+
+func TestPollSkipsQueuedInputEmptiedByOnInput(t *testing.T) {
+	opts, _ := sessionOptions(t)
+	opts.Extensions = []Extension{func(r Registrar) {
+		r.OnInput(func(_ context.Context, _ ExtensionContext, ev InputEvent) (InputEvent, error) {
+			if ev.Text == "drop-me" {
+				ev.Text = ""
+			}
+			return ev, nil
+		})
+	}}
+	s := openSession(t, opts)
+	var gotTexts []string
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		if _, err := s.Steer(ctx, Input{Text: "drop-me"}); err != nil {
+			t.Errorf("Steer 1 failed: %v", err)
+		}
+		if _, err := s.Steer(ctx, Input{Text: "keep-me"}); err != nil {
+			t.Errorf("Steer 2 failed: %v", err)
+		}
+		polled := req.PollSteering()
+		for _, m := range polled {
+			if u, ok := standardMessage(m).(*ai.UserMessage); ok {
+				for _, c := range u.Content {
+					if tc, ok := c.(ai.TextContent); ok {
+						gotTexts = append(gotTexts, tc.Text)
+					}
+				}
+			}
+		}
+		return playEvents(ctx, req, agent.AgentStart{}, agent.MessageEnd{Message: agent.WrapMessage(reply("ok"))}, agent.AgentEnd{})
+	}
+	if err := runPrompt(t, s, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotTexts) != 1 || gotTexts[0] != "keep-me" {
+		t.Fatalf("期望跳过被清空的消息并交付 keep-me，实际 %v", gotTexts)
 	}
 }

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -103,5 +104,13 @@ func TestRunToolTimeout(t *testing.T) {
 	}
 	if !sawErrToolResult || !timedOut {
 		t.Fatalf("期望超时错误 ToolResult，得到 %+v", result.AddedMessages)
+	}
+}
+
+func TestRunRejectsRepeatLimitOne(t *testing.T) {
+	req := requestFor(t, assistant(ai.StopReasonStop, ai.TextContent{Text: "ok"}))
+	req.MaxRepeatedToolCalls = 1
+	if _, err := Run(context.Background(), req); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("MaxRepeatedToolCalls=1 应返回 ErrInvalidRequest，实际 %v", err)
 	}
 }

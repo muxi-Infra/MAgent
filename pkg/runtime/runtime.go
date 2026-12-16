@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -54,7 +55,6 @@ type compiledProfile struct {
 	model        *ai.Model
 	tools        []agent.Tool
 	skillIndex   string
-	skillMetas   []SkillMeta
 	approver     session.Approver
 	systemPrompt string
 }
@@ -100,18 +100,18 @@ func New(cfg Config) (*Runtime, error) {
 	}
 
 	for i := range all {
-		profile := all[i]
+		profile := cloneProfile(&all[i])
 		if strings.TrimSpace(profile.Name) == "" {
 			return nil, fmt.Errorf("%w: profile name is required", ErrInvalidConfig)
 		}
 		if _, exists := r.profiles[profile.Name]; exists {
 			return nil, fmt.Errorf("%w: %s", ErrDuplicateProfile, profile.Name)
 		}
-		cp, err := r.compileProfile(&profile)
+		cp, err := r.compileProfile(profile)
 		if err != nil {
 			return nil, err
 		}
-		r.profiles[profile.Name] = &profile
+		r.profiles[profile.Name] = profile
 		r.compiled[profile.Name] = cp
 		r.order = append(r.order, profile.Name)
 	}
@@ -133,6 +133,9 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 	}
 	if profile.MaxTurns < 0 || profile.MaxToolCalls < 0 {
 		return nil, fmt.Errorf("%w: negative limit for profile %q", ErrInvalidConfig, profile.Name)
+	}
+	if profile.MaxRepeatedToolCalls == 1 {
+		return nil, fmt.Errorf("%w: maxRepeatedToolCalls must not be 1 for profile %q", ErrInvalidConfig, profile.Name)
 	}
 	if profile.Compaction != nil && (profile.Compaction.ReserveTokens < 0 || profile.Compaction.KeepRecentTokens < 0) {
 		return nil, fmt.Errorf("%w: negative compaction token count", ErrInvalidConfig)
@@ -316,14 +319,50 @@ func cloneRawMap(in map[string]json.RawMessage) map[string]json.RawMessage {
 	return out
 }
 
+// cloneProfile 深拷贝 AgentProfile 的引用与指针字段，防止外部修改污染 Runtime 内部配置。
+func cloneProfile(p *AgentProfile) *AgentProfile {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Temperature != nil {
+		v := *p.Temperature
+		cp.Temperature = &v
+	}
+	cp.SamplingParams = cloneRawMap(p.SamplingParams)
+	cp.Tools = slices.Clone(p.Tools)
+	cp.Skills = slices.Clone(p.Skills)
+	if p.Approval != nil {
+		ap := *p.Approval
+		ap.Rules = maps.Clone(p.Approval.Rules)
+		cp.Approval = &ap
+	}
+	if p.Compaction != nil {
+		comp := *p.Compaction
+		cp.Compaction = &comp
+	}
+	if p.Retry != nil {
+		ret := *p.Retry
+		if p.Retry.MaxTransportRetries != nil {
+			v := *p.Retry.MaxTransportRetries
+			ret.MaxTransportRetries = &v
+		}
+		if p.Retry.MaxRunRetries != nil {
+			v := *p.Retry.MaxRunRetries
+			ret.MaxRunRetries = &v
+		}
+		cp.Retry = &ret
+	}
+	return &cp
+}
+
 // Profile 按名称查找已加载的 AgentProfile。
 func (r *Runtime) Profile(name string) (*AgentProfile, bool) {
 	p, ok := r.profiles[name]
 	if !ok {
 		return nil, false
 	}
-	cp := *p
-	return &cp, true
+	return cloneProfile(p), true
 }
 
 // Profiles 返回全部已加载的 AgentProfile。
@@ -331,8 +370,7 @@ func (r *Runtime) Profiles() []*AgentProfile {
 	out := make([]*AgentProfile, 0, len(r.order))
 	for _, name := range r.order {
 		if p, ok := r.profiles[name]; ok {
-			cp := *p
-			out = append(out, &cp)
+			out = append(out, cloneProfile(p))
 		}
 	}
 	return out

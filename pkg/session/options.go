@@ -123,6 +123,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	if opts.MaxRepeatedToolCalls == 0 {
 		opts.MaxRepeatedToolCalls = 5
 	}
+	if opts.MaxRepeatedToolCalls == 1 {
+		return Options{}, fmt.Errorf("%w: max repeated tool calls must not be 1", ErrInvalidOptions)
+	}
 	if opts.MaxTurns < 0 || opts.MaxToolCalls < 0 || opts.MaxParallel < 0 {
 		return Options{}, fmt.Errorf("%w: negative limit", ErrInvalidOptions)
 	}

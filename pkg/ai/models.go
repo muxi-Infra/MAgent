@@ -171,9 +171,10 @@ func (m *Models) ChatModels(providerID ProviderID) []*Model {
 	}
 
 	m.refreshMu.RLock()
+	defer m.refreshMu.RUnlock()
+
 	registered := m.registered[providerID]
 	extra := m.dynamic[providerID]
-	m.refreshMu.RUnlock()
 	if len(registered) == 0 && len(extra) == 0 {
 		return base
 	}

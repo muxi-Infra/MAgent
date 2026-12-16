@@ -50,7 +50,6 @@ func releasePath(absPath string) {
 
 // Options 配置 JSONL 持久化行为。零值采用安全默认：启用 Sync、不恢复截断尾部。
 type Options struct {
-	Sync                 bool // 默认 true：每次 Append/SetLeaf 后 f.Sync()
 	NoSync               bool // 显式禁用 Sync（吞吐优先场景）
 	RecoverTruncatedTail bool // 默认 false：Open 时遇到不完整末行截断恢复
 }
@@ -246,14 +245,27 @@ func recoverTruncatedTail(f *os.File) (bool, error) {
 	if last[0] == '\n' {
 		return false, nil
 	}
-	data := make([]byte, size)
-	if _, err := f.ReadAt(data, 0); err != nil {
-		return false, err
-	}
-	idx := bytes.LastIndexByte(data, '\n')
+	const chunkSize int64 = 64 * 1024
+	buf := make([]byte, min(size, chunkSize))
+	foundNewline := false
 	newSize := int64(0)
-	if idx >= 0 {
-		newSize = int64(idx + 1)
+	// 从文件末尾按固定块逆向扫描最后一个换行符，避免为大文件分配全量内存。
+	for pos := size; pos > 0; {
+		step := min(pos, chunkSize)
+		offset := pos - step
+		if _, err := f.ReadAt(buf[:step], offset); err != nil {
+			return false, err
+		}
+		if idx := bytes.LastIndexByte(buf[:step], '\n'); idx >= 0 {
+			newSize = offset + int64(idx+1)
+			foundNewline = true
+			break
+		}
+		pos = offset
+	}
+	// 连首行 Header 都不完整时不截断，保留损坏现场供上层诊断。
+	if !foundNewline {
+		return false, nil
 	}
 	if err := f.Truncate(newSize); err != nil {
 		return false, err

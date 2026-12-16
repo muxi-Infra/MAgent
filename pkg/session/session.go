@@ -3,6 +3,7 @@ package session
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -253,17 +254,19 @@ func (s *Session) transformQueuedInput(r *sessionRun, in Input) (agent.AgentMess
 }
 
 func (s *Session) poll(r *sessionRun, queue *[]Input) []agent.AgentMessage {
-	s.mu.Lock()
-	if s.settling != r || r.ctx.Err() != nil || len(*queue) == 0 {
-		s.mu.Unlock()
-		return nil
+	for {
+		s.mu.Lock()
+		if s.settling != r || r.ctx.Err() != nil || len(*queue) == 0 {
+			s.mu.Unlock()
+			return nil
+		}
+		in := s.dequeueLocked(queue)
+		if msg, ok := s.transformQueuedInput(r, in); ok {
+			return []agent.AgentMessage{msg}
+		}
+		// 扩展将排队消息转换成空输入时记录警告并继续尝试下一条，避免阻塞后续合法消息。
+		slog.Warn("session: dropped empty queued input after OnInput transform")
 	}
-	in := s.dequeueLocked(queue)
-	msg, ok := s.transformQueuedInput(r, in)
-	if !ok {
-		return nil
-	}
-	return []agent.AgentMessage{msg}
 }
 
 // dequeueLocked 移除队首后广播队列长度，queueChanged 负责释放锁。

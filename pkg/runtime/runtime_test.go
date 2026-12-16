@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/session"
@@ -89,7 +90,7 @@ func TestRuntimeCreateOpenSession(t *testing.T) {
 		Temperature:          &temp,
 		MaxTokens:            50,
 		MaxTurns:             4,
-		ToolTimeout:          3,
+		ToolTimeout:          3 * time.Second,
 		Approval:             nil,
 		SystemPrompt:         "sys",
 		MaxRepeatedToolCalls: -1,
@@ -140,5 +141,39 @@ func TestRuntimeCreateOpenSession(t *testing.T) {
 	defer func() { _ = s3.Close(context.Background()) }()
 	if overridden != 9 {
 		t.Fatalf("override 未执行: %d", overridden)
+	}
+}
+
+func TestRuntimeRejectsRepeatLimitOneAndClonesProfile(t *testing.T) {
+	models := runtimeTestModels()
+	if _, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{Name: "a", Provider: "stub", Model: "m1", MaxRepeatedToolCalls: 1},
+	}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("MaxRepeatedToolCalls=1 应返回 ErrInvalidConfig: %v", err)
+	}
+
+	temp := 0.5
+	rt, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{
+			Name:        "a",
+			Provider:    "stub",
+			Model:       "m1",
+			Temperature: &temp,
+			Approval:    &ApprovalPolicy{Default: ApprovalAllow, Rules: map[string]ApprovalAction{"t": ApprovalDeny}},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := rt.Profile("a")
+	if !ok {
+		t.Fatal("Profile 未找到")
+	}
+	*got.Temperature = 0.9
+	got.Approval.Rules["t"] = ApprovalAllow
+
+	again, _ := rt.Profile("a")
+	if *again.Temperature != 0.5 || again.Approval.Rules["t"] != ApprovalDeny {
+		t.Fatalf("修改返回值不应污染 Runtime 内部 Profile: temp=%v rules=%v", *again.Temperature, again.Approval.Rules)
 	}
 }

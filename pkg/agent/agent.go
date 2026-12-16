@@ -67,7 +67,7 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !valid {
+	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !valid || req.MaxRepeatedToolCalls == 1 {
 		return RunResult{}, ErrInvalidRequest
 	}
 	state := newRunState(ctx, req)

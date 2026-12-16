@@ -96,4 +96,18 @@ func TestOpenRecoversTruncatedTailOnlyWhenOptedIn(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("entries = %v err=%v", entries, err)
 	}
+
+	// 首行 Header 本身不完整时不应被截断成空文件，保留损坏现场
+	brokenHeader := filepath.Join(dir, "broken-header.jsonl")
+	rawBroken := `{"version":1,"id":"half`
+	if err := os.WriteFile(brokenHeader, []byte(rawBroken), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jsonl.OpenWithOptions(ctx, brokenHeader, jsonl.Options{RecoverTruncatedTail: true}); err == nil {
+		t.Fatal("首行损坏应打开失败")
+	}
+	content, err := os.ReadFile(brokenHeader)
+	if err != nil || string(content) != rawBroken {
+		t.Fatalf("首行损坏不应清空原文件: content=%q err=%v", string(content), err)
+	}
 }

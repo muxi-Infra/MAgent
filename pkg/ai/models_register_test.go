@@ -2,6 +2,7 @@ package ai
 
 import (
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -71,4 +72,32 @@ func TestModelsRegisterOverridesAndValidates(t *testing.T) {
 	if len(models.ChatModels("fake")) != 3 {
 		t.Fatal("校验失败不应写入注册表")
 	}
+}
+
+func TestModelsRegisterConcurrentReadWrite(t *testing.T) {
+	models := NewModels(ModelsOptions{})
+	if err := models.Register(&Model{BaseModel: BaseModel{Provider: "p", ID: "m1"}, ContextWindow: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(v int) {
+			defer wg.Done()
+			for j := range 50 {
+				_ = models.Register(&Model{
+					BaseModel:     BaseModel{Provider: "p", ID: "m1"},
+					ContextWindow: v*100 + j,
+				})
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_ = models.ChatModels("p")
+			}
+		}()
+	}
+	wg.Wait()
 }

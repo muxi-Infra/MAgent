@@ -2,28 +2,40 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
+	"time"
 
+	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 )
 
 // AgentProfile 描述声明式的 Agent 配置，用于装配 session.Options。
 type AgentProfile struct {
-	Name             string                    `yaml:"name"`
-	Description      string                    `yaml:"description"`
-	Provider         ai.ProviderID             `yaml:"provider"`
-	Model            ai.ModelID                `yaml:"model"`
-	ThinkingLevel    ai.ThinkingLevel          `yaml:"thinkingLevel"`
-	Tools            []string                  `yaml:"tools"`
-	Skills           []string                  `yaml:"skills"`
-	Approval         ApprovalPolicy            `yaml:"approval"`
-	Compaction       *session.CompactionPolicy `yaml:"compaction"`
-	Retry            *session.RetryPolicy      `yaml:"retry"`
-	SystemPrompt     string                    `yaml:"systemPrompt"`
-	SystemPromptFile string                    `yaml:"systemPromptFile"`
+	Name                 string                     `yaml:"name"`
+	Description          string                     `yaml:"description"`
+	Provider             ai.ProviderID              `yaml:"provider"`
+	Model                ai.ModelID                 `yaml:"model"`
+	ThinkingLevel        ai.ThinkingLevel           `yaml:"thinkingLevel"`
+	Temperature          *float64                   `yaml:"temperature"`
+	MaxTokens            int                        `yaml:"maxTokens"`
+	CacheRetention       ai.CacheRetention          `yaml:"cacheRetention"`
+	SamplingParams       map[string]json.RawMessage `yaml:"samplingParams"`
+	Tools                []string                   `yaml:"tools"`
+	Skills               []string                   `yaml:"skills"`
+	Approval             *ApprovalPolicy            `yaml:"approval"`
+	Compaction           *session.CompactionPolicy  `yaml:"compaction"`
+	Retry                *session.RetryPolicy       `yaml:"retry"`
+	ToolExecution        agent.ToolExecutionMode    `yaml:"toolExecution"`
+	MaxTurns             int                        `yaml:"maxTurns"`
+	MaxToolCalls         int                        `yaml:"maxToolCalls"`
+	MaxRepeatedToolCalls int                        `yaml:"maxRepeatedToolCalls"`
+	ToolTimeout          time.Duration              `yaml:"toolTimeout"`
+	SystemPrompt         string                     `yaml:"systemPrompt"`
+	SystemPromptFile     string                     `yaml:"systemPromptFile"`
 }
 
 // ApprovalAction 定义工具调用审批策略动作。

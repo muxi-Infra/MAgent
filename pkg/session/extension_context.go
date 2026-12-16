@@ -80,19 +80,54 @@ func (s *Session) startCompactLocked(opts CompactOptions) {
 	}()
 }
 
-// Options 尚未提供宿主交互入口，缺少确认能力时不得默认授权。
-func (extensionContext) Select(context.Context, string, []string) (int, error) {
-	return -1, ErrNotImplemented
+func (ec extensionContext) host() Host {
+	if ec.s == nil {
+		return nil
+	}
+	return ec.s.opts.Host
 }
 
-func (extensionContext) Confirm(context.Context, string, string) (bool, error) {
-	return false, ErrNotImplemented
+// Select 委托宿主完成交互；未配置宿主时返回 ErrNotImplemented。
+func (ec extensionContext) Select(ctx context.Context, title string, options []string) (int, error) {
+	host := ec.host()
+	if host == nil {
+		return -1, ErrNotImplemented
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	return host.Select(ctx, title, options)
 }
 
-func (extensionContext) PromptInput(context.Context, string, string) (string, error) {
-	return "", ErrNotImplemented
+// Confirm 委托宿主完成确认；未配置宿主时 fail-closed 并由调用方处理 ErrNotImplemented。
+func (ec extensionContext) Confirm(ctx context.Context, title, message string) (bool, error) {
+	host := ec.host()
+	if host == nil {
+		return false, ErrNotImplemented
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return host.Confirm(ctx, title, message)
 }
 
-func (extensionContext) Notify(level, message string) {
+// PromptInput 委托宿主采集文本输入。
+func (ec extensionContext) PromptInput(ctx context.Context, title, placeholder string) (string, error) {
+	host := ec.host()
+	if host == nil {
+		return "", ErrNotImplemented
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return host.PromptInput(ctx, title, placeholder)
+}
+
+// Notify 优先交给宿主展示，未配置宿主时退回结构化日志。
+func (ec extensionContext) Notify(level, message string) {
+	if host := ec.host(); host != nil {
+		host.Notify(level, message)
+		return
+	}
 	slog.Info("session: extension notification", "level", level, "message", message)
 }

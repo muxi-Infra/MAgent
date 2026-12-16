@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
@@ -49,23 +48,47 @@ func releasePath(absPath string) {
 	delete(activePaths, absPath)
 }
 
+// Options 配置 JSONL 持久化行为。零值采用安全默认：启用 Sync、不恢复截断尾部。
+type Options struct {
+	NoSync               bool // 显式禁用 Sync（吞吐优先场景）
+	RecoverTruncatedTail bool // 默认 false：Open 时遇到不完整末行截断恢复
+}
+
+func (o Options) syncEnabled() bool {
+	return !o.NoSync
+}
+
 // Store 是基于 append-only JSONL 文件的 store.Store 实现。
 type Store struct {
-	mu       sync.RWMutex
-	absPath  string
-	file     *os.File
-	header   store.SessionHeader
-	entries  []store.Entry
-	byID     map[store.EntryID]int
-	children map[store.EntryID][]store.EntryID
-	leafID   store.EntryID
-	hasLeaf  bool
-	closed   bool
+	mu            sync.RWMutex
+	absPath       string
+	file          *os.File
+	header        store.SessionHeader
+	entries       []store.Entry
+	byID          map[store.EntryID]int
+	children      map[store.EntryID][]store.EntryID
+	leafID        store.EntryID
+	hasLeaf       bool
+	closed        bool
+	syncEnabled   bool
+	recoveredTail bool
+}
+
+// RecoveredTail 报告 Open 时是否发生过尾部半行截断恢复。
+func (s *Store) RecoveredTail() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.recoveredTail
 }
 
 // Create 创建新的 JSONL 会话文件并写入首行 SessionHeader。
 // 若目标文件已存在，则返回错误；若版本不受支持，返回 store.ErrUnsupportedVersion。
 func Create(ctx context.Context, path string, header store.SessionHeader) (*Store, error) {
+	return CreateWithOptions(ctx, path, header, Options{})
+}
+
+// CreateWithOptions 创建新的 JSONL 会话文件，支持配置写入同步策略。
+func CreateWithOptions(ctx context.Context, path string, header store.SessionHeader, opts Options) (*Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -119,20 +142,32 @@ func Create(ctx context.Context, path string, header store.SessionHeader) (*Stor
 		_ = unlockFile(f)
 		return nil, err
 	}
+	if opts.syncEnabled() {
+		if err := f.Sync(); err != nil {
+			_ = unlockFile(f)
+			return nil, err
+		}
+	}
 
 	cleanupFile = false
 	cleanupPath = false
 	return &Store{
-		absPath:  absPath,
-		file:     f,
-		header:   header,
-		byID:     make(map[store.EntryID]int),
-		children: make(map[store.EntryID][]store.EntryID),
+		absPath:     absPath,
+		file:        f,
+		header:      header,
+		byID:        make(map[store.EntryID]int),
+		children:    make(map[store.EntryID][]store.EntryID),
+		syncEnabled: opts.syncEnabled(),
 	}, nil
 }
 
 // Open 打开已存在的 JSONL 会话文件，校验文件锁、版本与全部历史记录并构建内存索引。
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenWithOptions(ctx, path, Options{})
+}
+
+// OpenWithOptions 打开已存在的 JSONL 会话文件，支持配置尾部半行恢复。
+func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -168,12 +203,21 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 
 	s := &Store{
-		absPath:  absPath,
-		file:     f,
-		byID:     make(map[store.EntryID]int),
-		children: make(map[store.EntryID][]store.EntryID),
+		absPath:     absPath,
+		file:        f,
+		byID:        make(map[store.EntryID]int),
+		children:    make(map[store.EntryID][]store.EntryID),
+		syncEnabled: opts.syncEnabled(),
 	}
 
+	if opts.RecoverTruncatedTail {
+		recovered, err := recoverTruncatedTail(f)
+		if err != nil {
+			_ = unlockFile(f)
+			return nil, err
+		}
+		s.recoveredTail = recovered
+	}
 	if err := s.load(ctx); err != nil {
 		_ = unlockFile(f)
 		return nil, err
@@ -184,19 +228,73 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return s, nil
 }
 
-func lockFile(f *os.File) error {
-	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+// recoverTruncatedTail 在文件末字节不是换行时截断到最后一个完整换行。
+func recoverTruncatedTail(f *os.File) (bool, error) {
+	info, err := f.Stat()
 	if err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return store.ErrLocked
-		}
-		return err
+		return false, err
 	}
-	return nil
+	size := info.Size()
+	if size == 0 {
+		return false, nil
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, size-1); err != nil {
+		return false, err
+	}
+	if last[0] == '\n' {
+		return false, nil
+	}
+	const chunkSize int64 = 64 * 1024
+	buf := make([]byte, min(size, chunkSize))
+	foundNewline := false
+	newSize := int64(0)
+	// 从文件末尾按固定块逆向扫描最后一个换行符，避免为大文件分配全量内存。
+	for pos := size; pos > 0; {
+		step := min(pos, chunkSize)
+		offset := pos - step
+		if _, err := f.ReadAt(buf[:step], offset); err != nil {
+			return false, err
+		}
+		if idx := bytes.LastIndexByte(buf[:step], '\n'); idx >= 0 {
+			newSize = offset + int64(idx+1)
+			foundNewline = true
+			break
+		}
+		pos = offset
+	}
+	// 连首行 Header 都不完整时不截断，保留损坏现场供上层诊断。
+	if !foundNewline {
+		return false, nil
+	}
+	if err := f.Truncate(newSize); err != nil {
+		return false, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func unlockFile(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+func appendRecord(f *os.File, data []byte, syncEnabled bool) error {
+	offset, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	line := append(append([]byte(nil), data...), '\n')
+	if _, err := f.Write(line); err != nil {
+		_ = f.Truncate(offset)
+		_, _ = f.Seek(0, io.SeekEnd)
+		return err
+	}
+	if syncEnabled {
+		if err := f.Sync(); err != nil {
+			_ = f.Truncate(offset)
+			_, _ = f.Seek(0, io.SeekEnd)
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) load(ctx context.Context) error {
@@ -368,7 +466,7 @@ func (s *Store) Append(ctx context.Context, entry store.Entry) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.file.Write(append(data, '\n')); err != nil {
+	if err := appendRecord(s.file, data, s.syncEnabled); err != nil {
 		return err
 	}
 
@@ -456,7 +554,7 @@ func (s *Store) SetLeaf(ctx context.Context, id store.EntryID) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.file.Write(append(data, '\n')); err != nil {
+	if err := appendRecord(s.file, data, s.syncEnabled); err != nil {
 		return err
 	}
 

@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -42,6 +43,13 @@ type RunRequest struct {
 	StreamDefaults StreamDefaults
 	GetAPIKey      func(ctx context.Context, provider ai.ProviderID) (string, error)
 
+	// 循环与资源护栏（<=0 表示不启用对应限制；ToolTimeout 由 Session 归一化默认 60s）
+	MaxTurns             int
+	MaxToolCalls         int
+	MaxParallel          int
+	MaxRepeatedToolCalls int
+	ToolTimeout          time.Duration
+
 	// batchRunner 供包内测试替换批次执行实现，零值使用顺序占位实现。
 	batchRunner toolBatchFunc
 }
@@ -59,7 +67,7 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err != nil {
 		return RunResult{}, err
 	}
-	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !valid {
+	if req.Model == nil || req.StreamFn == nil || req.ConvertToLlm == nil || !valid || req.MaxRepeatedToolCalls == 1 {
 		return RunResult{}, ErrInvalidRequest
 	}
 	state := newRunState(ctx, req)

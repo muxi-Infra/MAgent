@@ -58,7 +58,19 @@ func (s *Session) branchState(leaf store.EntryID) (branchState, error) {
 	if err != nil {
 		return state, err
 	}
-	if history.ModelID != "" {
+	var modelChange *store.ModelChangeEntry
+	for _, e := range activeEntries(s.entries, leaf) {
+		if entry, ok := e.(*store.ModelChangeEntry); ok {
+			modelChange = entry
+		}
+	}
+	if modelChange != nil {
+		model, err := s.resolveModelChange(modelChange)
+		if err != nil {
+			return state, err
+		}
+		state.model = cloneModel(model)
+	} else if history.ModelID != "" {
 		model, _ := s.opts.Models.ChatModel(history.Provider, history.ModelID)
 		state.model = cloneModel(model)
 	}
@@ -85,6 +97,23 @@ func (s *Session) applyBranch(state branchState) {
 	s.hasCommittedAssistant = state.committed
 	s.uncommitted = nil
 	s.systemPrompt, s.state.ErrorMessage = "", ""
+}
+
+// resolveModelChange 依次尝试模型目录、持久化快照与初始模型，全部缺失时显式失败。
+func (s *Session) resolveModelChange(entry *store.ModelChangeEntry) (*ai.Model, error) {
+	if entry == nil {
+		return nil, ErrModelUnavailable
+	}
+	if model, ok := s.opts.Models.ChatModel(entry.Provider, entry.ModelID); ok && model != nil {
+		return model, nil
+	}
+	if entry.Snapshot != nil {
+		return entry.Snapshot, nil
+	}
+	if s.opts.Model != nil && s.opts.Model.Provider == entry.Provider && s.opts.Model.ID == entry.ModelID {
+		return s.opts.Model, nil
+	}
+	return nil, fmt.Errorf("%w: %s/%s", ErrModelUnavailable, entry.Provider, entry.ModelID)
 }
 
 // transcriptAt 使用会话自己的角色表重放，不把业务消息注册到全局。
@@ -298,6 +327,7 @@ func cloneEntry(entry store.Entry) store.Entry {
 		return &v
 	case *store.ModelChangeEntry:
 		v := *e
+		v.Snapshot = cloneModel(e.Snapshot)
 		return &v
 	case *store.SessionInfoEntry:
 		v := *e
@@ -353,7 +383,7 @@ func (s *Session) firstChanges(history transcript.Result) []store.Entry {
 	}
 	var changes []store.Entry
 	if s.model.ID != id || s.model.Provider != provider {
-		changes = append(changes, &store.ModelChangeEntry{Provider: s.model.Provider, ModelID: s.model.ID})
+		changes = append(changes, &store.ModelChangeEntry{Provider: s.model.Provider, ModelID: s.model.ID, Snapshot: cloneModel(s.model)})
 	}
 	if s.thinkingLevel != level {
 		changes = append(changes, &store.ThinkingLevelChangeEntry{Level: s.thinkingLevel})

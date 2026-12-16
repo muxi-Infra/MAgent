@@ -26,23 +26,35 @@ type toolBatchResult struct {
 	AllTerminated bool
 }
 
-// runToolBatch 按执行模式调度批内工具调用，并在收尾阶段按原序派发 ToolResultMessage 生命周期事件。
+// batchConfig 封装批执行所需的全部配置，供主循环透传并发度与工具超时。
+type batchConfig struct {
+	Tools          []Tool
+	Mode           ToolExecutionMode
+	MaxParallel    int
+	ToolTimeout    time.Duration
+	BeforeToolCall func(context.Context, ToolCall) (ToolCallDecision, error)
+	AfterToolCall  func(context.Context, ToolCall, ToolResult) (ToolResult, error)
+	Emit           func(AgentEvent) error
+}
+
+// runToolBatch 保留原有签名，兼容包内测试与旧调用。
 func runToolBatch(ctx context.Context, tools []Tool, calls []ai.ToolCall, mode ToolExecutionMode,
 	before func(context.Context, ToolCall) (ToolCallDecision, error),
 	after func(context.Context, ToolCall, ToolResult) (ToolResult, error),
 	emit func(AgentEvent) error) ([]toolOutcome, error) {
-	exec := newToolExecutor(toolExecutorConfig{
-		Tools:          tools,
-		Mode:           mode,
-		BeforeToolCall: before,
-		AfterToolCall:  after,
-		Emit:           emit,
+	return runToolBatchConfig(ctx, calls, batchConfig{
+		Tools: tools, Mode: mode, BeforeToolCall: before, AfterToolCall: after, Emit: emit,
 	})
+}
+
+// runToolBatchConfig 按执行模式调度批内工具调用，并在收尾阶段按原序派发 ToolResultMessage 生命周期事件。
+func runToolBatchConfig(ctx context.Context, calls []ai.ToolCall, cfg batchConfig) ([]toolOutcome, error) {
+	exec := newToolExecutor(toolExecutorConfig(cfg))
 	batch, err := exec.executeBatch(ctx, calls)
 	if err != nil {
 		return nil, err
 	}
-	if err := emitToolMessages(batch.Items, emit); err != nil {
+	if err := emitToolMessages(batch.Items, cfg.Emit); err != nil {
 		return nil, err
 	}
 	return batch.Items, nil

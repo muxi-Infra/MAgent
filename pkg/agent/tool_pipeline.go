@@ -15,7 +15,8 @@ import (
 type toolExecutorConfig struct {
 	Tools          []Tool
 	Mode           ToolExecutionMode
-	MaxParallel    int // 单批工具并发度上限，<=0 表示不限（供 Stage 05 批调度使用）
+	MaxParallel    int           // 单批工具并发度上限，<=0 表示不限
+	ToolTimeout    time.Duration // 单次 Tool.Execute 超时，<=0 表示不限
 	BeforeToolCall func(ctx context.Context, call ToolCall) (ToolCallDecision, error)
 	AfterToolCall  func(ctx context.Context, call ToolCall, result ToolResult) (ToolResult, error)
 	Emit           func(AgentEvent) error
@@ -28,6 +29,7 @@ type toolExecutor struct {
 	validator      *schemaValidator
 	mode           ToolExecutionMode
 	maxParallel    int
+	toolTimeout    time.Duration
 	beforeToolCall func(ctx context.Context, call ToolCall) (ToolCallDecision, error)
 	afterToolCall  func(ctx context.Context, call ToolCall, result ToolResult) (ToolResult, error)
 	emitFn         func(AgentEvent) error
@@ -70,6 +72,7 @@ func newToolExecutor(cfg toolExecutorConfig) *toolExecutor {
 		validator:      newSchemaValidator(),
 		mode:           mode,
 		maxParallel:    cfg.MaxParallel,
+		toolTimeout:    cfg.ToolTimeout,
 		beforeToolCall: cfg.BeforeToolCall,
 		afterToolCall:  cfg.AfterToolCall,
 		emitFn:         cfg.Emit,
@@ -153,7 +156,7 @@ func (e *toolExecutor) prepareToolCall(ctx context.Context, raw ai.ToolCall) pre
 	return preparedToolCall{rawCall: raw, tool: tool, call: toolCall}
 }
 
-// executePrepared 执行五步管道的 Tool.Execute 阶段，并守住 onUpdate 关门、调用协程派发与 panic recover 边界。
+// executePrepared 执行五步管道的 Tool.Execute 阶段，并守住超时、onUpdate 关门、调用协程派发与 panic recover 边界。
 func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) (ToolResult, time.Duration, error) {
 	if p.errResult != nil {
 		return *p.errResult, 0, nil
@@ -163,18 +166,22 @@ func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) 
 	defer cancel()
 	updates := make(chan PartialResult)
 	finished := make(chan struct{})
-	res := ToolResult{}
+	done := make(chan ToolResult, 1)
 	go func() {
 		defer close(finished)
+		res := ToolResult{}
 		defer func() {
 			if r := recover(); r != nil {
 				res = ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: panicCause(r).Error()}}}
 			}
+			done <- res
 		}()
 		var err error
 		res, err = p.tool.Execute(execCtx, p.call, func(pr PartialResult) {
 			select {
 			case <-finished:
+				return
+			case <-execCtx.Done():
 				return
 			default:
 			}
@@ -193,6 +200,14 @@ func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) 
 			}
 		}
 	}()
+
+	var timer <-chan time.Time
+	if e.toolTimeout > 0 {
+		t := time.NewTimer(e.toolTimeout)
+		defer t.Stop()
+		timer = t.C
+	}
+
 	for {
 		select {
 		case partial := <-updates:
@@ -202,8 +217,21 @@ func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) 
 				<-finished
 				return ToolResult{}, time.Since(start), err
 			}
+		case r := <-done:
+			return r, time.Since(start), nil
+		case <-timer:
+			cancel()
+			return ToolResult{
+				IsError: true,
+				Content: []ai.Content{ai.TextContent{Text: fmt.Sprintf("tool %q timed out after %s", p.rawCall.Name, e.toolTimeout)}},
+			}, time.Since(start), nil
 		case <-finished:
-			return res, time.Since(start), nil
+			select {
+			case r := <-done:
+				return r, time.Since(start), nil
+			default:
+				return ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: fmt.Sprintf("tool %q finished without result", p.rawCall.Name)}}}, time.Since(start), nil
+			}
 		}
 	}
 }

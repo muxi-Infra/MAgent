@@ -139,11 +139,12 @@ type CustomMessageEntry struct {
 	Details    json.RawMessage `json:"details,omitempty"`
 }
 
-// ModelChangeEntry 记录会话运行期间的模型切换事件。
+// ModelChangeEntry 记录会话运行期间的模型切换事件，Snapshot 提供恢复时的模型配置兜底。
 type ModelChangeEntry struct {
 	BaseEntry
 	Provider ai.ProviderID `json:"provider"`
 	ModelID  ai.ModelID    `json:"modelId"`
+	Snapshot *ai.Model     `json:"snapshot,omitempty"`
 }
 
 // ThinkingLevelChangeEntry 记录会话运行期间的推理深度切换事件。

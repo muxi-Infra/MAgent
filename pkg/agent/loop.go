@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -20,6 +22,10 @@ type runState struct {
 	steering runQueue
 	followUp runQueue
 	eventTracker
+
+	toolCalls         int
+	lastToolSignature string
+	repeatCount       int
 }
 
 // runQueue 在检查点向调用方拉取消息；one-at-a-time 下回调多返回的消息留到后续检查点逐条交付。
@@ -146,6 +152,9 @@ func (s *runState) loop() error {
 	for ; ; s.index++ {
 		if err := s.canceled(); err != nil {
 			return err
+		}
+		if s.req.MaxTurns > 0 && s.index >= s.req.MaxTurns {
+			return &RunError{Kind: RunErrorLimit, Message: "max turns exceeded"}
 		}
 		turn, err := s.runTurn()
 		if err != nil {
@@ -304,6 +313,29 @@ func toolCalls(msg *ai.AssistantMessage) []ai.ToolCall {
 	return calls
 }
 
+func toolCallSignature(call ai.ToolCall) string {
+	args := canonicalJSON(call.Arguments)
+	return call.Name + "\x00" + string(args)
+}
+
+func canonicalJSON(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return trimmed
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return out
+}
+
 func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error) {
 	calls := toolCalls(msg)
 	truncated := len(calls) > 0 && msg.StopReason == ai.StopReasonLength
@@ -314,17 +346,45 @@ func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error
 	if len(calls) == 0 {
 		return nil, false, nil
 	}
+	if s.req.MaxToolCalls > 0 && s.toolCalls+len(calls) > s.req.MaxToolCalls {
+		return nil, false, &RunError{Kind: RunErrorLimit, Message: "max tool calls exceeded"}
+	}
+	if !truncated && s.req.MaxRepeatedToolCalls > 0 {
+		last, count := s.lastToolSignature, s.repeatCount
+		for _, call := range calls {
+			sig := toolCallSignature(call)
+			if sig == last {
+				count++
+			} else {
+				last, count = sig, 1
+			}
+			if count >= s.req.MaxRepeatedToolCalls {
+				// 预检失败不落地本次计数，避免影响后续独立调用。
+				return nil, false, &RunError{Kind: RunErrorLimit, Message: "repeated identical tool call detected"}
+			}
+		}
+		s.lastToolSignature, s.repeatCount = last, count
+	}
+	if !truncated {
+		s.toolCalls += len(calls)
+	}
 	var outcomes []toolOutcome
 	var err error
 	if truncated {
 		outcomes, err = truncatedToolBatch(calls, s.emit)
 	} else {
 		run := s.req.batchRunner
-		if run == nil {
-			run = runToolBatch
+		if run != nil {
+			outcomes, err = run(s.ctx, s.current.Tools, calls, s.req.ToolExecution,
+				s.req.BeforeToolCall, s.req.AfterToolCall, s.emit)
+		} else {
+			outcomes, err = runToolBatchConfig(s.ctx, calls, batchConfig{
+				Tools: s.current.Tools, Mode: s.req.ToolExecution,
+				MaxParallel: s.req.MaxParallel, ToolTimeout: s.req.ToolTimeout,
+				BeforeToolCall: s.req.BeforeToolCall, AfterToolCall: s.req.AfterToolCall,
+				Emit: s.emit,
+			})
 		}
-		outcomes, err = run(s.ctx, s.current.Tools, calls, s.req.ToolExecution,
-			s.req.BeforeToolCall, s.req.AfterToolCall, s.emit)
 	}
 	if err != nil {
 		return nil, false, err

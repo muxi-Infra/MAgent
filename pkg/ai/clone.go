@@ -2,6 +2,7 @@ package ai
 
 import (
 	"bytes"
+	"encoding/json"
 	"slices"
 )
 
@@ -29,6 +30,40 @@ func CloneMessage(message Message) Message {
 		}
 	}
 	return message
+}
+
+// CloneModel 深拷贝模型配置，隔离 headers/input/cost/thinking map/sampling params。
+func CloneModel(m *Model) *Model {
+	if m == nil {
+		return nil
+	}
+	v := *m
+	if m.Headers != nil {
+		v.Headers = make(map[string]string, len(m.Headers))
+		for k, val := range m.Headers {
+			v.Headers[k] = val
+		}
+	}
+	v.Input = slices.Clone(m.Input)
+	v.Cost.Tiers = slices.Clone(m.Cost.Tiers)
+	if m.ThinkingLevelMap != nil {
+		v.ThinkingLevelMap = make(map[ThinkingLevel]*string, len(m.ThinkingLevelMap))
+		for k, p := range m.ThinkingLevelMap {
+			if p == nil {
+				v.ThinkingLevelMap[k] = nil
+				continue
+			}
+			lv := *p
+			v.ThinkingLevelMap[k] = &lv
+		}
+	}
+	if m.SamplingParams != nil {
+		v.SamplingParams = make(map[string]json.RawMessage, len(m.SamplingParams))
+		for k, raw := range m.SamplingParams {
+			v.SamplingParams[k] = bytes.Clone(raw)
+		}
+	}
+	return &v
 }
 
 // CloneContents 复制内容块列表，保留各块原有的值或指针形式。

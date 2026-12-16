@@ -231,16 +231,9 @@ func TestOpenUnavailableModel(t *testing.T) {
 	if err := opts.Store.Append(ctx, &store.ModelChangeEntry{BaseEntry: store.BaseEntry{ID: "model"}, ModelID: "missing"}); err != nil {
 		t.Fatal(err)
 	}
-	s := openSession(t, opts)
-	if s.State().Model != nil {
-		t.Fatal("不能静默切回初始模型")
-	}
-	if _, err := s.Prompt(ctx, Input{Text: "hello"}); err != nil {
-		t.Fatal(err)
-	}
-	var runErr *RunError
-	if err := s.WaitForIdle(ctx); !errors.As(err, &runErr) || runErr.Kind != RunErrorModel {
-		t.Fatal(err)
+	s, err := Open(ctx, opts)
+	if !errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("期望 ErrModelUnavailable, 实际 s=%v err=%v", s, err)
 	}
 }
 

@@ -1,9 +1,14 @@
 package session
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -41,6 +46,32 @@ type Options struct {
 	Extensions          []Extension
 	Approver            Approver
 	MessageRoles        []MessageRole
+
+	// 模型调用默认参数与凭证
+	StreamDefaults agent.StreamDefaults
+	GetAPIKey      func(ctx context.Context, provider ai.ProviderID) (string, error)
+	ProviderEnv    map[string]string
+
+	// 执行与限额配置
+	ToolExecution        agent.ToolExecutionMode
+	SteeringMode         agent.QueueMode
+	FollowUpMode         agent.QueueMode
+	MaxTurns             int
+	MaxToolCalls         int
+	MaxParallel          int
+	MaxRepeatedToolCalls int
+	ToolTimeout          time.Duration
+
+	// 宿主交互
+	Host Host
+}
+
+// Host 抽象扩展交互与审批提示所需的宿主能力。
+type Host interface {
+	Select(ctx context.Context, title string, options []string) (int, error)
+	Confirm(ctx context.Context, title, message string) (bool, error)
+	PromptInput(ctx context.Context, title, placeholder string) (string, error)
+	Notify(level, message string)
 }
 
 // normalizeOptions 在配置副本上填充默认值，保留调用方显式设置的零次重试。
@@ -71,6 +102,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	opts.Compaction = &policy
 
 	transport, runs := 2, 1
+	if opts.StreamDefaults.MaxTransportRetries != nil {
+		transport = *opts.StreamDefaults.MaxTransportRetries
+	}
 	if opts.Retry != nil {
 		if opts.Retry.MaxTransportRetries != nil {
 			transport = *opts.Retry.MaxTransportRetries
@@ -83,9 +117,66 @@ func normalizeOptions(opts Options) (Options, error) {
 		return Options{}, fmt.Errorf("%w: negative retry count", ErrInvalidOptions)
 	}
 	opts.Retry = &RetryPolicy{MaxTransportRetries: &transport, MaxRunRetries: &runs}
+	if opts.ToolTimeout == 0 {
+		opts.ToolTimeout = 60 * time.Second
+	}
+	if opts.MaxRepeatedToolCalls == 0 {
+		opts.MaxRepeatedToolCalls = 5
+	}
+	if opts.MaxRepeatedToolCalls == 1 {
+		return Options{}, fmt.Errorf("%w: max repeated tool calls must not be 1", ErrInvalidOptions)
+	}
+	if opts.MaxTurns < 0 || opts.MaxToolCalls < 0 || opts.MaxParallel < 0 {
+		return Options{}, fmt.Errorf("%w: negative limit", ErrInvalidOptions)
+	}
+	switch opts.ToolExecution {
+	case "", agent.ExecParallel, agent.ExecSequential:
+	default:
+		return Options{}, fmt.Errorf("%w: invalid tool execution mode %q", ErrInvalidOptions, opts.ToolExecution)
+	}
+	switch opts.SteeringMode {
+	case "", agent.QueueAll, agent.QueueOneAtATime:
+	default:
+		return Options{}, fmt.Errorf("%w: invalid steering mode %q", ErrInvalidOptions, opts.SteeringMode)
+	}
+	switch opts.FollowUpMode {
+	case "", agent.QueueAll, agent.QueueOneAtATime:
+	default:
+		return Options{}, fmt.Errorf("%w: invalid follow-up mode %q", ErrInvalidOptions, opts.FollowUpMode)
+	}
+	opts.StreamDefaults = cloneStreamDefaults(opts.StreamDefaults)
+	opts.ProviderEnv = maps.Clone(opts.ProviderEnv)
 	opts.Model = cloneModel(opts.Model)
 	opts.Tools = slices.Clone(opts.Tools)
 	return opts, nil
+}
+
+func cloneStreamDefaults(in agent.StreamDefaults) agent.StreamDefaults {
+	out := in
+	if in.Temperature != nil {
+		v := *in.Temperature
+		out.Temperature = &v
+	}
+	if in.MaxTransportRetries != nil {
+		v := *in.MaxTransportRetries
+		out.MaxTransportRetries = &v
+	}
+	out.ThinkingBudgets = maps.Clone(in.ThinkingBudgets)
+	if in.SamplingParams != nil {
+		out.SamplingParams = make(map[string]json.RawMessage, len(in.SamplingParams))
+		for k, raw := range in.SamplingParams {
+			out.SamplingParams[k] = bytes.Clone(raw)
+		}
+	}
+	return out
+}
+
+// normalizedRepeatLimit 把 Session 层语义映射为 Agent 层参数：<=0 禁用，其余原样。
+func normalizedRepeatLimit(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	return v
 }
 
 // CompactionPolicy 配置自动上下文压缩的开关、阈值与额外提示指令。
@@ -147,6 +238,7 @@ var (
 	ErrLocked             = store.ErrLocked
 	ErrUnsupportedVersion = store.ErrUnsupportedVersion
 	ErrNotImplemented     = errors.New("session: not implemented")
+	ErrModelUnavailable   = errors.New("session: model unavailable")
 )
 
 // CorruptSessionError 表示持久化会话文件中存在损坏记录。
@@ -162,4 +254,7 @@ const (
 	RunErrorSystemPrompt RunErrorKind = "system_prompt"
 	RunErrorStorage      RunErrorKind = "storage"
 	RunErrorCompaction   RunErrorKind = "compaction"
+	RunErrorLimit        RunErrorKind = agent.RunErrorLimit
+	RunErrorAuth         RunErrorKind = agent.RunErrorAuth
+	RunErrorQueue        RunErrorKind = agent.RunErrorQueue
 )

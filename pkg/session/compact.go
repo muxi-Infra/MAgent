@@ -137,7 +137,20 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 		c.events.Emit(ctx, CompactionEnd{Reason: reason, Error: err.Error()})
 		return result, err
 	}
-	if auto && !compaction.ShouldCompact(h.tokens, model.ContextWindow, policy.ReserveTokens) {
+	// CompactionNextTurn 且未进入 L2 摘要时，事件留给 prepareNextTurn 统一发射；
+	// 若确定进入 L2 摘要，则在 CompactionStart 前发射本次摘要前裁剪事件。
+	prunedMsgs, prunedStats := pruneContext(h.messages, model, policy.ReserveTokens, c.opts.Context)
+	hasPruned := prunedStats.PrunedToolResults > 0 || prunedStats.PrunedToolCalls > 0
+	effectiveTokens := h.tokens
+	if hasPruned {
+		if saved := prunedStats.TokensBefore - prunedStats.TokensAfter; saved > 0 {
+			effectiveTokens = max(h.tokens-saved, 0)
+		}
+	}
+	if auto && !compaction.ShouldCompact(effectiveTokens, model.ContextWindow, policy.ReserveTokens) {
+		if reason != CompactionNextTurn && hasPruned {
+			c.events.Emit(ctx, prunedStats)
+		}
 		return result, nil
 	}
 	cut, split := h.cut(policy.KeepRecentTokens)
@@ -146,12 +159,18 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 		cut, split = h.cut(1)
 	}
 	if cut <= 0 && auto {
+		if reason != CompactionNextTurn && hasPruned {
+			c.events.Emit(ctx, prunedStats)
+		}
 		return result, nil
 	}
-	result.TokensBefore = h.tokens
-	c.events.Emit(ctx, CompactionStart{Reason: reason, TokensBefore: h.tokens})
+	if hasPruned {
+		c.events.Emit(ctx, prunedStats)
+	}
+	result.TokensBefore = effectiveTokens
+	c.events.Emit(ctx, CompactionStart{Reason: reason, TokensBefore: effectiveTokens})
 	defer func() {
-		end := CompactionEnd{Reason: reason, TokensBefore: h.tokens, TokensAfter: result.TokensAfter}
+		end := CompactionEnd{Reason: reason, TokensBefore: effectiveTokens, TokensAfter: result.TokensAfter}
 		if err != nil {
 			end.Error = err.Error()
 		}
@@ -163,8 +182,8 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	input := compaction.SummaryInput{Previous: h.previous, TokensBefore: h.tokens, CustomInstructions: instructions}
-	main := h.messages[:cut]
+	input := compaction.SummaryInput{Previous: h.previous, TokensBefore: effectiveTokens, CustomInstructions: instructions}
+	main := prunedMsgs[:cut]
 	var prefix []agent.AgentMessage
 	if split {
 		for i := cut - 1; i >= 0; i-- {
@@ -193,7 +212,7 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 		return result, err
 	}
 	result.EntryID, result.Summary, result.FirstKeptEntryID = entry.ID, entry.Summary, entry.FirstKeptEntryID
-	result.TokensAfter = compaction.EstimateContextTokens(h.messages[cut:]) + ai.EstimateTokens([]ai.Message{ai.NewUserText(summary.Text)})
+	result.TokensAfter = compaction.EstimateContextTokens(prunedMsgs[cut:]) + ai.EstimateTokens([]ai.Message{ai.NewUserText(summary.Text)})
 	result.Usage, result.Details = summary.Usage.Clone(), summary.Details
 	return result, nil
 }

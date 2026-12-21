@@ -105,6 +105,7 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 	if input != nil {
 		messages = append(messages, input)
 	}
+	messages, _, _ = projectContext(ctx, messages, model, s.opts.Compaction.ReserveTokens, s.opts.Context, s.events)
 	if ctx.Err() != nil {
 		return &RunError{Kind: RunErrorAborted, Cause: ctx.Err()}
 	}
@@ -280,6 +281,11 @@ func (s *Session) afterToolCall(ctx context.Context, call ToolCall, result ToolR
 		ToolCallID: call.ID, ToolName: call.Name, Content: result.Content, Details: result.Details,
 		StructuredContent: result.StructuredContent, Usage: result.Usage, IsError: result.IsError, Terminate: result.Terminate,
 	})
-	return ToolResult{Content: ev.Content, Details: ev.Details, StructuredContent: ev.StructuredContent,
-		Usage: ev.Usage, IsError: ev.IsError, Terminate: ev.Terminate}, nil
+	next := ToolResult{Content: ev.Content, Details: ev.Details, StructuredContent: ev.StructuredContent,
+		Usage: ev.Usage, IsError: ev.IsError, Terminate: ev.Terminate}
+	next, offloaded := offloadToolResult(ctx, s.opts.Context, s.history.SessionID(), call, next)
+	if offloaded != nil {
+		s.emit(ctx, *offloaded)
+	}
+	return next, nil
 }

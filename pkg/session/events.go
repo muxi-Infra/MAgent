@@ -35,7 +35,7 @@ type State struct {
 	ErrorMessage     string
 }
 
-// EventType 标识 Session 向订阅者广播的 19 种事件类型（9 种桥接事件 + 10 种产品事件）。
+// EventType 标识 Session 向订阅者广播的 21 种事件类型（9 种桥接事件 + 12 种产品事件）。
 type EventType string
 
 const (
@@ -52,6 +52,8 @@ const (
 	EventAgentSettled         EventType = "agent_settled"
 	EventCompactionStart      EventType = "compaction_start"
 	EventCompactionEnd        EventType = "compaction_end"
+	EventToolOutputOffloaded  EventType = "tool_output_offloaded"
+	EventContextPruned        EventType = "context_pruned"
 	EventRetryStart           EventType = "retry_start"
 	EventRetryEnd             EventType = "retry_end"
 	EventQueueUpdate          EventType = "queue_update"
@@ -94,7 +96,7 @@ type (
 		Result     ToolResult
 	}
 
-	// 会话层产品事件（10 种）
+	// 会话层产品事件（12 种）
 	AgentSettled    struct{ Err *RunError }
 	CompactionStart struct {
 		Reason       CompactionReason
@@ -104,6 +106,19 @@ type (
 		Reason                    CompactionReason
 		TokensBefore, TokensAfter int
 		Error                     string
+	}
+	ToolOutputOffloaded struct {
+		ToolCallID    string
+		ToolName      string
+		OriginalChars int
+		PreviewChars  int
+		OffloadRef    string
+	}
+	ContextPruned struct {
+		TokensBefore      int
+		TokensAfter       int
+		PrunedToolResults int
+		PrunedToolCalls   int
 	}
 	RetryStart struct {
 		Attempt int
@@ -132,6 +147,8 @@ func (ToolExecutionEnd) Type() EventType     { return EventToolExecutionEnd }
 func (AgentSettled) Type() EventType         { return EventAgentSettled }
 func (CompactionStart) Type() EventType      { return EventCompactionStart }
 func (CompactionEnd) Type() EventType        { return EventCompactionEnd }
+func (ToolOutputOffloaded) Type() EventType  { return EventToolOutputOffloaded }
+func (ContextPruned) Type() EventType        { return EventContextPruned }
 func (RetryStart) Type() EventType           { return EventRetryStart }
 func (RetryEnd) Type() EventType             { return EventRetryEnd }
 func (QueueUpdate) Type() EventType          { return EventQueueUpdate }
@@ -152,6 +169,8 @@ func (ToolExecutionEnd) isEvent()     {}
 func (AgentSettled) isEvent()         {}
 func (CompactionStart) isEvent()      {}
 func (CompactionEnd) isEvent()        {}
+func (ToolOutputOffloaded) isEvent()  {}
+func (ContextPruned) isEvent()        {}
 func (RetryStart) isEvent()           {}
 func (RetryEnd) isEvent()             {}
 func (QueueUpdate) isEvent()          {}

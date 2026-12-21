@@ -17,6 +17,7 @@ import (
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
@@ -305,7 +306,16 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 			override(&opts)
 		}
 	}
+	if opts.Context != nil && opts.Context.OffloadStore != nil && !hasToolNamed(opts.Tools, "read_offload") {
+		opts.Tools = append(opts.Tools, tools.NewReadOffloadTool(opts.Context.OffloadStore))
+	}
 	return session.Open(ctx, opts)
+}
+
+func hasToolNamed(list []agent.Tool, name string) bool {
+	return slices.ContainsFunc(list, func(t agent.Tool) bool {
+		return t != nil && t.Declaration().Name == name
+	})
 }
 
 func cloneRawMap(in map[string]json.RawMessage) map[string]json.RawMessage {

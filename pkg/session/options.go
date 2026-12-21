@@ -42,6 +42,7 @@ type Options struct {
 	SystemPromptBuilder SystemPromptBuilder
 	Summarizer          compaction.Summarizer
 	Compaction          *CompactionPolicy
+	Context             *ContextPolicy
 	Retry               *RetryPolicy
 	Extensions          []Extension
 	Approver            Approver
@@ -100,6 +101,12 @@ func normalizeOptions(opts Options) (Options, error) {
 		policy.KeepRecentTokens = 20000
 	}
 	opts.Compaction = &policy
+
+	ctxPolicy, err := normalizeContextPolicy(opts.Context)
+	if err != nil {
+		return Options{}, err
+	}
+	opts.Context = ctxPolicy
 
 	transport, runs := 2, 1
 	if opts.StreamDefaults.MaxTransportRetries != nil {
@@ -185,6 +192,48 @@ type CompactionPolicy struct {
 	ReserveTokens      int
 	KeepRecentTokens   int
 	CustomInstructions string
+}
+
+// OffloadStore 抽象大工具输出的外部持久化存储，支持写入卸载与按行分页回读。
+type OffloadStore interface {
+	Save(ctx context.Context, sessionID, toolCallID, content string) (string, error)
+	Read(ctx context.Context, ref string, offset, limit int) (string, error)
+}
+
+// ContextPolicy 配置分层上下文卸载（L0）与投影期裁剪（L1）策略。
+type ContextPolicy struct {
+	// L0：高体积工具输出卸载（可选传入 NewFileOffloadStore 或自定义实现；为空时仅截断预览）
+	OffloadStore          OffloadStore
+	OffloadThresholdChars int
+
+	// L1：摘要前投影期确定性裁剪
+	DisablePruning        bool
+	PruneTriggerRatio     float64
+	PruneTriggerTokens    int
+	KeepRecentToolResults int
+}
+
+func normalizeContextPolicy(in *ContextPolicy) (*ContextPolicy, error) {
+	var p ContextPolicy
+	if in != nil {
+		p = *in
+	}
+	if p.OffloadThresholdChars < 0 || p.PruneTriggerTokens < 0 || p.KeepRecentToolResults < 0 {
+		return nil, fmt.Errorf("%w: negative context policy value", ErrInvalidOptions)
+	}
+	if p.PruneTriggerRatio < 0 || p.PruneTriggerRatio >= 1 {
+		return nil, fmt.Errorf("%w: prune trigger ratio must be in [0, 1)", ErrInvalidOptions)
+	}
+	if p.OffloadThresholdChars == 0 {
+		p.OffloadThresholdChars = 30000
+	}
+	if p.PruneTriggerRatio == 0 {
+		p.PruneTriggerRatio = 0.65
+	}
+	if p.KeepRecentToolResults == 0 {
+		p.KeepRecentToolResults = 3
+	}
+	return &p, nil
 }
 
 // RetryPolicy 配置传输层与会话恢复轮的重试策略。

@@ -7,6 +7,7 @@ import (
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/session/compaction"
 )
 
 // runAttempt 只在一次 agent.Run 内使用，恢复轮重新构建系统提示与传输配置。
@@ -35,6 +36,7 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 	ctx := r.ctx
 	attempts := 0
 	recovery := false
+	lastOverflowAfter := -1
 	for {
 		a := runAttempt{recovery: recovery}
 		failure := s.runOnce(r, input, &a)
@@ -63,9 +65,17 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 				if s.opts.Compaction.Disabled {
 					return failure
 				}
-				if _, err := s.compactor.Compact(ctx, CompactionOverflow, a.system, s.opts.Compaction.CustomInstructions); err != nil {
+				compactRes, err := s.compactor.Compact(ctx, CompactionOverflow, a.system, s.opts.Compaction.CustomInstructions)
+				if err != nil {
 					return &RunError{Kind: RunErrorCompaction, Cause: err}
 				}
+				// 防抖动保护：若连续溢出压缩后体积仍未降至阈值以下且无实质缩减，中止重试。
+				if model := s.history.Model(); model != nil && model.ContextWindow > 0 &&
+					compaction.ShouldCompact(compactRes.TokensAfter, model.ContextWindow, s.opts.Compaction.ReserveTokens) &&
+					lastOverflowAfter >= 0 && compactRes.TokensAfter >= lastOverflowAfter {
+					return &RunError{Kind: RunErrorCompaction, Message: "compaction thrashing: context remains over limit"}
+				}
+				lastOverflowAfter = compactRes.TokensAfter
 				if ctx.Err() != nil {
 					return failure
 				}
@@ -97,19 +107,23 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 	}
 }
 
-// prepareNextTurn 只在还有下一轮时预压缩，保持本次 Run 锁定的 System 不变。
+// prepareNextTurn 只在还有下一轮时预压缩或应用投影裁剪，保持本次 Run 锁定的 System 不变。
 func (s *Session) prepareNextTurn(ctx context.Context, a *runAttempt, turn agent.TurnSnapshot) (agent.NextTurnSnapshot, error) {
 	queued := s.queue.HasPending()
 	if !queued && !a.steered && len(turn.ToolResults) == 0 {
 		return agent.NextTurnSnapshot{}, nil
 	}
 	result, err := s.compactor.Compact(ctx, CompactionNextTurn, a.system, s.opts.Compaction.CustomInstructions)
-	if err != nil || result.EntryID == "" {
+	if err != nil {
 		return agent.NextTurnSnapshot{}, ctx.Err()
 	}
 	history, err := s.history.TranscriptAt(s.history.LeafID())
 	if err != nil {
 		return agent.NextTurnSnapshot{}, err
 	}
-	return agent.NextTurnSnapshot{Context: &agent.AgentContext{System: a.system, Messages: history.Messages}}, nil
+	prunedMsgs, hasPruned, _ := projectContext(ctx, history.Messages, s.history.Model(), s.opts.Compaction.ReserveTokens, s.opts.Context, s.events)
+	if result.EntryID == "" && !hasPruned {
+		return agent.NextTurnSnapshot{}, nil
+	}
+	return agent.NextTurnSnapshot{Context: &agent.AgentContext{System: a.system, Messages: prunedMsgs}}, nil
 }

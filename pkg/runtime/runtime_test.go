@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
 )
@@ -175,5 +177,49 @@ func TestRuntimeRejectsRepeatLimitOneAndClonesProfile(t *testing.T) {
 	again, _ := rt.Profile("a")
 	if *again.Temperature != 0.5 || again.Approval.Rules["t"] != ApprovalDeny {
 		t.Fatalf("修改返回值不应污染 Runtime 内部 Profile: temp=%v rules=%v", *again.Temperature, again.Approval.Rules)
+	}
+}
+
+func TestRuntimeAutoInjectsReadOffloadTool(t *testing.T) {
+	ctx := context.Background()
+	models := runtimeTestModels()
+	rt, err := New(Config{
+		Models:   models,
+		Profiles: []AgentProfile{{Name: "assistant", Provider: "stub", Model: "m1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	offload := session.NewFileOffloadStore(t.TempDir())
+	s, err := rt.CreateSession(ctx, filepath.Join(t.TempDir(), "s1.jsonl"), "assistant", SessionCreateOptions{}, func(o *session.Options) {
+		o.Context = &session.ContextPolicy{OffloadStore: offload}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+	if !slices.Contains(s.State().Tools, "read_offload") {
+		t.Fatalf("配置了 OffloadStore 时应自动注入 read_offload，实际工具: %v", s.State().Tools)
+	}
+
+	// 若调用方已显式提供 read_offload，不应重复注册。
+	customTool := tools.NewReadOffloadTool(offload)
+	s2, err := rt.CreateSession(ctx, filepath.Join(t.TempDir(), "s2.jsonl"), "assistant", SessionCreateOptions{}, func(o *session.Options) {
+		o.Context = &session.ContextPolicy{OffloadStore: offload}
+		o.Tools = append(o.Tools, customTool)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s2.Close(context.Background()) }()
+	count := 0
+	for _, name := range s2.State().Tools {
+		if name == "read_offload" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("read_offload 不应重复注册，实际次数=%d tools=%v", count, s2.State().Tools)
 	}
 }

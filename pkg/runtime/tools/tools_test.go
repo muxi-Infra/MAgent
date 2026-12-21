@@ -54,3 +54,55 @@ func TestLoadSkillTool(t *testing.T) {
 		t.Fatalf("expected unrestricted load_skill to succeed, got (%+v, %v)", openRes, err)
 	}
 }
+
+type stubOffloadReader struct {
+	fn func(ctx context.Context, ref string, offset, limit int) (string, error)
+}
+
+func (s stubOffloadReader) Read(ctx context.Context, ref string, offset, limit int) (string, error) {
+	return s.fn(ctx, ref, offset, limit)
+}
+
+func TestReadOffloadTool(t *testing.T) {
+	ctx := context.Background()
+	tool := NewReadOffloadTool(stubOffloadReader{
+		fn: func(_ context.Context, ref string, offset, limit int) (string, error) {
+			if ref == "offload/a.txt" && offset == 2 && limit == 10 {
+				return "[lines 2-2 of 5]\nline2", nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	if tool.Declaration().Name != "read_offload" {
+		t.Fatalf("unexpected tool name: %s", tool.Declaration().Name)
+	}
+
+	okRes, err := tool.Execute(ctx, agent.ToolCall{
+		Arguments: json.RawMessage(`{"ref":"offload/a.txt","offset":2,"limit":10}`),
+	}, nil)
+	if err != nil || okRes.IsError || !strings.Contains(resultText(okRes), "line2") {
+		t.Fatalf("unexpected read_offload result: (%+v, %v)", okRes, err)
+	}
+
+	emptyRef, err := tool.Execute(ctx, agent.ToolCall{
+		Arguments: json.RawMessage(`{"ref":"  "}`),
+	}, nil)
+	if err != nil || !emptyRef.IsError {
+		t.Fatalf("expected IsError for empty ref, got (%+v, %v)", emptyRef, err)
+	}
+
+	readErr, err := tool.Execute(ctx, agent.ToolCall{
+		Arguments: json.RawMessage(`{"ref":"missing"}`),
+	}, nil)
+	if err != nil || !readErr.IsError {
+		t.Fatalf("expected IsError when reader fails, got (%+v, %v)", readErr, err)
+	}
+
+	nilReader := NewReadOffloadTool(nil)
+	nilRes, err := nilReader.Execute(ctx, agent.ToolCall{
+		Arguments: json.RawMessage(`{"ref":"offload/a.txt"}`),
+	}, nil)
+	if err != nil || !nilRes.IsError {
+		t.Fatalf("expected IsError for nil reader, got (%+v, %v)", nilRes, err)
+	}
+}

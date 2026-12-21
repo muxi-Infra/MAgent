@@ -54,6 +54,8 @@ func TestInvalidOptions(t *testing.T) {
 		"missing model":    func(o *Options) { o.Model = nil },
 		"missing store":    func(o *Options) { o.Store = nil },
 		"negative tokens":  func(o *Options) { o.Compaction = &CompactionPolicy{KeepRecentTokens: -1} },
+		"negative context": func(o *Options) { o.Context = &ContextPolicy{OffloadThresholdChars: -1} },
+		"invalid ratio":    func(o *Options) { o.Context = &ContextPolicy{PruneTriggerRatio: 1.0} },
 		"negative retries": func(o *Options) { o.Retry = &RetryPolicy{MaxRunRetries: &negative} },
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -10,34 +10,26 @@ import (
 // extensionContext 只暴露扩展契约中的能力，回调不能直接等待当前运行结束。
 type extensionContext struct{ s *Session }
 
-func (ec extensionContext) SessionID() string { return ec.s.header.ID }
+func (ec extensionContext) SessionID() string { return ec.s.history.SessionID() }
 
 func (ec extensionContext) Model() *ai.Model {
-	ec.s.mu.Lock()
-	defer ec.s.mu.Unlock()
-	return cloneModel(ec.s.model)
+	return ec.s.history.Model()
 }
 
 func (ec extensionContext) ThinkingLevel() ThinkingLevel {
-	ec.s.mu.Lock()
-	defer ec.s.mu.Unlock()
-	return ec.s.thinkingLevel
+	return ec.s.history.ThinkingLevel()
 }
 
 func (ec extensionContext) GetSystemPrompt() string {
-	ec.s.mu.Lock()
-	defer ec.s.mu.Unlock()
-	return ec.s.systemPrompt
+	return ec.s.history.SystemPrompt()
 }
 
 func (ec extensionContext) IsIdle() bool {
-	ec.s.mu.Lock()
-	defer ec.s.mu.Unlock()
-	return !ec.s.closed && ec.s.settling == nil && ec.s.changing == nil
+	return ec.s.life.IsIdle()
 }
 
 func (ec extensionContext) ActivePath(ctx context.Context) (Entries, error) {
-	return ec.s.history(ctx, "", true, true)
+	return ec.s.historySnapshot(ctx, "", true, true)
 }
 
 func (ec extensionContext) SendSteer(text string, images ...ai.ImageContent) error {
@@ -51,33 +43,14 @@ func (ec extensionContext) SendFollowUp(text string, images ...ai.ImageContent) 
 }
 
 func (ec extensionContext) RequestAbort() {
-	_, _ = ec.s.requestAbort()
+	_, _ = ec.s.life.RequestAbort(ec.s.abortCallbacks())
 }
 
 func (ec extensionContext) RequestCompact(instructions string) {
 	opts := CompactOptions{CustomInstructions: instructions}
-	ec.s.mu.Lock()
-	defer ec.s.mu.Unlock()
-	if run := ec.s.settling; run != nil {
-		if run.ctx.Err() == nil {
-			run.compact = &opts
-		}
-		return
+	if endChange, startIdle := ec.s.life.ScheduleCompact(opts); startIdle {
+		ec.s.startCompactAsync(opts, endChange)
 	}
-	ec.s.startCompactLocked(opts)
-}
-
-// 异步执行前先占用空闲状态，避免并发 Rewind 将压缩请求带到另一条分支。
-func (s *Session) startCompactLocked(opts CompactOptions) {
-	ctx := context.Background()
-	if err := s.beginChangeLocked(ctx); err != nil {
-		return
-	}
-	go func() {
-		if _, err := s.compactManual(ctx, opts); err != nil {
-			slog.Warn("session: extension compaction request failed", "error", err)
-		}
-	}()
 }
 
 func (ec extensionContext) host() Host {

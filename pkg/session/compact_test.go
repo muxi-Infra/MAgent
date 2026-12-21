@@ -67,7 +67,7 @@ func TestCompactAndReopen(t *testing.T) {
 	}
 	opts.Store = st
 	reopened := openSession(t, opts)
-	history, err := reopened.transcriptAt(reopened.State().LeafID)
+	history, err := reopened.history.TranscriptAt(reopened.State().LeafID)
 	if err != nil || len(history.Messages) != 3 || history.System.Text != "locked" || history.Messages[0].(CompactionSummaryMessage).Summary != "summary" || standardMessage(history.Messages[1]).(*ai.UserMessage).Content[0].(ai.TextContent).Text != "third" {
 		t.Fatal(history, err)
 	}

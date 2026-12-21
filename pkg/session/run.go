@@ -38,37 +38,24 @@ func standardMessage(msg agent.AgentMessage) ai.Message {
 // execute 持有本次结算，AgentEnd 只结束内层 Run。
 func (s *Session) execute(r *sessionRun, in *Input) {
 	err := s.settle(r, in)
-	s.mu.Lock()
-	r.finishing = true
 	if r.ctx.Err() != nil && (err == nil || err.Kind != RunErrorStorage) {
 		err = &RunError{Kind: RunErrorAborted, Cause: r.ctx.Err()}
 	}
 	if err == nil || err.Kind != RunErrorStorage {
-		s.uncommitted = nil
+		s.history.ClearUncommitted()
 	}
-	r.err = err
-	cleared := r.clearedQueue
-	s.mu.Unlock()
+	cleared := s.life.MarkFinishing(r, err)
 
 	if cleared {
 		s.emit(r.ctx, QueueUpdate{})
 	}
 	if err != nil {
-		message := err.Error()
-		s.mu.Lock()
-		s.state.ErrorMessage = message
-		s.mu.Unlock()
+		s.events.SetErrorMessage(err.Error())
 	}
 	s.emit(r.ctx, AgentSettled{Err: err})
 	r.cancel()
-	s.mu.Lock()
-	s.lastErr, s.settling = err, nil
 	// AgentSettled 回调中发起的压缩属于独立的空闲操作。
-	if err == nil && r.compact != nil {
-		s.startCompactLocked(*r.compact)
-	}
-	close(r.done)
-	s.mu.Unlock()
+	s.life.FinishRun(r, err, s.startCompactAsync)
 }
 
 func (s *Session) prepareInput(r *sessionRun, in *Input) (input agent.AgentMessage, failure *RunError) {
@@ -100,7 +87,8 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 	if ctx.Err() != nil {
 		return &RunError{Kind: RunErrorAborted, Cause: ctx.Err()}
 	}
-	if s.model == nil {
+	model := s.history.Model()
+	if model == nil {
 		return &RunError{Kind: RunErrorModel, Message: "session: model unavailable"}
 	}
 	system, err := s.buildSystem(ctx)
@@ -108,26 +96,14 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		return &RunError{Kind: kind, Cause: err}
 	}
 	a.system = system
-	s.mu.Lock()
-	s.systemPrompt = system.FullText()
-	s.mu.Unlock()
+	s.history.SetSystemPrompt(system.FullText())
 	kind = RunErrorStorage
-	history, err := s.transcriptAt(s.leafID)
+	messages, err := s.history.BuildRunMessages()
 	if err != nil {
 		return &RunError{Kind: kind, Cause: err}
 	}
-	if !s.hasCommittedAssistant && len(s.uncommitted) == 0 {
-		s.uncommitted = s.firstChanges(history)
-	} else if len(s.uncommitted) > 0 {
-		// 首轮重试时重放暂存消息，不再广播输入事件。
-		pending, err := s.replayMessages(s.uncommitted)
-		if err != nil {
-			return &RunError{Kind: kind, Cause: err}
-		}
-		history.Messages = append(history.Messages, pending.Messages...)
-	}
 	if input != nil {
-		history.Messages = append(history.Messages, input)
+		messages = append(messages, input)
 	}
 	if ctx.Err() != nil {
 		return &RunError{Kind: RunErrorAborted, Cause: ctx.Err()}
@@ -139,7 +115,7 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		retries = 0
 	}
 	defaults := cloneStreamDefaults(s.opts.StreamDefaults)
-	defaults.SessionID = s.header.ID
+	defaults.SessionID = s.history.SessionID()
 	if s.opts.Retry != nil && s.opts.Retry.MaxTransportRetries != nil {
 		retries = *s.opts.Retry.MaxTransportRetries
 		if a.recovery {
@@ -152,9 +128,10 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 	if toolTimeout < 0 {
 		toolTimeout = 0
 	}
+	tools, _ := s.history.Tools()
 	req := agent.RunRequest{
-		Model: cloneModel(s.model), ThinkingLevel: s.thinkingLevel, Tools: slices.Clone(s.tools),
-		System: system, Messages: history.Messages,
+		Model: model, ThinkingLevel: s.history.ThinkingLevel(), Tools: tools,
+		System: system, Messages: messages,
 		StreamFn:             s.opts.Models.StreamSimple,
 		StreamDefaults:       defaults,
 		GetAPIKey:            s.opts.GetAPIKey,
@@ -166,7 +143,7 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		MaxParallel:          s.opts.MaxParallel,
 		MaxRepeatedToolCalls: normalizedRepeatLimit(s.opts.MaxRepeatedToolCalls),
 		ToolTimeout:          toolTimeout,
-		ConvertToLlm:         s.roles.convertToLlm,
+		ConvertToLlm:         s.history.ConvertToLLM,
 		TransformContext: func(ctx context.Context, msgs []agent.AgentMessage) ([]agent.AgentMessage, error) {
 			ev := s.ext.Context(ctx, s.extCtx, ContextEvent{Messages: msgs})
 			return ev.Messages, nil
@@ -174,7 +151,7 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		BeforeToolCall: s.beforeToolCall,
 		AfterToolCall:  s.afterToolCall,
 		PollSteering: func() []agent.AgentMessage {
-			msgs := s.poll(r, &s.steering)
+			msgs := s.poll(r, true)
 			if len(msgs) > 0 {
 				a.steered = true
 			}
@@ -183,7 +160,7 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		PrepareNextTurn: func(ctx context.Context, turn agent.TurnSnapshot) (agent.NextTurnSnapshot, error) {
 			return s.prepareNextTurn(ctx, a, turn)
 		},
-		PollFollowUp: func() []agent.AgentMessage { return s.poll(r, &s.followUp) },
+		PollFollowUp: func() []agent.AgentMessage { return s.poll(r, false) },
 		OnEvent: func(_ context.Context, event agent.AgentEvent) error {
 			switch e := event.(type) {
 			case agent.TurnStart:
@@ -255,7 +232,7 @@ func (s *Session) onAgentEvent(r *sessionRun, input agent.AgentMessage, event ag
 		s.emit(ctx, ToolExecutionEnd(e))
 	}
 	if msg != nil {
-		if err := s.recordMessage(ctx, msg); err != nil {
+		if err := s.history.RecordMessage(ctx, msg); err != nil {
 			return err
 		}
 		if reply, ok := standardMessage(msg).(*ai.AssistantMessage); ok {
@@ -268,7 +245,7 @@ func (s *Session) onAgentEvent(r *sessionRun, input agent.AgentMessage, event ag
 
 // replyForEvent 在提交前取消时仍配对发送结束事件，不能把未落盘的回复报告为成功。
 func (s *Session) replyForEvent(ctx context.Context, reply *ai.AssistantMessage) *ai.AssistantMessage {
-	if reply == nil || s.hasCommittedAssistant || ctx.Err() == nil || !validReply(reply.StopReason) {
+	if reply == nil || s.history.HasCommittedAssistant() || ctx.Err() == nil || !validReply(reply.StopReason) {
 		return reply
 	}
 	aborted := *reply
@@ -282,13 +259,14 @@ func (s *Session) buildSystem(ctx context.Context) (system ai.SystemState, err e
 			err = fmt.Errorf("session: system prompt callback panicked (%T)", v)
 		}
 	}()
-	tools := make([]ai.Tool, len(s.tools))
-	for i, t := range s.tools {
+	sessionTools, _ := s.history.Tools()
+	tools := make([]ai.Tool, len(sessionTools))
+	for i, t := range sessionTools {
 		tools[i] = t.Declaration()
 	}
 	tools = cloneDeclarations(tools)
 	prompt, err := s.opts.SystemPromptBuilder.Build(ctx, SystemPromptState{
-		SessionID: s.header.ID, Model: cloneModel(s.model), ThinkingLevel: s.thinkingLevel, Tools: cloneDeclarations(tools),
+		SessionID: s.history.SessionID(), Model: s.history.Model(), ThinkingLevel: s.history.ThinkingLevel(), Tools: cloneDeclarations(tools),
 	})
 	if err != nil {
 		return ai.SystemState{}, err

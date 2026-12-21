@@ -172,7 +172,7 @@ func TestPartialCommit(t *testing.T) {
 		t.Fatal(settled, ends)
 	}
 	prefix, err := st.Entries(ctx, "")
-	if err != nil || len(prefix) != 2 || s.State().LeafID != prefix[1].Base().ID || s.hasCommittedAssistant || len(s.uncommitted) != 1 {
+	if err != nil || len(prefix) != 2 || s.State().LeafID != prefix[1].Base().ID || s.history.HasCommittedAssistant() || s.history.UncommittedLen() != 1 {
 		t.Fatal("部分提交状态错误", prefix, err)
 	}
 	st.failure = nil
@@ -182,7 +182,7 @@ func TestPartialCommit(t *testing.T) {
 	if err := s.WaitForIdle(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if items, err := st.Entries(ctx, ""); err != nil || len(items) != 3 || !s.hasCommittedAssistant {
+	if items, err := st.Entries(ctx, ""); err != nil || len(items) != 3 || !s.history.HasCommittedAssistant() {
 		t.Fatal("重复提交了配置或失败后缀", items, err)
 	}
 }

@@ -5,11 +5,17 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
+
+type sessionSubscriber struct {
+	id uint64
+	fn func(context.Context, Event)
+}
 
 type delivery struct {
 	ctx   context.Context
@@ -23,30 +29,102 @@ type updateCoalescer struct {
 	timer   *time.Timer
 }
 
+// observationState 保存由事件流和运行态驱动的实时观测快照。
+type observationState struct {
+	IsStreaming      bool
+	StreamingMessage *ai.AssistantMessage
+	PendingToolCalls []string
+	ErrorMessage     string
+}
+
+// eventDispatcher 独立管理订阅者、消息合并与背压派发，不与 Session 共享锁。
+type eventDispatcher struct {
+	mu           sync.Mutex
+	closed       bool
+	nextSubID    uint64
+	subs         []sessionSubscriber
+	coalescer    updateCoalescer
+	dispatching  bool
+	deliveries   []delivery
+	obs          observationState
+	lastQueueSeq uint64
+	onEvent      func(Event)
+}
+
+func newEventDispatcher(onEvent func(Event)) *eventDispatcher {
+	return &eventDispatcher{onEvent: onEvent}
+}
+
 // Subscribe 按注册顺序同步通知。回调可读取状态或入队，不能等待本次结算。
-func (s *Session) Subscribe(fn func(context.Context, Event)) func() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if fn == nil || s.closed {
+func (d *eventDispatcher) Subscribe(fn func(context.Context, Event)) func() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if fn == nil || d.closed {
 		return func() {}
 	}
-	s.nextSubID++
-	id := s.nextSubID
-	s.subs = append(s.subs, sessionSubscriber{id: id, fn: fn})
+	d.nextSubID++
+	id := d.nextSubID
+	d.subs = append(d.subs, sessionSubscriber{id: id, fn: fn})
 	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.subs = slices.DeleteFunc(s.subs, func(sub sessionSubscriber) bool { return sub.id == id })
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.subs = slices.DeleteFunc(d.subs, func(sub sessionSubscriber) bool { return sub.id == id })
 	}
 }
 
-// emit 为 Agent 保留背压。定时器和入队通知共享同一个派发序列。
-func (s *Session) emit(ctx context.Context, event Event) {
-	s.mu.Lock()
-	c := &s.coalescer
+// Close 停止接受新订阅并清理尚未触发的合并定时器。
+func (d *eventDispatcher) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	if d.coalescer.timer != nil {
+		d.coalescer.timer.Stop()
+		d.coalescer.timer = nil
+	}
+}
+
+// Emit 派发事件并保留背压，直到该事件通知完所有订阅者后返回。
+func (d *eventDispatcher) Emit(ctx context.Context, event Event) {
+	d.emit(ctx, event, true)
+}
+
+// EmitAsync 入队并异步/非阻塞推进派发，适用于回调内部触发的队列更新等场景。
+func (d *eventDispatcher) EmitAsync(ctx context.Context, event Event) {
+	d.emit(ctx, event, false)
+}
+
+// EmitQueueUpdate 按生命周期生成的单调序号异步派发队列更新，丢弃过期或结算后的迟到事件。
+func (d *eventDispatcher) EmitQueueUpdate(ctx context.Context, notice queueNotice) {
+	d.mu.Lock()
+	if !d.obs.IsStreaming || notice.seq <= d.lastQueueSeq {
+		d.mu.Unlock()
+		return
+	}
+	d.lastQueueSeq = notice.seq
+	d.flushLocked(ctx)
+	d.coalescer.last = time.Time{}
+	d.deliveries = append(d.deliveries, delivery{
+		ctx:   ctx,
+		event: QueueUpdate{Steering: notice.steering, FollowUp: notice.followUp},
+	})
+	d.dispatchLocked(false)
+}
+
+// BeginRun 在新运行启动时原子重置流式观测状态与队列序号。
+func (d *eventDispatcher) BeginRun() {
+	d.mu.Lock()
+	d.obs.IsStreaming = true
+	d.obs.ErrorMessage = ""
+	d.lastQueueSeq = 0
+	d.mu.Unlock()
+}
+
+func (d *eventDispatcher) emit(ctx context.Context, event Event, wait bool) {
+	d.mu.Lock()
+	c := &d.coalescer
 	if update, ok := event.(MessageUpdate); ok {
 		if update.Partial == nil {
-			s.mu.Unlock()
+			d.mu.Unlock()
 			return
 		}
 		c.pending = ai.CloneMessage(update.Partial).(*ai.AssistantMessage)
@@ -54,30 +132,30 @@ func (s *Session) emit(ctx context.Context, event Event) {
 			if c.timer == nil {
 				var timer *time.Timer
 				timer = time.AfterFunc(delay, func() {
-					s.mu.Lock()
+					d.mu.Lock()
 					if c.timer != timer {
-						s.mu.Unlock()
+						d.mu.Unlock()
 						return
 					}
-					s.flushLocked(ctx)
-					s.dispatchLocked(false)
+					d.flushLocked(ctx)
+					d.dispatchLocked(false)
 				})
 				c.timer = timer
 			}
-			s.mu.Unlock()
+			d.mu.Unlock()
 			return
 		}
-		s.flushLocked(ctx)
+		d.flushLocked(ctx)
 	} else {
-		s.flushLocked(ctx)
+		d.flushLocked(ctx)
 		c.last = time.Time{}
-		s.deliveries = append(s.deliveries, delivery{ctx: ctx, event: event})
+		d.deliveries = append(d.deliveries, delivery{ctx: ctx, event: event})
 	}
-	s.dispatchLocked(true)
+	d.dispatchLocked(wait)
 }
 
-func (s *Session) flushLocked(ctx context.Context) {
-	c := &s.coalescer
+func (d *eventDispatcher) flushLocked(ctx context.Context) {
+	c := &d.coalescer
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
@@ -85,87 +163,104 @@ func (s *Session) flushLocked(ctx context.Context) {
 	if c.pending != nil {
 		// 慢订阅者尚未取走上一帧时，只替换队尾的连续快照，保留等待者和其他事件的顺序。
 		update := MessageUpdate{Partial: c.pending}
-		last := len(s.deliveries) - 1
-		if last >= 0 && s.deliveries[last].event.Type() == EventMessageUpdate {
-			s.deliveries[last].event = update
+		last := len(d.deliveries) - 1
+		if last >= 0 && d.deliveries[last].event.Type() == EventMessageUpdate {
+			d.deliveries[last].event = update
 		} else {
-			s.deliveries = append(s.deliveries, delivery{ctx: ctx, event: update})
+			d.deliveries = append(d.deliveries, delivery{ctx: ctx, event: update})
 		}
 		c.last, c.pending = time.Now(), nil
 	}
 }
 
-// queueChanged 由持锁的入队、出队路径调用。回调中再次入队时只追加通知，避免自等。
-func (s *Session) queueChanged() {
-	ctx := s.settling.ctx
-	s.flushLocked(ctx)
-	s.coalescer.last = time.Time{}
-	s.deliveries = append(s.deliveries, delivery{ctx: ctx, event: QueueUpdate{Steering: len(s.steering), FollowUp: len(s.followUp)}})
-	s.dispatchLocked(false)
-}
-
 // dispatchLocked 进入时持有 mu，返回时已释放。只有一个调用者负责排空通知。
-func (s *Session) dispatchLocked(wait bool) {
-	if s.dispatching {
+func (d *eventDispatcher) dispatchLocked(wait bool) {
+	if d.dispatching {
 		if !wait {
-			s.mu.Unlock()
+			d.mu.Unlock()
 			return
 		}
 		done := make(chan struct{})
-		s.deliveries[len(s.deliveries)-1].done = done
-		s.mu.Unlock()
+		d.deliveries[len(d.deliveries)-1].done = done
+		d.mu.Unlock()
 		<-done
 		return
 	}
-	s.dispatching = true
-	for len(s.deliveries) > 0 {
-		d := s.deliveries[0]
-		s.deliveries[0] = delivery{}
-		s.deliveries = s.deliveries[1:]
-		s.reduce(d.event)
-		subs := slices.Clone(s.subs)
-		s.mu.Unlock()
-		s.notifyExtensions(d.event)
+	d.dispatching = true
+	for len(d.deliveries) > 0 {
+		item := d.deliveries[0]
+		d.deliveries[0] = delivery{}
+		d.deliveries = d.deliveries[1:]
+		d.reduceLocked(item.event)
+		subs := slices.Clone(d.subs)
+		onEvent := d.onEvent
+		d.mu.Unlock()
+		if onEvent != nil {
+			onEvent(item.event)
+		}
 		for _, sub := range subs {
 			func() {
 				defer func() {
 					if recover() != nil {
-						slog.ErrorContext(d.ctx, "session: subscriber panicked", "subscriber", sub.id)
+						slog.ErrorContext(item.ctx, "session: subscriber panicked", "subscriber", sub.id)
 					}
 				}()
-				sub.fn(d.ctx, snapshotEvent(d.event))
+				sub.fn(item.ctx, snapshotEvent(item.event))
 			}()
 		}
-		if d.done != nil {
-			close(d.done)
+		if item.done != nil {
+			close(item.done)
 		}
-		s.mu.Lock()
+		d.mu.Lock()
 	}
-	s.dispatching = false
-	s.mu.Unlock()
+	d.dispatching = false
+	d.mu.Unlock()
 }
 
-func (s *Session) reduce(event Event) {
+func (d *eventDispatcher) reduceLocked(event Event) {
 	switch e := event.(type) {
 	case MessageUpdate:
-		s.state.StreamingMessage = ai.CloneMessage(e.Partial).(*ai.AssistantMessage)
+		d.obs.StreamingMessage = ai.CloneMessage(e.Partial).(*ai.AssistantMessage)
 	case MessageStart:
 		if m, ok := standardMessage(e.Message).(*ai.AssistantMessage); ok {
-			s.state.StreamingMessage = ai.CloneMessage(m).(*ai.AssistantMessage)
+			d.obs.StreamingMessage = ai.CloneMessage(m).(*ai.AssistantMessage)
 		}
 	case MessageEnd:
 		if m, ok := standardMessage(e.Message).(*ai.AssistantMessage); ok {
-			s.state.StreamingMessage = nil
-			s.state.ErrorMessage = m.ErrorMessage
+			d.obs.StreamingMessage = nil
+			d.obs.ErrorMessage = m.ErrorMessage
 		}
 	case ToolExecutionStart:
-		s.state.PendingToolCalls = append(s.state.PendingToolCalls, e.ToolCallID)
+		d.obs.PendingToolCalls = append(d.obs.PendingToolCalls, e.ToolCallID)
 	case ToolExecutionEnd:
-		s.state.PendingToolCalls = slices.DeleteFunc(s.state.PendingToolCalls, func(id string) bool { return id == e.ToolCallID })
+		d.obs.PendingToolCalls = slices.DeleteFunc(d.obs.PendingToolCalls, func(id string) bool { return id == e.ToolCallID })
 	case AgentSettled:
-		s.state.IsStreaming = false
-		s.state.StreamingMessage, s.state.PendingToolCalls = nil, nil
+		d.obs.IsStreaming = false
+		d.obs.StreamingMessage, d.obs.PendingToolCalls = nil, nil
 	}
+}
+
+func (d *eventDispatcher) SetStreaming(streaming bool) {
+	d.mu.Lock()
+	d.obs.IsStreaming = streaming
+	d.mu.Unlock()
+}
+
+func (d *eventDispatcher) SetErrorMessage(msg string) {
+	d.mu.Lock()
+	d.obs.ErrorMessage = msg
+	d.mu.Unlock()
+}
+
+func (d *eventDispatcher) SnapshotObservation() observationState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	obs := d.obs
+	obs.PendingToolCalls = slices.Clone(obs.PendingToolCalls)
+	if obs.StreamingMessage != nil {
+		obs.StreamingMessage = ai.CloneMessage(obs.StreamingMessage).(*ai.AssistantMessage)
+	}
+	return obs
 }
 
 // snapshotEvent 隔离监听者可修改的标准载荷。业务自定义消息和工具 Details 按只读契约传递。

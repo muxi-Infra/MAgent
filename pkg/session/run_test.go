@@ -210,7 +210,7 @@ func TestRunFailure(t *testing.T) {
 			if err := s.WaitForIdle(t.Context()); !errors.As(err, &runErr) || runErr.Kind != kind || !errors.Is(err, cause) {
 				t.Fatal(err)
 			}
-			if s.State().ErrorMessage == "" || len(s.uncommitted) != 0 {
+			if s.State().ErrorMessage == "" || s.history.UncommittedLen() != 0 {
 				t.Fatal("失败结算状态异常")
 			}
 			if entries, err := opts.Store.Entries(t.Context(), ""); err != nil || len(entries) != 0 {

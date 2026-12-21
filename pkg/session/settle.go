@@ -63,7 +63,7 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 				if s.opts.Compaction.Disabled {
 					return failure
 				}
-				if _, err := s.compact(ctx, CompactionOverflow, a.system, s.opts.Compaction.CustomInstructions); err != nil {
+				if _, err := s.compactor.Compact(ctx, CompactionOverflow, a.system, s.opts.Compaction.CustomInstructions); err != nil {
 					return &RunError{Kind: RunErrorCompaction, Cause: err}
 				}
 				if ctx.Err() != nil {
@@ -77,27 +77,18 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 		}
 		recovery = false
 		reason, instructions := CompactionThreshold, s.opts.Compaction.CustomInstructions
-		s.mu.Lock()
-		if r.compact != nil {
-			reason, instructions = CompactionManual, r.compact.CustomInstructions
-			r.compact = nil
+		if manual := s.life.TakeManualCompact(r); manual != nil {
+			reason, instructions = CompactionManual, manual.CustomInstructions
 		}
-		s.mu.Unlock()
 		// 回答已完成，阈值及扩展请求的压缩失败只通过 CompactionEnd 通知。
-		_, _ = s.compact(ctx, reason, a.system, instructions)
+		_, _ = s.compactor.Compact(ctx, reason, a.system, instructions)
 
 		// 与入队共用同一把锁，避免最后一次检查到 AgentSettled 之间接受却遗留消息。
-		s.mu.Lock()
-		queue := &s.steering
-		if len(*queue) == 0 {
-			queue = &s.followUp
-		}
-		if ctx.Err() != nil || len(*queue) == 0 {
-			r.finishing = true
-			s.mu.Unlock()
+		queued, notice, ok := s.life.TryDequeueForSettle(r, s.queue)
+		if !ok {
 			return nil
 		}
-		queued := s.dequeueLocked(queue)
+		s.events.EmitQueueUpdate(ctx, notice)
 		msg, ok := s.transformQueuedInput(r, queued)
 		if !ok {
 			return &RunError{Kind: RunErrorTransform, Cause: ErrInvalidInput}
@@ -108,17 +99,15 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 
 // prepareNextTurn 只在还有下一轮时预压缩，保持本次 Run 锁定的 System 不变。
 func (s *Session) prepareNextTurn(ctx context.Context, a *runAttempt, turn agent.TurnSnapshot) (agent.NextTurnSnapshot, error) {
-	s.mu.Lock()
-	queued := len(s.steering)+len(s.followUp) > 0
-	s.mu.Unlock()
+	queued := s.queue.HasPending()
 	if !queued && !a.steered && len(turn.ToolResults) == 0 {
 		return agent.NextTurnSnapshot{}, nil
 	}
-	result, err := s.compact(ctx, CompactionNextTurn, a.system, s.opts.Compaction.CustomInstructions)
+	result, err := s.compactor.Compact(ctx, CompactionNextTurn, a.system, s.opts.Compaction.CustomInstructions)
 	if err != nil || result.EntryID == "" {
 		return agent.NextTurnSnapshot{}, ctx.Err()
 	}
-	history, err := s.transcriptAt(s.leafID)
+	history, err := s.history.TranscriptAt(s.history.LeafID())
 	if err != nil {
 		return agent.NextTurnSnapshot{}, err
 	}

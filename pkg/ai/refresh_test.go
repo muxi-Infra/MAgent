@@ -174,3 +174,47 @@ func TestModelsRefreshNilModelsPreservesCache(t *testing.T) {
 		t.Fatalf("ChatModels = %+v, want cached model preserved", got)
 	}
 }
+
+func TestModelsRefreshRemovesOfflineModels(t *testing.T) {
+	provider := &refreshProvider{
+		id: "fake",
+		refreshed: []*ai.Model{
+			{BaseModel: ai.BaseModel{ID: "a", Provider: "fake"}},
+			{BaseModel: ai.BaseModel{ID: "b", Provider: "fake"}},
+		},
+	}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}})
+	if _, err := models.Refresh(context.Background(), ai.RefreshOptions{}); err != nil {
+		t.Fatalf("first Refresh error: %v", err)
+	}
+	if len(models.ChatModels("fake")) != 2 {
+		t.Fatalf("ChatModels = %+v, want 2", models.ChatModels("fake"))
+	}
+
+	provider.refreshed = []*ai.Model{{BaseModel: ai.BaseModel{ID: "b", Provider: "fake"}}}
+	if _, err := models.Refresh(context.Background(), ai.RefreshOptions{}); err != nil {
+		t.Fatalf("second Refresh error: %v", err)
+	}
+	got := models.ChatModels("fake")
+	if len(got) != 1 || got[0].ID != "b" {
+		t.Fatalf("ChatModels = %+v, want only b after remote removal", got)
+	}
+}
+
+func TestModelsRefreshClonesModels(t *testing.T) {
+	refreshed := &ai.Model{
+		BaseModel:     ai.BaseModel{ID: "m", Provider: "fake"},
+		ContextWindow: 100,
+	}
+	provider := &refreshProvider{id: "fake", refreshed: []*ai.Model{refreshed}}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}})
+	if _, err := models.Refresh(context.Background(), ai.RefreshOptions{}); err != nil {
+		t.Fatalf("Refresh error: %v", err)
+	}
+
+	refreshed.ContextWindow = 1
+	got := models.ChatModels("fake")
+	if len(got) != 1 || got[0].ContextWindow != 100 {
+		t.Fatalf("ChatModels = %+v, want cloned model with ContextWindow=100", got)
+	}
+}

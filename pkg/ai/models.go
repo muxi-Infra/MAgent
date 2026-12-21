@@ -124,7 +124,8 @@ func (m *Models) Provider(id ProviderID) (Provider, bool) {
 	return p, ok
 }
 
-// Register 静态注册模型；重复的 Provider/ModelID 以后写入者覆盖先前的注册（last write wins）。
+// Register 静态注册模型（只增不减）；重复的 Provider/ModelID 以后写入者覆盖先前的注册（last write wins）。
+// 需要按来源移除已下线的模型时，使用 ReplaceRegistered 原子替换整个 Provider 的注册集合。
 func (m *Models) Register(models ...*Model) error {
 	if m == nil {
 		return &ModelsError{Code: ModelsErrorValidation, Message: "ai: nil models registry"}
@@ -142,6 +143,9 @@ func (m *Models) Register(models ...*Model) error {
 	}
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
+	if m.registered == nil {
+		m.registered = make(map[ProviderID][]*Model)
+	}
 	for _, mdl := range models {
 		cloned := CloneModel(mdl)
 		list := m.registered[cloned.Provider]
@@ -158,6 +162,48 @@ func (m *Models) Register(models ...*Model) error {
 		}
 		m.registered[cloned.Provider] = list
 	}
+	return nil
+}
+
+// ReplaceRegistered 用给定模型集合原子替换某个 Provider 的已注册模型。
+// 新集合中不存在的旧注册模型会被移除；models 为空时清空该 Provider 的注册模型。
+// 只影响 Register 注册层，不修改 Provider 静态目录和 Refresh 动态目录；
+// 读取时仍按静态目录 → Register 注册 → Refresh 动态目录的顺序合并。
+func (m *Models) ReplaceRegistered(provider ProviderID, models ...*Model) error {
+	if m == nil {
+		return &ModelsError{Code: ModelsErrorValidation, Message: "ai: nil models registry"}
+	}
+	if provider == "" {
+		return &ModelsError{Code: ModelsErrorValidation, Message: "ai: provider is required"}
+	}
+
+	cloned := make([]*Model, 0, len(models))
+	for _, mdl := range models {
+		if mdl == nil {
+			return &ModelsError{Code: ModelsErrorValidation, Message: "ai: cannot register nil model"}
+		}
+		if mdl.ID == "" {
+			return &ModelsError{Code: ModelsErrorValidation, Message: "ai: model id is required"}
+		}
+		if mdl.Provider != provider {
+			return &ModelsError{
+				Code:    ModelsErrorValidation,
+				Message: fmt.Sprintf("ai: model %q belongs to provider %q, not %q", mdl.ID, mdl.Provider, provider),
+			}
+		}
+		cloned = append(cloned, CloneModel(mdl))
+	}
+
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	if len(cloned) == 0 {
+		delete(m.registered, provider)
+		return nil
+	}
+	if m.registered == nil {
+		m.registered = make(map[ProviderID][]*Model)
+	}
+	m.registered[provider] = cloned
 	return nil
 }
 

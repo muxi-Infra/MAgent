@@ -31,7 +31,8 @@ type RefreshResult struct {
 }
 
 // Refresh 触发动态模型目录刷新：按 Provider 读取上次状态，调用 ModelRefresher，
-// 持久化新状态，并用返回的模型覆盖同 ID 的静态模型。
+// 持久化新状态，并按来源原子替换该 Provider 的动态模型集合（返回 nil 表示目录未变，保留缓存）。
+// 返回的模型会先深拷贝再写入，调用方后续修改不会影响注册表。
 func (m *Models) Refresh(ctx context.Context, opts RefreshOptions) (RefreshResult, error) {
 	var result RefreshResult
 	if m == nil {
@@ -83,12 +84,21 @@ func (m *Models) Refresh(ctx context.Context, opts RefreshOptions) (RefreshResul
 		}
 
 		if models != nil {
+			cloned := make([]*Model, 0, len(models))
+			for _, mdl := range models {
+				if mdl != nil {
+					cloned = append(cloned, CloneModel(mdl))
+				}
+			}
 			m.refreshMu.Lock()
-			m.dynamic[id] = models
+			if m.dynamic == nil {
+				m.dynamic = make(map[ProviderID][]*Model)
+			}
+			m.dynamic[id] = cloned
 			m.refreshMu.Unlock()
+			result.Models += len(cloned)
 		}
 		result.Providers = append(result.Providers, id)
-		result.Models += len(models)
 	}
 	return result, nil
 }

@@ -9,6 +9,7 @@
 - **失败编码成消息**：可恢复错误与工具/模型失败应按契约转化为结构化消息或事件，避免静默吞错或随意 panic。
 - **会话只追加**：持久化转录采用只追加（append-only）模型，支持恢复、分支与压缩。
 - **每个状态有单一所有者**：层内模块之间不共享可变状态，组装集中在 `pkg/session`（或可选的 `pkg/runtime`）。
+- **上下文治理扩展**：修改上下文卸载（`OffloadStore` / `read_offload`）、L1 投影裁剪或 L2 摘要压缩前，先阅读 [context-management.md](docs/context-management.md)。
 
 ## 2. 依赖红线（由 `test/arch_test.go` 自动守护）
 

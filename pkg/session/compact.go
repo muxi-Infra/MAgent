@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -15,21 +16,41 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 )
 
-// Compact 手动压缩激活分支，不受自动压缩开关限制。
-func (s *Session) Compact(ctx context.Context, opts CompactOptions) (CompactionResult, error) {
-	if err := s.beginChange(ctx); err != nil {
-		return CompactionResult{}, err
-	}
-	return s.compactManual(ctx, opts)
+// compactor 封装自动/手动压缩控制与摘要器调用，不直接持有可变会话状态。
+type compactor struct {
+	opts    Options
+	history *historyStore
+	events  *eventDispatcher
 }
 
-func (s *Session) compactManual(ctx context.Context, opts CompactOptions) (CompactionResult, error) {
-	defer s.endChange()
+func newCompactor(opts Options, history *historyStore, events *eventDispatcher) *compactor {
+	return &compactor{opts: opts, history: history, events: events}
+}
+
+// Compact 手动压缩激活分支，不受自动压缩开关限制。
+func (s *Session) Compact(ctx context.Context, opts CompactOptions) (CompactionResult, error) {
+	endChange, err := s.life.TryBeginChange(ctx)
+	if err != nil {
+		return CompactionResult{}, err
+	}
+	return s.compactManual(ctx, opts, endChange)
+}
+
+func (s *Session) compactManual(ctx context.Context, opts CompactOptions, endChange func()) (CompactionResult, error) {
+	defer endChange()
 	system, err := s.buildSystem(ctx)
 	if err != nil {
 		return CompactionResult{}, err
 	}
-	return s.compact(ctx, CompactionManual, system, opts.CustomInstructions)
+	return s.compactor.Compact(ctx, CompactionManual, system, opts.CustomInstructions)
+}
+
+func (s *Session) startCompactAsync(opts CompactOptions, endChange func()) {
+	go func() {
+		if _, err := s.compactManual(context.Background(), opts, endChange); err != nil {
+			slog.Warn("session: extension compaction request failed", "error", err)
+		}
+	}()
 }
 
 // compactHistory 按转录顺序保留消息与条目的对应关系，便于将切点还原为条目 ID。
@@ -40,13 +61,13 @@ type compactHistory struct {
 	tokens   int
 }
 
-func (s *Session) compactHistory() (compactHistory, error) {
-	history, err := s.transcriptAt(s.leafID)
+func (c *compactor) compactHistory() (compactHistory, error) {
+	path, leaf := c.history.ActiveEntriesPath()
+	history, err := c.history.TranscriptAt(leaf)
 	if err != nil {
 		return compactHistory{}, err
 	}
 	h := compactHistory{messages: history.Messages, tokens: history.TokensEstimate}
-	path := activeEntries(s.entries, s.leafID)
 	// 上次保留的消息位于压缩条目之前，增量摘要也必须覆盖它们。
 	start, after := 0, 0
 	for i := len(path) - 1; i >= 0; i-- {
@@ -100,22 +121,23 @@ func (h compactHistory) cut(keep int) (int, bool) {
 	return slices.IndexFunc(h.entries, func(e store.Entry) bool { return e.Base().ID == id }), split
 }
 
-func (s *Session) compact(ctx context.Context, reason CompactionReason, system ai.SystemState, instructions string) (result CompactionResult, err error) {
+func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system ai.SystemState, instructions string) (result CompactionResult, err error) {
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
-	policy := s.opts.Compaction
+	model := c.history.Model()
+	policy := c.opts.Compaction
 	auto := reason == CompactionNextTurn || reason == CompactionThreshold
-	if auto && (policy.Disabled || s.model == nil || s.model.ContextWindow <= 0) {
+	if auto && (policy.Disabled || model == nil || model.ContextWindow <= 0) {
 		return result, nil
 	}
-	h, err := s.compactHistory()
+	h, err := c.compactHistory()
 	if err != nil {
-		s.emit(ctx, CompactionStart{Reason: reason})
-		s.emit(ctx, CompactionEnd{Reason: reason, Error: err.Error()})
+		c.events.Emit(ctx, CompactionStart{Reason: reason})
+		c.events.Emit(ctx, CompactionEnd{Reason: reason, Error: err.Error()})
 		return result, err
 	}
-	if auto && !compaction.ShouldCompact(h.tokens, s.model.ContextWindow, policy.ReserveTokens) {
+	if auto && !compaction.ShouldCompact(h.tokens, model.ContextWindow, policy.ReserveTokens) {
 		return result, nil
 	}
 	cut, split := h.cut(policy.KeepRecentTokens)
@@ -127,13 +149,13 @@ func (s *Session) compact(ctx context.Context, reason CompactionReason, system a
 		return result, nil
 	}
 	result.TokensBefore = h.tokens
-	s.emit(ctx, CompactionStart{Reason: reason, TokensBefore: h.tokens})
+	c.events.Emit(ctx, CompactionStart{Reason: reason, TokensBefore: h.tokens})
 	defer func() {
 		end := CompactionEnd{Reason: reason, TokensBefore: h.tokens, TokensAfter: result.TokensAfter}
 		if err != nil {
 			end.Error = err.Error()
 		}
-		s.emit(ctx, end)
+		c.events.Emit(ctx, end)
 	}()
 	if cut <= 0 {
 		return result, fmt.Errorf("%w: no history to compact", ErrInvalidState)
@@ -152,14 +174,14 @@ func (s *Session) compact(ctx context.Context, reason CompactionReason, system a
 			}
 		}
 	}
-	input.Messages = s.roles.convertToLlm(main)
+	input.Messages = c.history.ConvertToLLM(main)
 	// 切在首轮时只需生成前缀摘要，避免请求空的主摘要。
 	if len(prefix) > 0 && len(input.Messages) == 0 && input.Previous == "" {
 		input.Mode = compaction.SummaryModeTurnPrefix
-		input.Messages = s.roles.convertToLlm(prefix)
+		input.Messages = c.history.ConvertToLLM(prefix)
 		prefix = nil
 	}
-	summary, details, err := s.summarize(ctx, input, prefix)
+	summary, details, err := c.Summarize(ctx, input, prefix)
 	if err != nil {
 		return result, err
 	}
@@ -167,7 +189,7 @@ func (s *Session) compact(ctx context.Context, reason CompactionReason, system a
 		Summary: summary.Text, FirstKeptEntryID: h.entries[cut].Base().ID,
 		TokensBefore: h.tokens, System: system, Usage: summary.Usage.Clone(), Details: details,
 	}
-	if err := s.appendEntry(ctx, entry); err != nil {
+	if err := c.history.AppendEntry(ctx, entry); err != nil {
 		return result, err
 	}
 	result.EntryID, result.Summary, result.FirstKeptEntryID = entry.ID, entry.Summary, entry.FirstKeptEntryID
@@ -176,18 +198,18 @@ func (s *Session) compact(ctx context.Context, reason CompactionReason, system a
 	return result, nil
 }
 
-func (s *Session) summarize(ctx context.Context, input compaction.SummaryInput, prefix []agent.AgentMessage) (compaction.Summary, json.RawMessage, error) {
-	summarizer := s.opts.Summarizer
+func (c *compactor) Summarize(ctx context.Context, input compaction.SummaryInput, prefix []agent.AgentMessage) (compaction.Summary, json.RawMessage, error) {
+	summarizer := c.opts.Summarizer
 	if summarizer == nil {
 		opts := []compaction.SummarizerOption{
-			compaction.WithThinkingLevel(s.thinkingLevel),
-			compaction.WithStreamFunc(s.summarizerStreamFunc()),
+			compaction.WithThinkingLevel(c.history.ThinkingLevel()),
+			compaction.WithStreamFunc(c.summarizerStreamFunc()),
 		}
 		if input.Mode == compaction.SummaryModeBranch {
 			opts = append(opts, compaction.WithMaxTokens(2048))
 		}
 		var err error
-		summarizer, err = compaction.NewSummarizer(s.opts.Models, cloneModel(s.model), opts...)
+		summarizer, err = compaction.NewSummarizer(c.opts.Models, c.history.Model(), opts...)
 		if err != nil {
 			return compaction.Summary{}, nil, err
 		}
@@ -197,7 +219,7 @@ func (s *Session) summarize(ctx context.Context, input compaction.SummaryInput, 
 	var err error
 	if len(prefix) > 0 {
 		turn := compaction.SummaryInput{
-			Messages: s.roles.convertToLlm(prefix), TokensBefore: input.TokensBefore,
+			Messages: c.history.ConvertToLLM(prefix), TokensBefore: input.TokensBefore,
 			CustomInstructions: input.CustomInstructions,
 		}
 		summary, err = compaction.CompactWithSplit(ctx, summarizer, input, turn)
@@ -218,34 +240,34 @@ func (s *Session) summarize(ctx context.Context, input compaction.SummaryInput, 
 }
 
 // summarizerStreamFunc 复用 Session 凭证与 ProviderEnv 解析规则，避免摘要调用丢失鉴权配置。
-func (s *Session) summarizerStreamFunc() compaction.StreamFunc {
+func (c *compactor) summarizerStreamFunc() compaction.StreamFunc {
 	return func(ctx context.Context, mdl *ai.Model, rc ai.RequestContext, opts ai.StreamOptions) (*ai.AssistantMessage, error) {
 		opts.Ctx = ctx
 		if opts.SessionID == "" {
-			opts.SessionID = s.header.ID
+			opts.SessionID = c.history.SessionID()
 		}
 		if opts.Env == nil {
-			opts.Env = maps.Clone(s.opts.ProviderEnv)
+			opts.Env = maps.Clone(c.opts.ProviderEnv)
 		}
 		if opts.APIKey == "" {
-			key, err := s.resolveAPIKey(ctx, mdl)
+			key, err := c.resolveAPIKey(ctx, mdl)
 			if err != nil {
 				return nil, err
 			}
 			opts.APIKey = key
 		}
-		if opts.MaxTransportRetries == nil && s.opts.StreamDefaults.MaxTransportRetries != nil {
-			v := *s.opts.StreamDefaults.MaxTransportRetries
+		if opts.MaxTransportRetries == nil && c.opts.StreamDefaults.MaxTransportRetries != nil {
+			v := *c.opts.StreamDefaults.MaxTransportRetries
 			opts.MaxTransportRetries = &v
 		}
-		return s.opts.Models.StreamSimple(mdl, rc, opts).Result()
+		return c.opts.Models.StreamSimple(mdl, rc, opts).Result()
 	}
 }
 
 // resolveAPIKey 优先级：GetAPIKey > StreamDefaults.APIKey（同 Provider/BaseURL）> ProviderEnv（交由 Provider 解析）。
-func (s *Session) resolveAPIKey(ctx context.Context, mdl *ai.Model) (string, error) {
-	if s.opts.GetAPIKey != nil && mdl != nil {
-		key, err := s.opts.GetAPIKey(ctx, mdl.Provider)
+func (c *compactor) resolveAPIKey(ctx context.Context, mdl *ai.Model) (string, error) {
+	if c.opts.GetAPIKey != nil && mdl != nil {
+		key, err := c.opts.GetAPIKey(ctx, mdl.Provider)
 		if err != nil {
 			return "", err
 		}
@@ -253,9 +275,9 @@ func (s *Session) resolveAPIKey(ctx context.Context, mdl *ai.Model) (string, err
 			return key, nil
 		}
 	}
-	if mdl != nil && s.opts.Model != nil &&
-		mdl.Provider == s.opts.Model.Provider && mdl.BaseURL == s.opts.Model.BaseURL {
-		return s.opts.StreamDefaults.APIKey, nil
+	if mdl != nil && c.opts.Model != nil &&
+		mdl.Provider == c.opts.Model.Provider && mdl.BaseURL == c.opts.Model.BaseURL {
+		return c.opts.StreamDefaults.APIKey, nil
 	}
 	return "", nil
 }

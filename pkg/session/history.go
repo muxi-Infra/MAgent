@@ -8,41 +8,241 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/session/compaction"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	"github.com/muxi-Infra/MAgent/pkg/session/transcript"
 )
 
-func (s *Session) restore(ctx context.Context) error {
-	st := s.opts.Store
-	header, err := st.Header(ctx)
+// historyStore 唯一持有会话转录、分支投影、未提交消息与运行时配置投影。
+type historyStore struct {
+	mu sync.RWMutex
+
+	store           store.Store
+	models          *ai.Models
+	defaultModel    *ai.Model
+	defaultThinking ThinkingLevel
+	roles           messageRoles
+
+	header                store.SessionHeader
+	entries               []store.Entry
+	leafID                store.EntryID
+	uncommitted           []store.Entry
+	hasCommittedAssistant bool
+
+	model         *ai.Model
+	thinkingLevel ThinkingLevel
+	tools         []Tool
+	toolNames     []string
+	systemPrompt  string
+}
+
+func newHistoryStore(
+	st store.Store,
+	models *ai.Models,
+	defaultModel *ai.Model,
+	defaultThinking ThinkingLevel,
+	tools []Tool,
+	roles messageRoles,
+) *historyStore {
+	return &historyStore{
+		store:           st,
+		models:          models,
+		defaultModel:    cloneModel(defaultModel),
+		defaultThinking: defaultThinking,
+		roles:           roles,
+		model:           cloneModel(defaultModel),
+		thinkingLevel:   defaultThinking,
+		tools:           slices.Clone(tools),
+	}
+}
+
+func (h *historyStore) InitTools() error {
+	names, err := toolNames(h.tools)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.toolNames = names
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *historyStore) Restore(ctx context.Context) error {
+	header, err := h.store.Header(ctx)
 	if err != nil {
 		return err
 	}
 	if header.Version != 1 {
 		return store.ErrUnsupportedVersion
 	}
-	s.header = header
-	s.entries, err = st.Entries(ctx, "")
+	entries, err := h.store.Entries(ctx, "")
 	if err != nil {
 		return err
 	}
-	leaf, ok, err := st.Leaf(ctx)
+	leaf, ok, err := h.store.Leaf(ctx)
 	if err != nil {
 		return err
 	}
+	h.mu.Lock()
+	h.header = header
+	h.entries = entries
 	if ok {
-		s.leafID = leaf
+		h.leafID = leaf
 	}
-	state, err := s.branchState(s.leafID)
+	h.mu.Unlock()
+
+	state, err := h.BranchState(h.LeafID())
 	if err != nil {
 		return err
 	}
-	s.applyBranch(state)
+	h.applyBranch(state)
 	return ctx.Err()
+}
+
+type historySnapshot struct {
+	SessionID     string
+	LeafID        store.EntryID
+	Model         *ai.Model
+	ThinkingLevel ThinkingLevel
+	Tools         []string
+}
+
+func (h *historyStore) Snapshot() historySnapshot {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return historySnapshot{
+		SessionID:     h.header.ID,
+		LeafID:        h.leafID,
+		Model:         cloneModel(h.model),
+		ThinkingLevel: h.thinkingLevel,
+		Tools:         slices.Clone(h.toolNames),
+	}
+}
+
+func (h *historyStore) Roles() messageRoles {
+	return h.roles
+}
+
+func (h *historyStore) ConvertToLLM(msgs []agent.AgentMessage) []ai.Message {
+	return h.roles.convertToLlm(msgs)
+}
+
+func (h *historyStore) SessionID() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.header.ID
+}
+
+func (h *historyStore) LeafID() store.EntryID {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.leafID
+}
+
+func (h *historyStore) Model() *ai.Model {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return cloneModel(h.model)
+}
+
+func (h *historyStore) ThinkingLevel() ThinkingLevel {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.thinkingLevel
+}
+
+func (h *historyStore) Tools() ([]Tool, []string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return slices.Clone(h.tools), slices.Clone(h.toolNames)
+}
+
+func (h *historyStore) ToolNames() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return slices.Clone(h.toolNames)
+}
+
+func (h *historyStore) SystemPrompt() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.systemPrompt
+}
+
+func (h *historyStore) SetSystemPrompt(prompt string) {
+	h.mu.Lock()
+	h.systemPrompt = prompt
+	h.mu.Unlock()
+}
+
+func (h *historyStore) HasCommittedAssistant() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.hasCommittedAssistant
+}
+
+func (h *historyStore) UncommittedLen() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.uncommitted)
+}
+
+func (h *historyStore) ClearUncommitted() {
+	h.mu.Lock()
+	h.uncommitted = nil
+	h.mu.Unlock()
+}
+
+func (h *historyStore) SetModel(ctx context.Context, model *ai.Model) (*ai.Model, error) {
+	if model == nil {
+		return nil, fmt.Errorf("%w: nil model", ErrInvalidOptions)
+	}
+	next := cloneModel(model)
+	if h.HasCommittedAssistant() {
+		if err := h.AppendEntry(ctx, &store.ModelChangeEntry{
+			Provider: next.Provider, ModelID: next.ID, Snapshot: cloneModel(next),
+		}); err != nil {
+			return nil, err
+		}
+	}
+	h.mu.Lock()
+	h.model = next
+	h.mu.Unlock()
+	return cloneModel(next), nil
+}
+
+func (h *historyStore) SetThinkingLevel(ctx context.Context, level ThinkingLevel) (bool, error) {
+	if level == "" {
+		level = ai.ThinkingOff
+	}
+	if level == h.ThinkingLevel() {
+		return false, nil
+	}
+	if h.HasCommittedAssistant() {
+		if err := h.AppendEntry(ctx, &store.ThinkingLevelChangeEntry{Level: level}); err != nil {
+			return false, err
+		}
+	}
+	h.mu.Lock()
+	h.thinkingLevel = level
+	h.mu.Unlock()
+	return true, nil
+}
+
+func (h *historyStore) SetTools(tools []Tool) ([]string, error) {
+	names, err := toolNames(tools)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	h.tools, h.toolNames = slices.Clone(tools), names
+	h.mu.Unlock()
+	return slices.Clone(names), nil
 }
 
 // Open 与 Rewind 共用同一套分支恢复规则，切换前先完成所有可能失败的读取。
@@ -52,32 +252,38 @@ type branchState struct {
 	committed bool
 }
 
-func (s *Session) branchState(leaf store.EntryID) (branchState, error) {
-	state := branchState{model: s.opts.Model, level: s.opts.ThinkingLevel}
-	history, err := s.transcriptAt(leaf)
+func (h *historyStore) BranchState(leaf store.EntryID) (branchState, error) {
+	h.mu.RLock()
+	entries := slices.Clone(h.entries)
+	defaultModel := cloneModel(h.defaultModel)
+	defaultThinking := h.defaultThinking
+	h.mu.RUnlock()
+
+	state := branchState{model: defaultModel, level: defaultThinking}
+	history, err := h.replay(entries, leaf)
 	if err != nil {
 		return state, err
 	}
 	var modelChange *store.ModelChangeEntry
-	for _, e := range activeEntries(s.entries, leaf) {
+	for _, e := range activeEntries(entries, leaf) {
 		if entry, ok := e.(*store.ModelChangeEntry); ok {
 			modelChange = entry
 		}
 	}
 	if modelChange != nil {
-		model, err := s.resolveModelChange(modelChange)
+		model, err := h.resolveModelChange(modelChange)
 		if err != nil {
 			return state, err
 		}
 		state.model = cloneModel(model)
 	} else if history.ModelID != "" {
-		model, _ := s.opts.Models.ChatModel(history.Provider, history.ModelID)
+		model, _ := h.models.ChatModel(history.Provider, history.ModelID)
 		state.model = cloneModel(model)
 	}
 	if history.ThinkingLevel != "" {
 		state.level = history.ThinkingLevel
 	}
-	for _, e := range activeEntries(s.entries, leaf) {
+	for _, e := range activeEntries(entries, leaf) {
 		if entry, ok := e.(*store.MessageEntry); ok && entry.Role == string(ai.RoleAssistant) {
 			var reply struct{ StopReason ai.StopReason }
 			if err := json.Unmarshal(entry.Payload, &reply); err != nil {
@@ -92,37 +298,129 @@ func (s *Session) branchState(leaf store.EntryID) (branchState, error) {
 	return state, nil
 }
 
-func (s *Session) applyBranch(state branchState) {
-	s.model, s.thinkingLevel = state.model, state.level
-	s.hasCommittedAssistant = state.committed
-	s.uncommitted = nil
-	s.systemPrompt, s.state.ErrorMessage = "", ""
+func (h *historyStore) applyBranch(state branchState) {
+	h.mu.Lock()
+	h.model, h.thinkingLevel = state.model, state.level
+	h.hasCommittedAssistant = state.committed
+	h.uncommitted = nil
+	h.systemPrompt = ""
+	h.mu.Unlock()
+}
+
+func (h *historyStore) CommitRewind(ctx context.Context, target store.EntryID, branch *store.BranchSummaryEntry, state branchState) error {
+	// Append 本身推进叶节点。先生成摘要，避免生成或写入失败时改变原分支。
+	if branch != nil {
+		if err := h.store.Append(ctx, branch); err != nil {
+			return err
+		}
+		target = branch.ID
+	} else if err := h.store.SetLeaf(ctx, target); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if branch != nil {
+		h.entries = append(h.entries, branch)
+	}
+	h.leafID = target
+	h.model, h.thinkingLevel = state.model, state.level
+	h.hasCommittedAssistant = state.committed
+	h.uncommitted = nil
+	h.systemPrompt = ""
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *historyStore) AbandonedBranchMessages(target store.EntryID) ([]ai.Message, int, store.EntryID, error) {
+	h.mu.RLock()
+	entries := slices.Clone(h.entries)
+	leaf := h.leafID
+	h.mu.RUnlock()
+
+	byID := make(map[store.EntryID]store.Entry, len(entries))
+	for _, e := range entries {
+		byID[e.Base().ID] = e
+	}
+	common := compaction.LowestCommonAncestor(byID, leaf, target)
+	var path []store.Entry
+	for id := leaf; id != common; id = byID[id].Base().ParentID {
+		path = append(path, byID[id])
+	}
+	slices.Reverse(path)
+	history, err := h.replayMessages(path)
+	if err != nil {
+		return nil, 0, leaf, err
+	}
+	return h.roles.convertToLlm(history.Messages), history.TokensEstimate, leaf, nil
 }
 
 // resolveModelChange 依次尝试模型目录、持久化快照与初始模型，全部缺失时显式失败。
-func (s *Session) resolveModelChange(entry *store.ModelChangeEntry) (*ai.Model, error) {
+func (h *historyStore) resolveModelChange(entry *store.ModelChangeEntry) (*ai.Model, error) {
 	if entry == nil {
 		return nil, ErrModelUnavailable
 	}
-	if model, ok := s.opts.Models.ChatModel(entry.Provider, entry.ModelID); ok && model != nil {
+	if model, ok := h.models.ChatModel(entry.Provider, entry.ModelID); ok && model != nil {
 		return model, nil
 	}
 	if entry.Snapshot != nil {
 		return entry.Snapshot, nil
 	}
-	if s.opts.Model != nil && s.opts.Model.Provider == entry.Provider && s.opts.Model.ID == entry.ModelID {
-		return s.opts.Model, nil
+	if h.defaultModel != nil && h.defaultModel.Provider == entry.Provider && h.defaultModel.ID == entry.ModelID {
+		return h.defaultModel, nil
 	}
 	return nil, fmt.Errorf("%w: %s/%s", ErrModelUnavailable, entry.Provider, entry.ModelID)
 }
 
-// transcriptAt 使用会话自己的角色表重放，不把业务消息注册到全局。
-func (s *Session) transcriptAt(leaf store.EntryID) (transcript.Result, error) {
-	return s.replay(s.entries, leaf)
+// TranscriptAt 使用会话自己的角色表重放，不把业务消息注册到全局。
+func (h *historyStore) TranscriptAt(leaf store.EntryID) (transcript.Result, error) {
+	h.mu.RLock()
+	entries := slices.Clone(h.entries)
+	h.mu.RUnlock()
+	return h.replay(entries, leaf)
+}
+
+// ActiveEntriesPath 返回从根到当前叶节点的条目副本。
+func (h *historyStore) ActiveEntriesPath() ([]store.Entry, store.EntryID) {
+	h.mu.RLock()
+	entries := slices.Clone(h.entries)
+	leaf := h.leafID
+	h.mu.RUnlock()
+	return activeEntries(entries, leaf), leaf
+}
+
+// BuildRunMessages 组装本次运行的消息上下文（包含未提交首轮变更或暂存前缀）。
+func (h *historyStore) BuildRunMessages() ([]agent.AgentMessage, error) {
+	h.mu.RLock()
+	entries := slices.Clone(h.entries)
+	leaf := h.leafID
+	committed := h.hasCommittedAssistant
+	uncommitted := slices.Clone(h.uncommitted)
+	model := cloneModel(h.model)
+	level := h.thinkingLevel
+	h.mu.RUnlock()
+
+	history, err := h.replay(entries, leaf)
+	if err != nil {
+		return nil, err
+	}
+	if !committed && len(uncommitted) == 0 {
+		changes := h.firstChanges(history, model, level)
+		h.mu.Lock()
+		if !h.hasCommittedAssistant && len(h.uncommitted) == 0 {
+			h.uncommitted = changes
+		}
+		h.mu.Unlock()
+	} else if len(uncommitted) > 0 {
+		pending, err := h.replayMessages(uncommitted)
+		if err != nil {
+			return nil, err
+		}
+		history.Messages = append(history.Messages, pending.Messages...)
+	}
+	return history.Messages, nil
 }
 
 // replayMessages 只串联消息副本，跳过配置和压缩记录，不改变原分支。
-func (s *Session) replayMessages(path []store.Entry) (transcript.Result, error) {
+func (h *historyStore) replayMessages(path []store.Entry) (transcript.Result, error) {
 	var leaf store.EntryID
 	entries := make([]store.Entry, 0, len(path))
 	for i, entry := range path {
@@ -148,12 +446,12 @@ func (s *Session) replayMessages(path []store.Entry) (transcript.Result, error) 
 		}
 		leaf = entries[len(entries)-1].Base().ID
 	}
-	return s.replay(entries, leaf)
+	return h.replay(entries, leaf)
 }
 
-func (s *Session) replay(entries []store.Entry, leaf store.EntryID) (transcript.Result, error) {
-	decoders := make(map[string]transcript.RoleDecoder, len(s.roles))
-	for name, role := range s.roles {
+func (h *historyStore) replay(entries []store.Entry, leaf store.EntryID) (transcript.Result, error) {
+	decoders := make(map[string]transcript.RoleDecoder, len(h.roles))
+	for name, role := range h.roles {
 		decoders[name] = func(payload json.RawMessage) (msg agent.AgentMessage, err error) {
 			defer func() {
 				if v := recover(); v != nil {
@@ -177,12 +475,16 @@ func validReply(reason ai.StopReason) bool {
 	return reason == ai.StopReasonStop || reason == ai.StopReasonToolUse || reason == ai.StopReasonLength
 }
 
-// canContinue 从分支末端反查工具结果，不能把未配对的调用送入下一次请求。
-func (s *Session) canContinue() bool {
+// CanContinue 从分支末端反查工具结果，不能把未配对的调用送入下一次请求。
+func (h *historyStore) CanContinue() bool {
+	h.mu.RLock()
+	entries := slices.Clone(h.entries)
+	id := h.leafID
+	h.mu.RUnlock()
+
 	results := make(map[string]bool)
-	id := s.leafID
-	for i := len(s.entries) - 1; i >= 0 && id != ""; i-- {
-		entry := s.entries[i]
+	for i := len(entries) - 1; i >= 0 && id != ""; i-- {
+		entry := entries[i]
 		if entry.Base().ID != id {
 			continue
 		}
@@ -242,27 +544,12 @@ func activeEntries(entries []store.Entry, leaf store.EntryID) []store.Entry {
 	return path
 }
 
-// Entries 返回所有分支中 since 之后追加的条目。
-func (s *Session) Entries(ctx context.Context, since store.EntryID) (Entries, error) {
-	return s.history(ctx, since, false, false)
-}
+func (h *historyStore) EntriesSnapshot(since store.EntryID, active bool) (Entries, error) {
+	h.mu.RLock()
+	items := slices.Clone(h.entries)
+	leaf := h.leafID
+	h.mu.RUnlock()
 
-// ActivePath 返回根到当前叶节点的历史。
-func (s *Session) ActivePath(ctx context.Context) (Entries, error) {
-	return s.history(ctx, "", true, false)
-}
-
-func (s *Session) history(ctx context.Context, since store.EntryID, active, extension bool) (Entries, error) {
-	s.mu.Lock()
-	err := s.idleError(ctx)
-	if extension && !s.closed {
-		err = ctx.Err()
-	}
-	items, leaf := s.entries, s.leafID
-	s.mu.Unlock()
-	if err != nil {
-		return Entries{}, err
-	}
 	if active {
 		items = activeEntries(items, leaf)
 	} else if since != "" {
@@ -277,25 +564,6 @@ func (s *Session) history(ctx context.Context, since store.EntryID, active, exte
 		out.Items[i] = cloneEntry(item)
 	}
 	return out, nil
-}
-
-// Tree 按追加顺序组织同一父节点下的各分支。
-func (s *Session) Tree(ctx context.Context) ([]TreeNode, error) {
-	all, err := s.Entries(ctx, "")
-	if err != nil {
-		return nil, err
-	}
-	children := make(map[store.EntryID][]TreeNode)
-	for i := len(all.Items) - 1; i >= 0; i-- {
-		e := all.Items[i]
-		base := e.Base()
-		nodes := children[base.ID]
-		slices.Reverse(nodes)
-		children[base.ParentID] = append(children[base.ParentID], TreeNode{Entry: e, Children: nodes})
-	}
-	roots := children[""]
-	slices.Reverse(roots)
-	return roots, nil
 }
 
 func cloneEntry(entry store.Entry) store.Entry {
@@ -347,9 +615,9 @@ func newBase(parent store.EntryID) store.BaseEntry {
 	}
 }
 
-// appendEntry 由运行或空闲配置变更独占写入权。只有成功写入的条目才推进叶节点。
-func (s *Session) appendEntry(ctx context.Context, entry store.Entry) error {
-	base := newBase(s.leafID)
+// AppendEntry 由运行或空闲配置变更独占写入权。只有成功写入的条目才推进叶节点。
+func (h *historyStore) AppendEntry(ctx context.Context, entry store.Entry) error {
+	base := newBase(h.LeafID())
 	switch e := entry.(type) {
 	case *store.MessageEntry:
 		e.BaseEntry = base
@@ -362,40 +630,40 @@ func (s *Session) appendEntry(ctx context.Context, entry store.Entry) error {
 	default:
 		return fmt.Errorf("session: unsupported entry %T", entry)
 	}
-	if err := s.opts.Store.Append(ctx, entry); err != nil {
+	if err := h.store.Append(ctx, entry); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.entries = append(s.entries, entry)
-	s.leafID = base.ID
-	s.mu.Unlock()
+	h.mu.Lock()
+	h.entries = append(h.entries, entry)
+	h.leafID = base.ID
+	h.mu.Unlock()
 	return nil
 }
 
 // firstChanges 只暂存首轮最终配置。部分写入后再次启动时，以已经落盘的配置为准。
-func (s *Session) firstChanges(history transcript.Result) []store.Entry {
+func (h *historyStore) firstChanges(history transcript.Result, model *ai.Model, thinkingLevel ThinkingLevel) []store.Entry {
 	provider, id, level := history.Provider, history.ModelID, history.ThinkingLevel
-	if id == "" {
-		provider, id = s.opts.Model.Provider, s.opts.Model.ID
+	if id == "" && h.defaultModel != nil {
+		provider, id = h.defaultModel.Provider, h.defaultModel.ID
 	}
 	if level == "" {
-		level = s.opts.ThinkingLevel
+		level = h.defaultThinking
 	}
 	var changes []store.Entry
-	if s.model.ID != id || s.model.Provider != provider {
-		changes = append(changes, &store.ModelChangeEntry{Provider: s.model.Provider, ModelID: s.model.ID, Snapshot: cloneModel(s.model)})
+	if model != nil && (model.ID != id || model.Provider != provider) {
+		changes = append(changes, &store.ModelChangeEntry{Provider: model.Provider, ModelID: model.ID, Snapshot: cloneModel(model)})
 	}
-	if s.thinkingLevel != level {
-		changes = append(changes, &store.ThinkingLevelChangeEntry{Level: s.thinkingLevel})
+	if thinkingLevel != level {
+		changes = append(changes, &store.ThinkingLevelChangeEntry{Level: thinkingLevel})
 	}
 	return changes
 }
 
-func (s *Session) recordMessage(ctx context.Context, msg agent.AgentMessage) error {
+func (h *historyStore) RecordMessage(ctx context.Context, msg agent.AgentMessage) error {
 	value := any(msg)
 	if m := standardMessage(msg); m != nil {
 		value = m
-	} else if _, ok := s.roles[msg.AgentRole()]; !ok {
+	} else if _, ok := h.roles[msg.AgentRole()]; !ok {
 		return fmt.Errorf("%w: %s", ErrUnknownRole, msg.AgentRole())
 	}
 	payload, err := json.Marshal(value)
@@ -403,10 +671,13 @@ func (s *Session) recordMessage(ctx context.Context, msg agent.AgentMessage) err
 		return err
 	}
 	entry := &store.MessageEntry{Role: msg.AgentRole(), Payload: payload}
-	if s.hasCommittedAssistant {
-		return s.appendEntry(context.WithoutCancel(ctx), entry)
+	if h.HasCommittedAssistant() {
+		return h.AppendEntry(context.WithoutCancel(ctx), entry)
 	}
-	s.uncommitted = append(s.uncommitted, entry)
+	h.mu.Lock()
+	h.uncommitted = append(h.uncommitted, entry)
+	h.mu.Unlock()
+
 	reply, ok := value.(*ai.AssistantMessage)
 	if !ok || !validReply(reply.StopReason) || ctx.Err() != nil {
 		return nil
@@ -414,13 +685,61 @@ func (s *Session) recordMessage(ctx context.Context, msg agent.AgentMessage) err
 
 	// 一旦开始提交，取消不能把首轮截断在用户输入之后。写入失败则保留未写入的后缀。
 	ctx = context.WithoutCancel(ctx)
-	for len(s.uncommitted) > 0 {
-		if err := s.appendEntry(ctx, s.uncommitted[0]); err != nil {
+	for {
+		h.mu.RLock()
+		if len(h.uncommitted) == 0 {
+			h.mu.RUnlock()
+			break
+		}
+		next := h.uncommitted[0]
+		h.mu.RUnlock()
+
+		if err := h.AppendEntry(ctx, next); err != nil {
 			return err
 		}
-		s.uncommitted = s.uncommitted[1:]
+		h.mu.Lock()
+		h.uncommitted = h.uncommitted[1:]
+		h.mu.Unlock()
 	}
-	s.uncommitted = nil
-	s.hasCommittedAssistant = true
+	h.mu.Lock()
+	h.uncommitted = nil
+	h.hasCommittedAssistant = true
+	h.mu.Unlock()
 	return nil
+}
+
+// Entries 返回所有分支中 since 之后追加的条目。
+func (s *Session) Entries(ctx context.Context, since store.EntryID) (Entries, error) {
+	return s.historySnapshot(ctx, since, false, false)
+}
+
+// ActivePath 返回根到当前叶节点的历史。
+func (s *Session) ActivePath(ctx context.Context) (Entries, error) {
+	return s.historySnapshot(ctx, "", true, false)
+}
+
+func (s *Session) historySnapshot(ctx context.Context, since store.EntryID, active, extension bool) (Entries, error) {
+	if err := s.life.HistoryReadError(ctx, extension); err != nil {
+		return Entries{}, err
+	}
+	return s.history.EntriesSnapshot(since, active)
+}
+
+// Tree 按追加顺序组织同一父节点下的各分支。
+func (s *Session) Tree(ctx context.Context) ([]TreeNode, error) {
+	all, err := s.Entries(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	children := make(map[store.EntryID][]TreeNode)
+	for i := len(all.Items) - 1; i >= 0; i-- {
+		e := all.Items[i]
+		base := e.Base()
+		nodes := children[base.ID]
+		slices.Reverse(nodes)
+		children[base.ParentID] = append(children[base.ParentID], TreeNode{Entry: e, Children: nodes})
+	}
+	roots := children[""]
+	slices.Reverse(roots)
+	return roots, nil
 }

@@ -155,7 +155,7 @@ func TestRetryStops(t *testing.T) {
 			if err := runPrompt(t, s, "hello"); !errors.As(err, &failure) || failure.Kind != tc.kind || settled == nil || settled.Kind != failure.Kind {
 				t.Fatal(err, settled)
 			}
-			if calls != tc.calls || starts != tc.budget || ends != starts || len(s.uncommitted) != 0 || s.State().LeafID != "" {
+			if calls != tc.calls || starts != tc.budget || ends != starts || s.history.UncommittedLen() != 0 || s.State().LeafID != "" {
 				t.Fatal(calls, starts, ends, s.State())
 			}
 		})
@@ -193,7 +193,7 @@ func TestLateQueueAfterRecovery(t *testing.T) {
 	if err := runPrompt(t, s, "first"); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 3 || settled != 1 || len(s.followUp) != 0 {
+	if calls != 3 || settled != 1 || len(s.queue.followUp) != 0 {
 		t.Fatal(calls, settled)
 	}
 }

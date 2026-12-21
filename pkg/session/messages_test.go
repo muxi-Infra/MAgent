@@ -62,7 +62,7 @@ func TestConvertToLlm(t *testing.T) {
 				&note{text: "补充信息"}, agent.WrapMessage(ok), agent.WrapMessage(result),
 			}
 			original := slices.Clone(messages)
-			got := s.roles.convertToLlm(messages)
+			got := s.history.roles.convertToLlm(messages)
 			if len(got) != 4 || got[0] != user || got[2] != ok || got[3] != result {
 				t.Fatalf("过滤后的消息序列不符: %#v", got)
 			}

@@ -16,6 +16,7 @@ vet:
 
 test:
 	go test -race ./...
+	go test -C example/cli_chat -race ./...
 
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then \

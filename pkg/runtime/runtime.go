@@ -33,23 +33,77 @@ var (
 	ErrUnknownTool          = errors.New("runtime: unknown tool")
 	ErrUnknownSkill         = errors.New("runtime: unknown skill")
 	ErrUnknownModel         = errors.New("runtime: unknown model")
-	ErrNotImplemented       = errors.New("runtime: not implemented")
 )
 
 // OpenOption 允许在 OpenSession 时按需覆盖装配出的 session.Options。
 type OpenOption func(*session.Options)
 
+type basePromptOverride struct {
+	prompt string
+}
+
+func (b *basePromptOverride) Build(_ context.Context, _ session.SystemPromptState) (session.SystemPrompt, error) {
+	return session.SystemPrompt{Text: b.prompt}, nil
+}
+
+type extraPromptBuilder struct {
+	base  session.SystemPromptBuilder
+	extra string
+}
+
+func (e *extraPromptBuilder) Build(ctx context.Context, state session.SystemPromptState) (session.SystemPrompt, error) {
+	if err := ctx.Err(); err != nil {
+		return session.SystemPrompt{}, err
+	}
+	var sp session.SystemPrompt
+	if e.base != nil {
+		var err error
+		sp, err = e.base.Build(ctx, state)
+		if err != nil {
+			return session.SystemPrompt{}, err
+		}
+	}
+	if sp.Text != "" {
+		sp.Text += "\n\n" + e.extra
+	} else {
+		sp.Text = e.extra
+	}
+	return sp, nil
+}
+
+// WithSystemPrompt 覆盖 Profile 的基础系统提示词，并保留该 Profile 的技能索引目录。
+func WithSystemPrompt(prompt string) OpenOption {
+	return func(o *session.Options) {
+		o.SystemPromptBuilder = &basePromptOverride{prompt: prompt}
+	}
+}
+
+// WithExtraSystemPrompt 在当前 SystemPromptBuilder 的文本末尾追加额外提示词。
+func WithExtraSystemPrompt(extra string) OpenOption {
+	return func(o *session.Options) {
+		if strings.TrimSpace(extra) == "" {
+			return
+		}
+		o.SystemPromptBuilder = &extraPromptBuilder{
+			base:  o.SystemPromptBuilder,
+			extra: extra,
+		}
+	}
+}
+
 // Config 定义初始化 Runtime 所需的模型目录、工具池、Profile 与技能注册表。
 type Config struct {
-	Models        *ai.Models
-	Tools         []agent.Tool
-	ProfileDirs   []string
-	Profiles      []AgentProfile
-	Skills        SkillRegistry
-	PromptHandler ApprovalPromptHandler
-	GetAPIKey     func(ctx context.Context, provider ai.ProviderID) (string, error)
-	Host          session.Host
-	StoreFactory  store.Factory
+	Models          *ai.Models
+	DefaultProvider ai.ProviderID
+	DefaultModel    ai.ModelID
+	Tools           []agent.Tool
+	ProfileDirs     []string
+	Profiles        []AgentProfile
+	Skills          SkillRegistry
+	PromptHandler   ApprovalPromptHandler
+	GetAPIKey       func(ctx context.Context, provider ai.ProviderID) (string, error)
+	Host            session.Host
+	StoreFactory    store.Factory
 }
 
 type compiledProfile struct {
@@ -57,6 +111,7 @@ type compiledProfile struct {
 	model        *ai.Model
 	tools        []agent.Tool
 	skillIndex   string
+	skillMetas   []SkillMeta
 	approver     session.Approver
 	systemPrompt string
 }
@@ -126,6 +181,12 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 			return nil, err
 		}
 	}
+	if profile.Provider == "" {
+		profile.Provider = r.cfg.DefaultProvider
+	}
+	if profile.Model == "" {
+		profile.Model = r.cfg.DefaultModel
+	}
 	model, ok := r.models.ChatModel(profile.Provider, profile.Model)
 	if !ok || model == nil {
 		return nil, fmt.Errorf("%w: %s/%s (register via built-in catalog or ai.Models.Register)", ErrUnknownModel, profile.Provider, profile.Model)
@@ -161,15 +222,17 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 	}
 	tools = slices.Clone(tools)
 	var skillIndex string
+	var skillMetas []SkillMeta
 	if len(profile.Skills) > 0 {
 		if r.skills == nil {
 			return nil, fmt.Errorf("%w: profile %q requires skills but Skills registry is nil", ErrInvalidConfig, profile.Name)
 		}
-		index, _, loadTool, err := PrepareSkills(context.Background(), r.skills, profile.Skills)
+		index, metas, loadTool, err := PrepareSkills(context.Background(), r.skills, profile.Skills)
 		if err != nil {
 			return nil, err
 		}
 		skillIndex = index
+		skillMetas = metas
 		if loadTool != nil {
 			tools = append(tools, loadTool)
 		}
@@ -181,15 +244,13 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 			return nil, err
 		}
 	}
-	prompt := profile.SystemPrompt
-	if skillIndex != "" {
-		prompt = strings.TrimSpace(prompt + "\n\n" + skillIndex)
-	}
+	prompt := appendSkillIndex(profile.SystemPrompt, skillIndex)
 	return &compiledProfile{
 		profile:      profile,
 		model:        ai.CloneModel(model),
 		tools:        tools,
 		skillIndex:   skillIndex,
+		skillMetas:   skillMetas,
 		approver:     approver,
 		systemPrompt: prompt,
 	}, nil
@@ -326,10 +387,32 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 			override(&opts)
 		}
 	}
+	opts.SystemPromptBuilder = resolveSystemPromptBuilder(opts.SystemPromptBuilder, cp.skillIndex)
 	if opts.Context != nil && opts.Context.OffloadStore != nil && !hasToolNamed(opts.Tools, "read_offload") {
 		opts.Tools = append(opts.Tools, tools.NewReadOffloadTool(opts.Context.OffloadStore))
 	}
 	return session.Open(ctx, opts)
+}
+
+func appendSkillIndex(prompt, skillIndex string) string {
+	if skillIndex == "" {
+		return prompt
+	}
+	return strings.TrimSpace(prompt + "\n\n" + skillIndex)
+}
+
+func resolveSystemPromptBuilder(b session.SystemPromptBuilder, skillIndex string) session.SystemPromptBuilder {
+	switch v := b.(type) {
+	case *basePromptOverride:
+		return session.StaticSystemPrompt(appendSkillIndex(v.prompt, skillIndex))
+	case *extraPromptBuilder:
+		return &extraPromptBuilder{
+			base:  resolveSystemPromptBuilder(v.base, skillIndex),
+			extra: v.extra,
+		}
+	default:
+		return b
+	}
 }
 
 func hasToolNamed(list []agent.Tool, name string) bool {
@@ -417,4 +500,22 @@ func (r *Runtime) Skill(ctx context.Context, name string) (Skill, error) {
 // Tool 按名称查找已注册的工具。
 func (r *Runtime) Tool(name string) (agent.Tool, bool) {
 	return r.tools.Get(name)
+}
+
+// ProfileSkills 返回指定 Profile 已装配的技能元数据列表副本。
+func (r *Runtime) ProfileSkills(name string) ([]SkillMeta, bool) {
+	cp, ok := r.compiled[name]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(cp.skillMetas), true
+}
+
+// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开与自动注入的 load_skill）。
+func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
+	cp, ok := r.compiled[name]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(cp.tools), true
 }

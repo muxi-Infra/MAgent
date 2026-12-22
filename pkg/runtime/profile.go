@@ -66,13 +66,21 @@ func isValidApprovalAction(action ApprovalAction) bool {
 }
 
 // Validate 校验 ApprovalPolicy 中的默认动作与工具规则动作合法性。
+// 支持精确工具名或 <server>__* 前缀通配规则。
 func (p ApprovalPolicy) Validate() error {
 	if !isValidApprovalAction(p.Default) {
 		return fmt.Errorf("%w: invalid approval default action %q", ErrInvalidConfig, p.Default)
 	}
 	for toolName, action := range p.Rules {
-		if strings.TrimSpace(toolName) == "" {
+		trimmed := strings.TrimSpace(toolName)
+		if trimmed == "" {
 			return fmt.Errorf("%w: empty tool name in approval rules", ErrInvalidConfig)
+		}
+		if strings.Contains(trimmed, "*") {
+			prefix, ok := strings.CutSuffix(trimmed, "__*")
+			if !ok || strings.TrimSpace(prefix) == "" || strings.Contains(prefix, "*") || strings.Contains(prefix, "__") {
+				return fmt.Errorf("%w: invalid approval wildcard rule %q (want <server>__*)", ErrInvalidConfig, toolName)
+			}
 		}
 		if !isValidApprovalAction(action) {
 			return fmt.Errorf("%w: invalid approval action %q for tool %q", ErrInvalidConfig, action, toolName)
@@ -111,6 +119,10 @@ func (a *policyApprover) Approve(ctx context.Context, req session.ApprovalReques
 	action := a.defaultAction
 	if rule, ok := a.rules[req.ToolName]; ok && rule != "" {
 		action = rule
+	} else if server, _, hasPrefix := strings.Cut(req.ToolName, "__"); hasPrefix && server != "" {
+		if rule, ok := a.rules[server+"__*"]; ok && rule != "" {
+			action = rule
+		}
 	}
 
 	switch action {

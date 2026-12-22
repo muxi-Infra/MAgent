@@ -111,14 +111,17 @@ func (q *inputQueue) Clear() bool {
 
 // lifecycle 集中维护 Session 的显式运行状态机与并发迁移校验。
 type lifecycle struct {
-	mu           sync.Mutex
-	phase        sessionPhase
-	run          *sessionRun
-	suspendedID  string
-	changingDone chan struct{}
-	lastErr      *RunError
-	closeDone    chan struct{}
-	closeErr     error
+	mu               sync.Mutex
+	phase            sessionPhase
+	run              *sessionRun
+	suspendedID      string
+	changingDone     chan struct{}
+	lastErr          *RunError
+	pendingTools     *[]Tool
+	applyTools       func([]Tool) []string
+	emitToolsChanged func([]string)
+	closeDone        chan struct{}
+	closeErr         error
 }
 
 func newLifecycle() *lifecycle {
@@ -162,6 +165,18 @@ func (l *lifecycle) HistoryReadError(ctx context.Context, extension bool) error 
 	return l.idleErrorLocked(ctx)
 }
 
+func (l *lifecycle) flushPendingToolsLocked() []string {
+	if l.phase == phaseClosed || l.pendingTools == nil {
+		return nil
+	}
+	tools := *l.pendingTools
+	l.pendingTools = nil
+	if l.applyTools != nil {
+		return l.applyTools(tools)
+	}
+	return nil
+}
+
 func (l *lifecycle) enterChangingLocked() func() {
 	ch := make(chan struct{})
 	l.phase = phaseChanging
@@ -169,8 +184,10 @@ func (l *lifecycle) enterChangingLocked() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			var flushed []string
 			l.mu.Lock()
 			if l.changingDone == ch {
+				flushed = l.flushPendingToolsLocked()
 				close(ch)
 				l.changingDone = nil
 				if l.phase == phaseChanging {
@@ -178,6 +195,9 @@ func (l *lifecycle) enterChangingLocked() func() {
 				}
 			}
 			l.mu.Unlock()
+			if flushed != nil && l.emitToolsChanged != nil {
+				l.emitToolsChanged(flushed)
+			}
 		})
 	}
 }
@@ -340,6 +360,7 @@ func (l *lifecycle) FinishRun(r *sessionRun, err *RunError, onPendingCompact fun
 		l.run = nil
 	}
 	l.suspendedID = ""
+	flushed := l.flushPendingToolsLocked()
 	var pending *CompactOptions
 	var finishCompact func()
 	if l.phase != phaseClosed {
@@ -354,6 +375,9 @@ func (l *lifecycle) FinishRun(r *sessionRun, err *RunError, onPendingCompact fun
 	close(r.done)
 	l.mu.Unlock()
 
+	if flushed != nil && l.emitToolsChanged != nil {
+		l.emitToolsChanged(flushed)
+	}
 	if pending != nil && onPendingCompact != nil {
 		onPendingCompact(*pending, finishCompact)
 	}
@@ -385,6 +409,63 @@ func (l *lifecycle) ScheduleCompact(opts CompactOptions) (finish func(), startId
 		return nil, false
 	}
 	return l.enterChangingLocked(), true
+}
+
+// ScheduleTools 在空闲时抢占变更锁并立即应用；在运行或变更中时记录挂起工具集。
+func (l *lifecycle) ScheduleTools(ctx context.Context, tools []Tool) (startImmediate bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.phase == phaseClosed {
+		return false, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if l.phase == phaseIdle {
+		l.pendingTools = nil
+		ch := make(chan struct{})
+		l.phase = phaseChanging
+		l.changingDone = ch
+		return true, nil
+	}
+	copied := slices.Clone(tools)
+	if copied == nil {
+		copied = []Tool{}
+	}
+	l.pendingTools = &copied
+	return false, nil
+}
+
+// TakePendingTools 原子取出挂起的工具集；若无挂起更新返回 nil, false。
+func (l *lifecycle) TakePendingTools() ([]Tool, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pendingTools == nil {
+		return nil, false
+	}
+	tools := *l.pendingTools
+	l.pendingTools = nil
+	return tools, true
+}
+
+// FinishToolChangeOrTakePending 在变更结束时原子检查是否有新挂起工具：
+// 若有则继续保持 phaseChanging 并返回下一批工具；否则关闭 changingDone 并回到 phaseIdle。
+func (l *lifecycle) FinishToolChangeOrTakePending() ([]Tool, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.phase != phaseClosed && l.pendingTools != nil {
+		tools := *l.pendingTools
+		l.pendingTools = nil
+		return tools, true
+	}
+	if l.changingDone != nil {
+		close(l.changingDone)
+		l.changingDone = nil
+		if l.phase == phaseChanging {
+			l.phase = phaseIdle
+		}
+	}
+	return nil, false
 }
 
 func (l *lifecycle) WaitForIdle(ctx context.Context) error {

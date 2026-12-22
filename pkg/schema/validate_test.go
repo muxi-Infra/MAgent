@@ -210,3 +210,121 @@ func TestValidate_FormatAssertion(t *testing.T) {
 		t.Fatalf("expected at least 2 field errors, got %d: %+v", len(verr.Fields), verr.Fields)
 	}
 }
+
+func TestCompileAndValidate_MCPCompatSchemas(t *testing.T) {
+	t.Run("anyOf union and nullable fields", func(t *testing.T) {
+		s, err := schema.Compile(json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"target": {
+					"anyOf": [
+						{ "type": "string", "minLength": 1 },
+						{ "type": "integer", "minimum": 1 }
+					]
+				},
+				"cursor": {
+					"anyOf": [
+						{ "type": "string" },
+						{ "type": "null" }
+					]
+				},
+				"limit": {
+					"type": ["integer", "null"],
+					"minimum": 1
+				}
+			},
+			"required": ["target"]
+		}`))
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+
+		for _, valid := range []string{
+			`{"target": "main", "cursor": null, "limit": 20}`,
+			`{"target": 42, "cursor": "next-page", "limit": null}`,
+		} {
+			if err := s.Validate(json.RawMessage(valid)); err != nil {
+				t.Fatalf("Validate(%s) failed: %v", valid, err)
+			}
+		}
+
+		for _, invalid := range []string{
+			`{"target": ""}`,
+			`{"target": 0}`,
+			`{"target": true}`,
+			`{"target": "main", "cursor": 123}`,
+			`{"target": "main", "limit": 0}`,
+		} {
+			if err := s.Validate(json.RawMessage(invalid)); err == nil {
+				t.Fatalf("expected Validate(%s) to fail, got nil", invalid)
+			}
+		}
+	})
+
+	t.Run("nested $defs, array item $ref, and draft-07 definitions", func(t *testing.T) {
+		s, err := schema.Compile(json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"filters": {
+					"type": "array",
+					"items": { "$ref": "#/$defs/FilterRule" }
+				},
+				"sort": { "$ref": "#/definitions/SortSpec" }
+			},
+			"required": ["filters"],
+			"$defs": {
+				"FilterRule": {
+					"type": "object",
+					"properties": {
+						"field": { "type": "string" },
+						"op": { "$ref": "#/$defs/Operator" }
+					},
+					"required": ["field", "op"]
+				},
+				"Operator": {
+					"type": "string",
+					"enum": ["eq", "in"]
+				}
+			},
+			"definitions": {
+				"SortSpec": {
+					"type": "object",
+					"properties": {
+						"desc": { "type": "boolean" }
+					}
+				}
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("Compile failed: %v", err)
+		}
+
+		if err := s.Validate(json.RawMessage(`{
+			"filters": [{"field": "status", "op": "eq"}],
+			"sort": {"desc": true}
+		}`)); err != nil {
+			t.Fatalf("Validate valid nested $defs/definitions failed: %v", err)
+		}
+
+		if err := s.Validate(json.RawMessage(`{
+			"filters": [{"field": "status", "op": "regex"}]
+		}`)); err == nil {
+			t.Fatal("expected invalid enum inside nested $ref to fail")
+		}
+	})
+
+	t.Run("rejects relative external $ref without filesystem access", func(t *testing.T) {
+		_, err := schema.Compile(json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"item": { "$ref": "common.json#/$defs/Item" }
+			}
+		}`))
+		if err == nil {
+			t.Fatal("expected external relative $ref to fail, got nil")
+		}
+		if !strings.Contains(err.Error(), "compile failed") {
+			t.Fatalf("unexpected error message: %v", err)
+		}
+	})
+}

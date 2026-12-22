@@ -40,7 +40,7 @@ type loadSkillTool struct {
 
 func (t *loadSkillTool) Declaration() ai.Tool {
 	return ai.Tool{
-		Name:        "load_skill",
+		Name:        LoadSkillToolName,
 		Description: "Load the full instructions for an enabled skill by name.",
 		Parameters: json.RawMessage(`{
 			"type": "object",

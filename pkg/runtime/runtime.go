@@ -8,15 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/runtime/mcp"
 	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
@@ -104,16 +107,39 @@ type Config struct {
 	GetAPIKey       func(ctx context.Context, provider ai.ProviderID) (string, error)
 	Host            session.Host
 	StoreFactory    store.Factory
+	MCPServers      map[string]mcp.ServerConfig
+
+	newMCPManager func(ctx context.Context, servers map[string]mcp.ServerConfig, opts mcp.ManagerOptions) (*mcp.Manager, error)
 }
 
 type compiledProfile struct {
 	profile      *AgentProfile
 	model        *ai.Model
 	tools        []agent.Tool
+	loadSkill    agent.Tool
 	skillIndex   string
 	skillMetas   []SkillMeta
 	approver     session.Approver
 	systemPrompt string
+}
+
+type trackedSession struct {
+	id          uint64
+	sess        *session.Session
+	profileName string
+	extraTools  []agent.Tool
+}
+
+type trackedStore struct {
+	store.Store
+	onClose func()
+}
+
+func (s *trackedStore) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return s.Store.Close()
 }
 
 // Runtime 是启动期资源校验与会话装配的统一门面。
@@ -121,19 +147,33 @@ type Runtime struct {
 	models   *ai.Models
 	tools    *ToolRegistry
 	skills   SkillRegistry
+	mcp      *mcp.Manager
 	profiles map[string]*AgentProfile
 	order    []string
 	compiled map[string]*compiledProfile
 	cfg      Config
+
+	mu         sync.RWMutex
+	closed     bool
+	nextSessID uint64
+	sessions   map[uint64]*trackedSession
 }
 
 // New 构建 ToolRegistry、校验模型/工具/技能/审批交叉配置并编译所有 Profile。
 func New(cfg Config) (*Runtime, error) {
+	return NewWithContext(context.Background(), cfg)
+}
+
+// NewWithContext 使用外部上下文控制 MCP 启动握手超时并初始化 Runtime。
+func NewWithContext(ctx context.Context, cfg Config) (*Runtime, error) {
 	if cfg.Models == nil {
 		return nil, fmt.Errorf("%w: Models is required", ErrInvalidConfig)
 	}
 	toolReg, err := NewToolRegistry(cfg.Tools...)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateNoReservedTools(cfg.Tools, nil); err != nil {
 		return nil, err
 	}
 
@@ -154,18 +194,36 @@ func New(cfg Config) (*Runtime, error) {
 		profiles: make(map[string]*AgentProfile, len(all)),
 		compiled: make(map[string]*compiledProfile, len(all)),
 		cfg:      cfg,
+		sessions: make(map[uint64]*trackedSession),
+	}
+
+	if len(cfg.MCPServers) > 0 {
+		newMgr := cfg.newMCPManager
+		if newMgr == nil {
+			newMgr = mcp.NewManager
+		}
+		mgr, err := newMgr(ctx, cfg.MCPServers, mcp.ManagerOptions{
+			OnToolsChanged: r.onMCPToolsChanged,
+		})
+		if err != nil {
+			return nil, err
+		}
+		r.mcp = mgr
 	}
 
 	for i := range all {
 		profile := cloneProfile(&all[i])
 		if strings.TrimSpace(profile.Name) == "" {
+			_ = r.Close(context.Background())
 			return nil, fmt.Errorf("%w: profile name is required", ErrInvalidConfig)
 		}
 		if _, exists := r.profiles[profile.Name]; exists {
+			_ = r.Close(context.Background())
 			return nil, fmt.Errorf("%w: %s", ErrDuplicateProfile, profile.Name)
 		}
 		cp, err := r.compileProfile(profile)
 		if err != nil {
+			_ = r.Close(context.Background())
 			return nil, err
 		}
 		r.profiles[profile.Name] = profile
@@ -216,23 +274,24 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 	default:
 		return nil, fmt.Errorf("%w: invalid tool execution mode %q", ErrInvalidConfig, profile.ToolExecution)
 	}
-	tools, err := r.tools.Select(profile.Tools)
+	tools, err := r.resolveProfileTools(profile.Tools, nil)
 	if err != nil {
 		return nil, err
 	}
-	tools = slices.Clone(tools)
 	var skillIndex string
 	var skillMetas []SkillMeta
+	var loadTool agent.Tool
 	if len(profile.Skills) > 0 {
 		if r.skills == nil {
 			return nil, fmt.Errorf("%w: profile %q requires skills but Skills registry is nil", ErrInvalidConfig, profile.Name)
 		}
-		index, metas, loadTool, err := PrepareSkills(context.Background(), r.skills, profile.Skills)
+		index, metas, lt, err := PrepareSkills(context.Background(), r.skills, profile.Skills)
 		if err != nil {
 			return nil, err
 		}
 		skillIndex = index
 		skillMetas = metas
+		loadTool = lt
 		if loadTool != nil {
 			tools = append(tools, loadTool)
 		}
@@ -249,6 +308,7 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 		profile:      profile,
 		model:        ai.CloneModel(model),
 		tools:        tools,
+		loadSkill:    loadTool,
 		skillIndex:   skillIndex,
 		skillMetas:   skillMetas,
 		approver:     approver,
@@ -349,11 +409,25 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 	case fromHeader != "" && requested != fromHeader:
 		return nil, fmt.Errorf("%w: requested %q, header %q", ErrProfileMismatch, requested, fromHeader)
 	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return nil, fmt.Errorf("%w: runtime is closed", ErrInvalidConfig)
+	}
 	cp, ok := r.compiled[requested]
 	if !ok {
+		r.mu.RUnlock()
 		return nil, fmt.Errorf("%w: %s", ErrProfileNotFound, requested)
 	}
 	p := cp.profile
+	baseTools := slices.Clone(cp.tools)
+	baseLoadSkill := cp.loadSkill
+	model := ai.CloneModel(cp.model)
+	systemPrompt := cp.systemPrompt
+	skillIndex := cp.skillIndex
+	approver := cp.approver
+	r.mu.RUnlock()
+
 	streamDefaults := agent.StreamDefaults{
 		MaxTokens:      p.MaxTokens,
 		CacheRetention: p.CacheRetention,
@@ -363,16 +437,33 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 		v := *p.Temperature
 		streamDefaults.Temperature = &v
 	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("%w: runtime is closed", ErrInvalidConfig)
+	}
+	r.nextSessID++
+	sessID := r.nextSessID
+	r.mu.Unlock()
+
+	wrappedStore := &trackedStore{
+		Store: st,
+		onClose: func() {
+			r.unregisterSession(sessID)
+		},
+	}
+
 	opts := session.Options{
 		Models:               r.models,
-		Model:                ai.CloneModel(cp.model),
-		Store:                st,
+		Model:                model,
+		Store:                wrappedStore,
 		ThinkingLevel:        p.ThinkingLevel,
-		Tools:                slices.Clone(cp.tools),
-		SystemPromptBuilder:  session.StaticSystemPrompt(cp.systemPrompt),
+		Tools:                slices.Clone(baseTools),
+		SystemPromptBuilder:  session.StaticSystemPrompt(systemPrompt),
 		Compaction:           p.Compaction,
 		Retry:                p.Retry,
-		Approver:             cp.approver,
+		Approver:             approver,
 		StreamDefaults:       streamDefaults,
 		GetAPIKey:            r.cfg.GetAPIKey,
 		ToolExecution:        p.ToolExecution,
@@ -387,11 +478,32 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 			override(&opts)
 		}
 	}
-	opts.SystemPromptBuilder = resolveSystemPromptBuilder(opts.SystemPromptBuilder, cp.skillIndex)
-	if opts.Context != nil && opts.Context.OffloadStore != nil && !hasToolNamed(opts.Tools, "read_offload") {
+	opts.SystemPromptBuilder = resolveSystemPromptBuilder(opts.SystemPromptBuilder, skillIndex)
+	if err := validateNoReservedTools(opts.Tools, baseLoadSkill); err != nil {
+		return nil, err
+	}
+	if opts.Context != nil && opts.Context.OffloadStore != nil {
 		opts.Tools = append(opts.Tools, tools.NewReadOffloadTool(opts.Context.OffloadStore))
 	}
-	return session.Open(ctx, opts)
+
+	extraTools := diffExtraTools(baseTools, opts.Tools)
+	sess, err := session.Open(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if r.mcp != nil {
+		r.mu.Lock()
+		if !r.closed {
+			r.sessions[sessID] = &trackedSession{
+				id:          sessID,
+				sess:        sess,
+				profileName: requested,
+				extraTools:  extraTools,
+			}
+		}
+		r.mu.Unlock()
+	}
+	return sess, nil
 }
 
 func appendSkillIndex(prompt, skillIndex string) string {
@@ -413,12 +525,6 @@ func resolveSystemPromptBuilder(b session.SystemPromptBuilder, skillIndex string
 	default:
 		return b
 	}
-}
-
-func hasToolNamed(list []agent.Tool, name string) bool {
-	return slices.ContainsFunc(list, func(t agent.Tool) bool {
-		return t != nil && t.Declaration().Name == name
-	})
 }
 
 func cloneRawMap(in map[string]json.RawMessage) map[string]json.RawMessage {
@@ -497,25 +603,279 @@ func (r *Runtime) Skill(ctx context.Context, name string) (Skill, error) {
 	return r.skills.Get(ctx, name)
 }
 
-// Tool 按名称查找已注册的工具。
+// Tool 按名称查找已注册的工具（含 MCP 工具）。
 func (r *Runtime) Tool(name string) (agent.Tool, bool) {
-	return r.tools.Get(name)
+	if t, ok := r.tools.Get(name); ok {
+		return t, true
+	}
+	if r.mcp != nil {
+		if server, _, ok := strings.Cut(name, "__"); ok && server != "" {
+			if list, exists := r.mcp.ServerTools(server); exists {
+				for _, t := range list {
+					if t != nil && t.Declaration().Name == name {
+						return t, true
+					}
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 // ProfileSkills 返回指定 Profile 已装配的技能元数据列表副本。
 func (r *Runtime) ProfileSkills(name string) ([]SkillMeta, bool) {
+	r.mu.RLock()
 	cp, ok := r.compiled[name]
+	r.mu.RUnlock()
 	if !ok {
 		return nil, false
 	}
 	return slices.Clone(cp.skillMetas), true
 }
 
-// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开与自动注入的 load_skill）。
+// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开、MCP 工具与自动注入的 load_skill）。
 func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
+	r.mu.RLock()
 	cp, ok := r.compiled[name]
 	if !ok {
+		r.mu.RUnlock()
 		return nil, false
 	}
-	return slices.Clone(cp.tools), true
+	out := slices.Clone(cp.tools)
+	r.mu.RUnlock()
+	return out, true
+}
+
+// Close 关闭内部 MCP 连接并清理活跃会话跟踪表，幂等安全。
+func (r *Runtime) Close(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.closed = true
+	clear(r.sessions)
+	r.mu.Unlock()
+	if r.mcp != nil {
+		return r.mcp.Close(ctx)
+	}
+	return nil
+}
+
+func (r *Runtime) unregisterSession(id uint64) {
+	r.mu.Lock()
+	delete(r.sessions, id)
+	r.mu.Unlock()
+}
+
+func (r *Runtime) onMCPToolsChanged(serverName string) {
+	type pendingUpdate struct {
+		id    uint64
+		sess  *session.Session
+		tools []agent.Tool
+	}
+	var updates []pendingUpdate
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	for name, cp := range r.compiled {
+		if !profileUsesMCPServer(cp.profile.Tools, serverName) {
+			continue
+		}
+		resolved, err := r.resolveProfileTools(cp.profile.Tools, cp.loadSkill)
+		if err != nil {
+			slog.Warn("runtime: failed to refresh profile tools after mcp change",
+				"profile", name, "server", serverName, "error", err)
+			continue
+		}
+		cp.tools = resolved
+	}
+	for _, ts := range r.sessions {
+		cp, ok := r.compiled[ts.profileName]
+		if !ok || !profileUsesMCPServer(cp.profile.Tools, serverName) {
+			continue
+		}
+		merged := mergeToolLists(cp.tools, ts.extraTools)
+		updates = append(updates, pendingUpdate{
+			id:    ts.id,
+			sess:  ts.sess,
+			tools: merged,
+		})
+	}
+	r.mu.Unlock()
+
+	for _, u := range updates {
+		if err := u.sess.ScheduleTools(context.Background(), u.tools); errors.Is(err, session.ErrClosed) {
+			r.unregisterSession(u.id)
+		}
+	}
+}
+
+func (r *Runtime) resolveProfileTools(names []string, loadSkill agent.Tool) ([]agent.Tool, error) {
+	var out []agent.Tool
+	seen := make(map[string]struct{})
+	appendUnique := func(t agent.Tool) {
+		if t == nil {
+			return
+		}
+		n := t.Declaration().Name
+		if _, dup := seen[n]; dup {
+			return
+		}
+		seen[n] = struct{}{}
+		out = append(out, t)
+	}
+
+	if len(names) == 1 && names[0] == "*" {
+		local, err := r.tools.Select(names)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range local {
+			appendUnique(t)
+		}
+		if r.mcp != nil {
+			for _, srv := range r.mcp.ServerNames() {
+				list, _ := r.mcp.ServerTools(srv)
+				for _, t := range list {
+					n := t.Declaration().Name
+					if _, dup := seen[n]; dup {
+						return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, n)
+					}
+					seen[n] = struct{}{}
+					out = append(out, t)
+				}
+			}
+		}
+	} else {
+		for _, entry := range names {
+			if server, isWildcard := strings.CutSuffix(entry, "__*"); isWildcard {
+				if r.mcp == nil {
+					return nil, fmt.Errorf("%w: %s", ErrUnknownTool, entry)
+				}
+				list, ok := r.mcp.ServerTools(server)
+				if !ok {
+					return nil, fmt.Errorf("%w: %s", ErrUnknownTool, entry)
+				}
+				for _, t := range list {
+					n := t.Declaration().Name
+					if _, isLocal := r.tools.Get(n); isLocal {
+						return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, n)
+					}
+					appendUnique(t)
+				}
+				continue
+			}
+
+			if local, ok := r.tools.Get(entry); ok {
+				appendUnique(local)
+				continue
+			}
+
+			if r.mcp != nil {
+				if server, _, hasSep := strings.Cut(entry, "__"); hasSep && server != "" {
+					if list, ok := r.mcp.ServerTools(server); ok {
+						var matched agent.Tool
+						for _, t := range list {
+							if t != nil && t.Declaration().Name == entry {
+								matched = t
+								break
+							}
+						}
+						if matched != nil {
+							appendUnique(matched)
+							continue
+						}
+						if !r.mcp.ServerReady(server) {
+							continue
+						}
+					}
+				}
+			}
+			return nil, fmt.Errorf("%w: %s", ErrUnknownTool, entry)
+		}
+	}
+
+	if loadSkill != nil {
+		if _, dup := seen[loadSkill.Declaration().Name]; dup {
+			return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, loadSkill.Declaration().Name)
+		}
+		appendUnique(loadSkill)
+	}
+	return slices.Clip(out), nil
+}
+
+func validateNoReservedTools(list []agent.Tool, allowedLoadSkill agent.Tool) error {
+	for _, t := range list {
+		if t == nil {
+			continue
+		}
+		name := t.Declaration().Name
+		if !tools.IsReservedName(name) {
+			continue
+		}
+		if name == tools.LoadSkillToolName && allowedLoadSkill != nil && t == allowedLoadSkill {
+			continue
+		}
+		return fmt.Errorf("%w: %s is reserved for built-in runtime tool", ErrDuplicateTool, name)
+	}
+	return nil
+}
+
+func profileUsesMCPServer(names []string, serverName string) bool {
+	if len(names) == 1 && names[0] == "*" {
+		return true
+	}
+	prefixes := []string{serverName + "__"}
+	if sanitized, err := mcp.SanitizeIdentifier(serverName); err == nil && sanitized != serverName {
+		prefixes = append(prefixes, sanitized+"__")
+	}
+	for _, n := range names {
+		for _, prefix := range prefixes {
+			if n == prefix+"*" || strings.HasPrefix(n, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func diffExtraTools(base, final []agent.Tool) []agent.Tool {
+	baseNames := make(map[string]struct{}, len(base))
+	for _, t := range base {
+		if t != nil {
+			baseNames[t.Declaration().Name] = struct{}{}
+		}
+	}
+	var extra []agent.Tool
+	for _, t := range final {
+		if t == nil {
+			continue
+		}
+		if _, ok := baseNames[t.Declaration().Name]; !ok {
+			extra = append(extra, t)
+		}
+	}
+	return extra
+}
+
+func mergeToolLists(lists ...[]agent.Tool) []agent.Tool {
+	out := make([]agent.Tool, 0)
+	seen := make(map[string]struct{})
+	for _, list := range lists {
+		for _, t := range list {
+			if t == nil {
+				continue
+			}
+			n := t.Declaration().Name
+			if _, dup := seen[n]; dup {
+				continue
+			}
+			seen[n] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
 }

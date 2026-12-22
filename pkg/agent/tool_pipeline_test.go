@@ -695,3 +695,50 @@ func TestToolPipeline_EmitError(t *testing.T) {
 		}
 	})
 }
+
+func TestToolPipeline_MCPAnyOfAndDefsSchemaValidation(t *testing.T) {
+	t.Parallel()
+
+	mcpSchema := json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"target": { "anyOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}] },
+			"filter": { "$ref": "#/$defs/Filter" }
+		},
+		"required": ["target"],
+		"$defs": {
+			"Filter": {
+				"type": "object",
+				"properties": { "cursor": { "anyOf": [{"type": "string"}, {"type": "null"}] } }
+			}
+		}
+	}`)
+
+	var execCount int
+	tool := &stubTool{
+		decl: ai.Tool{Name: "srv__query", Parameters: mcpSchema},
+		exec: func(_ context.Context, _ ToolCall, _ func(PartialResult)) (ToolResult, error) {
+			execCount++
+			return ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
+		},
+	}
+	exec := newToolExecutor(toolExecutorConfig{Tools: []Tool{tool}})
+
+	res, _, err := exec.executeSingle(context.Background(), ai.ToolCall{
+		ID:        "tc_ok",
+		Name:      "srv__query",
+		Arguments: json.RawMessage(`{"target": 12, "filter": {"cursor": null}}`),
+	})
+	if err != nil || res.IsError || execCount != 1 {
+		t.Fatalf("合法 MCP 参数应执行成功: res=%+v err=%v execCount=%d", res, err, execCount)
+	}
+
+	badRes, _, err := exec.executeSingle(context.Background(), ai.ToolCall{
+		ID:        "tc_bad",
+		Name:      "srv__query",
+		Arguments: json.RawMessage(`{"target": 0}`),
+	})
+	if err != nil || !badRes.IsError || execCount != 1 {
+		t.Fatalf("非法 anyOf 参数应被 Schema 校验拦截: res=%+v err=%v execCount=%d", badRes, err, execCount)
+	}
+}

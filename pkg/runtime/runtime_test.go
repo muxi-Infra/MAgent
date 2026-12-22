@@ -225,24 +225,27 @@ func TestRuntimeAutoInjectsReadOffloadTool(t *testing.T) {
 		t.Fatalf("配置了 OffloadStore 时应自动注入 read_offload，实际工具: %v", s.State().Tools)
 	}
 
-	// 若调用方已显式提供 read_offload，不应重复注册。
+	// 外部通过 OpenOption 或 Config.Tools 传入保留工具名 read_offload / load_skill 应直接拦截报错。
 	customTool := tools.NewReadOffloadTool(offload)
-	s2, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}, func(o *session.Options) {
+	if _, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}, func(o *session.Options) {
 		o.Context = &session.ContextPolicy{OffloadStore: offload}
 		o.Tools = append(o.Tools, customTool)
-	})
-	if err != nil {
-		t.Fatal(err)
+	}); !errors.Is(err, ErrDuplicateTool) {
+		t.Fatalf("OpenOption 传入保留名 read_offload 应返回 ErrDuplicateTool，实际: %v", err)
 	}
-	defer func() { _ = s2.Close(context.Background()) }()
-	count := 0
-	for _, name := range s2.State().Tools {
-		if name == "read_offload" {
-			count++
+	if _, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}, func(o *session.Options) {
+		o.Tools = append(o.Tools, localEchoTool{name: "load_skill"})
+	}); !errors.Is(err, ErrDuplicateTool) {
+		t.Fatalf("OpenOption 传入保留名 load_skill 应返回 ErrDuplicateTool，实际: %v", err)
+	}
+	for _, reserved := range []string{"load_skill", "read_offload"} {
+		if _, err := New(Config{
+			Models:   models,
+			Tools:    []agent.Tool{localEchoTool{name: reserved}},
+			Profiles: []AgentProfile{{Name: "assistant", Provider: "stub", Model: "m1"}},
+		}); !errors.Is(err, ErrDuplicateTool) {
+			t.Fatalf("Config.Tools 传入保留名 %s 应返回 ErrDuplicateTool，实际: %v", reserved, err)
 		}
-	}
-	if count != 1 {
-		t.Fatalf("read_offload 不应重复注册，实际次数=%d tools=%v", count, s2.State().Tools)
 	}
 }
 

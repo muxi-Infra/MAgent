@@ -105,3 +105,43 @@ func (s *Session) SetTools(ctx context.Context, tools []Tool) error {
 	s.emit(ctx, ToolsChanged{Tools: names})
 	return nil
 }
+
+// ScheduleTools 请求更新会话工具集。
+// 会话空闲时立即替换并发射 ToolsChanged 事件；运行中或变更中时记录最新工具集，
+// 在下一轮次间隙或运行结束回到空闲态时自动生效。
+func (s *Session) ScheduleTools(ctx context.Context, tools []Tool) error {
+	if _, err := toolNames(tools); err != nil {
+		return err
+	}
+	startImmediate, err := s.life.ScheduleTools(ctx, tools)
+	if err != nil || !startImmediate {
+		return err
+	}
+	current := slices.Clone(tools)
+	if current == nil {
+		current = []Tool{}
+	}
+	for {
+		names, setErr := s.history.SetTools(current)
+		if setErr == nil {
+			s.emit(ctx, ToolsChanged{Tools: names})
+		}
+		next, more := s.life.FinishToolChangeOrTakePending()
+		if !more {
+			return setErr
+		}
+		current = next
+	}
+}
+
+func (s *Session) applyPendingTools(ctx context.Context) {
+	tools, ok := s.life.TakePendingTools()
+	if !ok {
+		return
+	}
+	names, err := s.history.SetTools(tools)
+	if err != nil {
+		return
+	}
+	s.emit(ctx, ToolsChanged{Tools: names})
+}

@@ -97,12 +97,16 @@ func TestRuntimeCreateOpenSession(t *testing.T) {
 		SystemPrompt:         "sys",
 		MaxRepeatedToolCalls: -1,
 	}
-	rt, err := New(Config{Models: models, Profiles: []AgentProfile{profile}})
+	dir := t.TempDir()
+	rt, err := New(Config{
+		Models:       models,
+		Profiles:     []AgentProfile{profile},
+		StoreFactory: jsonl.NewFactory(dir, jsonl.Options{}),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	s, err := rt.CreateSession(ctx, path, "assistant", SessionCreateOptions{ID: "sess-1", Cwd: "/tmp"})
+	s, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{ID: "sess-1", Cwd: "/tmp"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,8 +119,19 @@ func TestRuntimeCreateOpenSession(t *testing.T) {
 	if _, err := rt.OpenSession(ctx, nil, "assistant"); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("nil store: %v", err)
 	}
-	// 重新打开使用 header 中的 Profile
-	st, err := jsonl.Open(ctx, path)
+	// 通过 OpenSessionByID 使用 header 中的 Profile 重新打开
+	sByID, err := rt.OpenSessionByID(ctx, "sess-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sByID.State().Model == nil || sByID.State().Model.ID != "m1" {
+		t.Fatalf("OpenSessionByID 恢复模型异常: %+v", sByID.State().Model)
+	}
+	if err := sByID.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// 直接使用 jsonl.Open 验证底层文件与 Profile 冲突检查
+	st, err := jsonl.Open(ctx, filepath.Join(dir, "sess-1.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,15 +199,16 @@ func TestRuntimeAutoInjectsReadOffloadTool(t *testing.T) {
 	ctx := context.Background()
 	models := runtimeTestModels()
 	rt, err := New(Config{
-		Models:   models,
-		Profiles: []AgentProfile{{Name: "assistant", Provider: "stub", Model: "m1"}},
+		Models:       models,
+		Profiles:     []AgentProfile{{Name: "assistant", Provider: "stub", Model: "m1"}},
+		StoreFactory: jsonl.NewFactory(t.TempDir(), jsonl.Options{}),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	offload := session.NewFileOffloadStore(t.TempDir())
-	s, err := rt.CreateSession(ctx, filepath.Join(t.TempDir(), "s1.jsonl"), "assistant", SessionCreateOptions{}, func(o *session.Options) {
+	s, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}, func(o *session.Options) {
 		o.Context = &session.ContextPolicy{OffloadStore: offload}
 	})
 	if err != nil {
@@ -205,7 +221,7 @@ func TestRuntimeAutoInjectsReadOffloadTool(t *testing.T) {
 
 	// 若调用方已显式提供 read_offload，不应重复注册。
 	customTool := tools.NewReadOffloadTool(offload)
-	s2, err := rt.CreateSession(ctx, filepath.Join(t.TempDir(), "s2.jsonl"), "assistant", SessionCreateOptions{}, func(o *session.Options) {
+	s2, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}, func(o *session.Options) {
 		o.Context = &session.ContextPolicy{OffloadStore: offload}
 		o.Tools = append(o.Tools, customTool)
 	})
@@ -221,5 +237,22 @@ func TestRuntimeAutoInjectsReadOffloadTool(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("read_offload 不应重复注册，实际次数=%d tools=%v", count, s2.State().Tools)
+	}
+}
+
+func TestRuntimeRequiresStoreFactoryForCreateAndOpenByID(t *testing.T) {
+	ctx := context.Background()
+	rt, err := New(Config{
+		Models:   runtimeTestModels(),
+		Profiles: []AgentProfile{{Name: "assistant", Provider: "stub", Model: "m1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}); !errors.Is(err, ErrStoreFactoryRequired) {
+		t.Fatalf("CreateSession without StoreFactory = %v, want ErrStoreFactoryRequired", err)
+	}
+	if _, err := rt.OpenSessionByID(ctx, "sess-1", "assistant"); !errors.Is(err, ErrStoreFactoryRequired) {
+		t.Fatalf("OpenSessionByID without StoreFactory = %v, want ErrStoreFactoryRequired", err)
 	}
 }

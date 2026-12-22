@@ -43,6 +43,9 @@ func (e *CorruptSessionError) Unwrap() error {
 // EntryID 是会话条目的不透明唯一标识（<毫秒时间戳 base36>-<4 位随机字符>）。
 type EntryID string
 
+// CurrentVersion 是当前会话持久化格式版本号。
+const CurrentVersion = 1
+
 // SessionHeader 记录会话文件头部的元信息。
 type SessionHeader struct {
 	Version       int       `json:"version"` // v1 = 1
@@ -54,6 +57,7 @@ type SessionHeader struct {
 }
 
 // Store 是 append-only 会话树持久化介质接口。
+// 实现不得假设独占写入，多实例共享同一会话时须保证外部持久化视图一致。
 type Store interface {
 	Header(ctx context.Context) (SessionHeader, error)
 	Append(ctx context.Context, entry Entry) error
@@ -63,6 +67,12 @@ type Store interface {
 	SetLeaf(ctx context.Context, id EntryID) error
 	Children(ctx context.Context, id EntryID) ([]EntryID, error)
 	Close() error
+}
+
+// Factory 负责按会话标识新建或打开持久化 Store 实例。
+type Factory interface {
+	Create(ctx context.Context, header SessionHeader) (Store, error)
+	Open(ctx context.Context, sessionID string) (Store, error)
 }
 
 // RecordTypeLeaf 是持久化文件中分支指针切换行记录的类型标识。

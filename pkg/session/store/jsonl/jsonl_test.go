@@ -13,7 +13,14 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
+	"github.com/muxi-Infra/MAgent/pkg/session/store/storetest"
 )
+
+func TestJSONLStoreContract(t *testing.T) {
+	storetest.RunContractTests(t, func(t *testing.T) store.Factory {
+		return jsonl.NewFactory(t.TempDir(), jsonl.Options{})
+	})
+}
 
 func TestCreateAppendReopenAndTree(t *testing.T) {
 	ctx := context.Background()

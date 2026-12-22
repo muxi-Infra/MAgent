@@ -4,8 +4,6 @@ run:
   timeout: 3m
 
 linters:
-  disable:
-    - unused
   enable:
     - errcheck
     - govet
@@ -13,7 +11,22 @@ linters:
     - staticcheck
     - misspell
     - depguard
+    - unused
+    - dupl
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - dupl
+      - path: pkg/ai/json\.go
+        linters:
+          - dupl
+      - path: pkg/ai/providers/openai/provider\.go
+        linters:
+          - dupl
   settings:
+    dupl:
+      threshold: 100
     depguard:
       rules:
         schema-isolated:
@@ -48,3 +61,12 @@ linters:
           deny:
             - pkg: "github.com/muxi-Infra/MAgent/pkg/runtime"
               desc: "pkg/session 不允许反向依赖 pkg/runtime"
+        runtime-no-concrete-store:
+          files:
+            - "**/pkg/runtime/**/*.go"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
+              desc: "pkg/runtime 不允许直接依赖具体 jsonl 存储实现，应通过 store.Factory 交互"
+            - pkg: "github.com/muxi-Infra/MAgent/pkg/session/store/mysql"
+              desc: "pkg/runtime 不允许直接依赖具体 mysql 存储实现，应通过 store.Factory 交互"

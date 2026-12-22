@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/chzyer/readline"
@@ -62,8 +63,28 @@ func (h *cliSessionHolder) open(ctx context.Context) error {
 			return fmt.Errorf("打开会话失败: %w", err)
 		}
 	} else if errors.Is(statErr, os.ErrNotExist) {
-		sess, err = h.rt.CreateSession(ctx, h.sessionFile, h.profileName, runtime.SessionCreateOptions{}, h.overrides...)
+		cwd, cwdErr := os.Getwd()
+		if cwdErr != nil {
+			return fmt.Errorf("获取工作目录失败: %w", cwdErr)
+		}
+		id := strings.TrimSuffix(filepath.Base(h.sessionFile), filepath.Ext(h.sessionFile))
+		if id == "" {
+			id = fmt.Sprintf("cli-%d", time.Now().UnixMilli())
+		}
+		st, createErr := jsonl.CreateWithOptions(ctx, h.sessionFile, store.SessionHeader{
+			Version:   store.CurrentVersion,
+			ID:        id,
+			Cwd:       cwd,
+			CreatedAt: time.Now(),
+			Profile:   h.profileName,
+		}, jsonl.Options{})
+		if createErr != nil {
+			return fmt.Errorf("创建会话存储失败: %w", createErr)
+		}
+		sess, err = h.rt.OpenSession(ctx, st, h.profileName, h.overrides...)
 		if err != nil {
+			_ = st.Close()
+			_ = os.Remove(h.sessionFile)
 			return fmt.Errorf("创建会话失败: %w", err)
 		}
 	} else {

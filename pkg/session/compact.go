@@ -14,6 +14,7 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/session/compaction"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
+	"github.com/muxi-Infra/MAgent/pkg/session/transcript"
 )
 
 // compactor 封装自动/手动压缩控制与摘要器调用，不直接持有可变会话状态。
@@ -85,14 +86,14 @@ func (c *compactor) compactHistory() (compactHistory, error) {
 	// 压缩前的 Usage 包含已经被摘要替代的历史，只采用压缩后最新的有效用量。
 	usageAt, used := 0, 0
 	for i := start; i < len(path); i++ {
-		switch path[i].(type) {
-		case *store.MessageEntry, *store.BranchSummaryEntry, *store.CustomMessageEntry:
-			h.entries = append(h.entries, path[i])
-			if i >= after {
-				n := len(h.entries)
-				if m, ok := standardMessage(h.messages[n-1]).(*ai.AssistantMessage); ok && validReply(m.StopReason) && m.Usage.Total > 0 {
-					usageAt, used = n, m.Usage.Total
-				}
+		if !transcript.CanProject(path[i]) {
+			continue
+		}
+		h.entries = append(h.entries, path[i])
+		if i >= after {
+			n := len(h.entries)
+			if m, ok := standardMessage(h.messages[n-1]).(*ai.AssistantMessage); ok && validReply(m.StopReason) && m.Usage.Total > 0 {
+				usageAt, used = n, m.Usage.Total
 			}
 		}
 	}

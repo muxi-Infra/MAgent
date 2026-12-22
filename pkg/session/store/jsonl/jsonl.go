@@ -10,14 +10,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
-	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 )
 
 // CurrentVersion 是当前 JSONL 会话文件格式版本号。
-const CurrentVersion = 1
+const CurrentVersion = store.CurrentVersion
 
 var (
 	errNilEntry     = errors.New("jsonl: entry is nil")
@@ -56,6 +56,43 @@ type Options struct {
 
 func (o Options) syncEnabled() bool {
 	return !o.NoSync
+}
+
+// Factory 基于固定目录将 sessionID 映射为 <dir>/<sessionID>.jsonl 实现 store.Factory。
+type Factory struct {
+	dir  string
+	opts Options
+}
+
+// NewFactory 创建以 dir 为根目录的 JSONL 存储工厂。
+func NewFactory(dir string, opts Options) *Factory {
+	return &Factory{dir: dir, opts: opts}
+}
+
+func (f *Factory) pathFor(sessionID string) (string, error) {
+	id := strings.TrimSpace(sessionID)
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return "", fmt.Errorf("jsonl: invalid session id %q", sessionID)
+	}
+	return filepath.Join(f.dir, id+".jsonl"), nil
+}
+
+// Create 按 header.ID 在工厂目录下创建新的 JSONL 会话文件。
+func (f *Factory) Create(ctx context.Context, header store.SessionHeader) (store.Store, error) {
+	path, err := f.pathFor(header.ID)
+	if err != nil {
+		return nil, err
+	}
+	return CreateWithOptions(ctx, path, header, f.opts)
+}
+
+// Open 按 sessionID 打开工厂目录下已有的 JSONL 会话文件。
+func (f *Factory) Open(ctx context.Context, sessionID string) (store.Store, error) {
+	path, err := f.pathFor(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return OpenWithOptions(ctx, path, f.opts)
 }
 
 // Store 是基于 append-only JSONL 文件的 store.Store 实现。
@@ -391,7 +428,7 @@ func (s *Store) parseAndIndexLine(data []byte, lineNum int) error {
 		return nil
 	}
 
-	entry, err := unmarshalEntry(store.EntryType(probe.Type), data)
+	entry, err := store.UnmarshalEntry(store.EntryType(probe.Type), data)
 	if err != nil {
 		return &store.CorruptSessionError{Line: lineNum, Err: err}
 	}
@@ -462,7 +499,7 @@ func (s *Store) Append(ctx context.Context, entry store.Entry) error {
 		}
 	}
 
-	data, err := marshalEntry(entry)
+	data, err := store.MarshalEntry(entry)
 	if err != nil {
 		return err
 	}
@@ -603,129 +640,4 @@ func (s *Store) Close() error {
 		return closeErr
 	}
 	return unlockErr
-}
-
-func marshalEntry(entry store.Entry) ([]byte, error) {
-	switch e := entry.(type) {
-	case *store.MessageEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.MessageEntry
-		}{Type: store.EntryTypeMessage, MessageEntry: e})
-	case *store.CompactionEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.CompactionEntry
-		}{Type: store.EntryTypeCompaction, CompactionEntry: e})
-	case *store.BranchSummaryEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.BranchSummaryEntry
-		}{Type: store.EntryTypeBranchSummary, BranchSummaryEntry: e})
-	case *store.CustomMessageEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.CustomMessageEntry
-		}{Type: store.EntryTypeCustomMessage, CustomMessageEntry: e})
-	case *store.ModelChangeEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.ModelChangeEntry
-		}{Type: store.EntryTypeModelChange, ModelChangeEntry: e})
-	case *store.ThinkingLevelChangeEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.ThinkingLevelChangeEntry
-		}{Type: store.EntryTypeThinkingLevelChange, ThinkingLevelChangeEntry: e})
-	case *store.SessionInfoEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.SessionInfoEntry
-		}{Type: store.EntryTypeSessionInfo, SessionInfoEntry: e})
-	case *store.LabelEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.LabelEntry
-		}{Type: store.EntryTypeLabel, LabelEntry: e})
-	case *store.CustomEntry:
-		return json.Marshal(struct {
-			Type store.EntryType `json:"type"`
-			*store.CustomEntry
-		}{Type: store.EntryTypeCustom, CustomEntry: e})
-	default:
-		return nil, fmt.Errorf("jsonl: unsupported entry type %T", entry)
-	}
-}
-
-func unmarshalEntry(typ store.EntryType, data []byte) (store.Entry, error) {
-	switch typ {
-	case store.EntryTypeMessage:
-		var e store.MessageEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeCompaction:
-		var e store.CompactionEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeBranchSummary:
-		var e store.BranchSummaryEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeCustomMessage:
-		var wire struct {
-			store.BaseEntry
-			CustomType string          `json:"customType"`
-			Content    ai.Contents     `json:"content"`
-			Display    bool            `json:"display"`
-			Details    json.RawMessage `json:"details,omitempty"`
-		}
-		if err := json.Unmarshal(data, &wire); err != nil {
-			return nil, err
-		}
-		return &store.CustomMessageEntry{
-			BaseEntry:  wire.BaseEntry,
-			CustomType: wire.CustomType,
-			Content:    wire.Content,
-			Display:    wire.Display,
-			Details:    wire.Details,
-		}, nil
-	case store.EntryTypeModelChange:
-		var e store.ModelChangeEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeThinkingLevelChange:
-		var e store.ThinkingLevelChangeEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeSessionInfo:
-		var e store.SessionInfoEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeLabel:
-		var e store.LabelEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	case store.EntryTypeCustom:
-		var e store.CustomEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, err
-		}
-		return &e, nil
-	default:
-		return nil, fmt.Errorf("unknown entry type %q", typ)
-	}
 }

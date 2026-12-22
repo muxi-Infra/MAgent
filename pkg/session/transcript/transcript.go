@@ -176,38 +176,55 @@ func tracePath(byID map[store.EntryID]store.Entry, leafID store.EntryID) ([]stor
 	return rev, nil
 }
 
-func entryToAgentMessage(e store.Entry, roles map[string]RoleDecoder) (agent.AgentMessage, bool, error) {
-	switch v := e.(type) {
-	case *store.MessageEntry:
-		msg, err := decodeMessageEntry(v, roles)
-		if err != nil {
-			return nil, false, err
-		}
-		return msg, true, nil
-	case *store.BranchSummaryEntry:
+type entryProjector func(e store.Entry, roles map[string]RoleDecoder) (agent.AgentMessage, error)
+
+// entryProjectors 集中声明会投影进模型上下文的条目类型，新增可投影条目只需在此注册。
+var entryProjectors = map[store.EntryType]entryProjector{
+	store.EntryTypeMessage: func(e store.Entry, roles map[string]RoleDecoder) (agent.AgentMessage, error) {
+		return decodeMessageEntry(e.(*store.MessageEntry), roles)
+	},
+	store.EntryTypeBranchSummary: func(e store.Entry, _ map[string]RoleDecoder) (agent.AgentMessage, error) {
+		v := e.(*store.BranchSummaryEntry)
 		return BranchSummaryMessage{
 			Summary:   v.Summary,
 			FromID:    v.FromID,
 			Timestamp: v.Timestamp,
-		}, true, nil
-	case *store.CustomMessageEntry:
+		}, nil
+	},
+	store.EntryTypeCustomMessage: func(e store.Entry, _ map[string]RoleDecoder) (agent.AgentMessage, error) {
+		v := e.(*store.CustomMessageEntry)
 		return CustomAgentMessage{
 			CustomType: v.CustomType,
 			Content:    v.Content,
 			Display:    v.Display,
 			Details:    v.Details,
 			Timestamp:  v.Timestamp,
-		}, true, nil
-	case *store.CompactionEntry,
-		*store.ModelChangeEntry,
-		*store.ThinkingLevelChangeEntry,
-		*store.SessionInfoEntry,
-		*store.LabelEntry,
-		*store.CustomEntry:
-		return nil, false, nil
-	default:
+		}, nil
+	},
+}
+
+// CanProject 报告给定条目类型是否会投影为转录中的 AgentMessage。
+func CanProject(e store.Entry) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := entryProjectors[e.Type()]
+	return ok
+}
+
+func entryToAgentMessage(e store.Entry, roles map[string]RoleDecoder) (agent.AgentMessage, bool, error) {
+	if e == nil {
 		return nil, false, nil
 	}
+	proj, ok := entryProjectors[e.Type()]
+	if !ok {
+		return nil, false, nil
+	}
+	msg, err := proj(e, roles)
+	if err != nil {
+		return nil, false, err
+	}
+	return msg, true, nil
 }
 
 // DecodeStandardMessage 按标准模型角色将原始 JSON 载荷解码为 ai.Message。

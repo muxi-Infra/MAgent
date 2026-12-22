@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -419,32 +418,24 @@ func (h *historyStore) BuildRunMessages() ([]agent.AgentMessage, error) {
 	return history.Messages, nil
 }
 
-// replayMessages 只串联消息副本，跳过配置和压缩记录，不改变原分支。
+// replayMessages 只串联可投影消息副本，跳过配置和压缩记录，不改变原分支。
 func (h *historyStore) replayMessages(path []store.Entry) (transcript.Result, error) {
 	var leaf store.EntryID
 	entries := make([]store.Entry, 0, len(path))
 	for i, entry := range path {
-		switch e := entry.(type) {
-		case *store.MessageEntry:
-			v := *e
-			if v.ID == "" {
-				// 首轮暂存消息尚无持久化 ID，仅在此次重放中按位置编号。
-				v.ID = store.EntryID(strconv.Itoa(i + 1))
-			}
-			v.ParentID = leaf
-			entries = append(entries, &v)
-		case *store.CustomMessageEntry:
-			v := *e
-			v.ParentID = leaf
-			entries = append(entries, &v)
-		case *store.BranchSummaryEntry:
-			v := *e
-			v.ParentID = leaf
-			entries = append(entries, &v)
-		default:
+		if !transcript.CanProject(entry) {
 			continue
 		}
-		leaf = entries[len(entries)-1].Base().ID
+		cloned := store.CloneEntry(entry)
+		base := cloned.Base()
+		if base.ID == "" && entry.Type() == store.EntryTypeMessage {
+			// 首轮暂存消息尚无持久化 ID，仅在此次重放中按位置编号。
+			base.ID = store.EntryID(strconv.Itoa(i + 1))
+		}
+		base.ParentID = leaf
+		store.SetBase(cloned, base)
+		entries = append(entries, cloned)
+		leaf = base.ID
 	}
 	return h.replay(entries, leaf)
 }
@@ -561,50 +552,9 @@ func (h *historyStore) EntriesSnapshot(since store.EntryID, active bool) (Entrie
 	}
 	out := Entries{LeafID: leaf, Items: make([]store.Entry, len(items))}
 	for i, item := range items {
-		out.Items[i] = cloneEntry(item)
+		out.Items[i] = store.CloneEntry(item)
 	}
 	return out, nil
-}
-
-func cloneEntry(entry store.Entry) store.Entry {
-	switch e := entry.(type) {
-	case *store.MessageEntry:
-		v := *e
-		v.Payload = bytes.Clone(e.Payload)
-		return &v
-	case *store.CustomMessageEntry:
-		v := *e
-		v.Content, v.Details = ai.CloneContents(e.Content), bytes.Clone(e.Details)
-		return &v
-	case *store.CompactionEntry:
-		v := *e
-		v.System.Sections = slices.Clone(e.System.Sections)
-		v.System.Tools = cloneDeclarations(e.System.Tools)
-		v.Usage, v.Details = e.Usage.Clone(), bytes.Clone(e.Details)
-		return &v
-	case *store.BranchSummaryEntry:
-		v := *e
-		v.Usage, v.Details = e.Usage.Clone(), bytes.Clone(e.Details)
-		return &v
-	case *store.CustomEntry:
-		v := *e
-		v.Data = bytes.Clone(e.Data)
-		return &v
-	case *store.ThinkingLevelChangeEntry:
-		v := *e
-		return &v
-	case *store.ModelChangeEntry:
-		v := *e
-		v.Snapshot = cloneModel(e.Snapshot)
-		return &v
-	case *store.SessionInfoEntry:
-		v := *e
-		return &v
-	case *store.LabelEntry:
-		v := *e
-		return &v
-	}
-	return entry
 }
 
 func newBase(parent store.EntryID) store.BaseEntry {
@@ -617,19 +567,16 @@ func newBase(parent store.EntryID) store.BaseEntry {
 
 // AppendEntry 由运行或空闲配置变更独占写入权。只有成功写入的条目才推进叶节点。
 func (h *historyStore) AppendEntry(ctx context.Context, entry store.Entry) error {
-	base := newBase(h.LeafID())
-	switch e := entry.(type) {
-	case *store.MessageEntry:
-		e.BaseEntry = base
-	case *store.ModelChangeEntry:
-		e.BaseEntry = base
-	case *store.ThinkingLevelChangeEntry:
-		e.BaseEntry = base
-	case *store.CompactionEntry:
-		e.BaseEntry = base
+	if entry == nil {
+		return fmt.Errorf("session: unsupported entry %T", entry)
+	}
+	switch entry.Type() {
+	case store.EntryTypeMessage, store.EntryTypeModelChange, store.EntryTypeThinkingLevelChange, store.EntryTypeCompaction:
 	default:
 		return fmt.Errorf("session: unsupported entry %T", entry)
 	}
+	base := newBase(h.LeafID())
+	store.SetBase(entry, base)
 	if err := h.store.Append(ctx, entry); err != nil {
 		return err
 	}

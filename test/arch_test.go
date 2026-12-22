@@ -3,8 +3,13 @@ package arch_test
 import (
 	"bytes"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -65,6 +70,14 @@ func TestPackageDependencyBoundaries(t *testing.T) {
 				modulePrefix + "runtime",
 			},
 		},
+		{
+			// pkg/runtime 不允许直接依赖具体存储适配器，应通过 store.Factory 交互。
+			sourcePrefix: modulePrefix + "runtime",
+			forbiddenPrefix: []string{
+				modulePrefix + "session/store/jsonl",
+				modulePrefix + "session/store/mysql",
+			},
+		},
 	}
 
 	for _, pkg := range pkgs {
@@ -109,4 +122,80 @@ func listPackages(t *testing.T, pattern string) []goPackage {
 // matchPrefix 按完整包路径段匹配，避免把 pkg/ai 误匹配成 pkg/ai_extra。
 func matchPrefix(path, prefix string) bool {
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+// TestNoScatteredEntryTypeSwitches 禁止在白名单之外的业务文件中散落对 store.*Entry 的类型 switch。
+func TestNoScatteredEntryTypeSwitches(t *testing.T) {
+	allowed := map[string]bool{
+		"pkg/session/store/codec.go":           true,
+		"pkg/session/transcript/transcript.go": true,
+		"pkg/session/compaction/compaction.go": true,
+		"pkg/session/history.go":               true,
+	}
+
+	root := filepath.Clean("..")
+	sessionDir := filepath.Join(root, "pkg", "session")
+	fset := token.NewFileSet()
+
+	err := filepath.WalkDir(sessionDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if allowed[rel] {
+			return nil
+		}
+
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			ts, ok := n.(*ast.TypeSwitchStmt)
+			if !ok || ts.Body == nil {
+				return true
+			}
+			for _, stmt := range ts.Body.List {
+				cc, ok := stmt.(*ast.CaseClause)
+				if !ok {
+					continue
+				}
+				for _, expr := range cc.List {
+					if isStoreEntryStarExpr(expr) {
+						pos := fset.Position(cc.Pos())
+						t.Errorf("%s:%d 禁止新增散落的 store.*Entry 类型 switch，请复用 store.MarshalEntry/UnmarshalEntry/CloneEntry/SetBase 或 transcript.CanProject", rel, pos.Line)
+						return false
+					}
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("扫描 pkg/session 失败: %v", err)
+	}
+}
+
+func isStoreEntryStarExpr(expr ast.Expr) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		pkgIdent, ok := x.X.(*ast.Ident)
+		return ok && pkgIdent.Name == "store" && strings.HasSuffix(x.Sel.Name, "Entry")
+	case *ast.Ident:
+		return strings.HasSuffix(x.Name, "Entry")
+	default:
+		return false
+	}
 }

@@ -20,20 +20,20 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
-	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
 )
 
 var (
-	ErrInvalidConfig    = errors.New("runtime: invalid config")
-	ErrProfileNotFound  = errors.New("runtime: profile not found")
-	ErrProfileRequired  = errors.New("runtime: profile required")
-	ErrProfileMismatch  = errors.New("runtime: profile mismatch")
-	ErrDuplicateProfile = errors.New("runtime: duplicate profile")
-	ErrDuplicateTool    = errors.New("runtime: duplicate tool")
-	ErrUnknownTool      = errors.New("runtime: unknown tool")
-	ErrUnknownSkill     = errors.New("runtime: unknown skill")
-	ErrUnknownModel     = errors.New("runtime: unknown model")
-	ErrNotImplemented   = errors.New("runtime: not implemented")
+	ErrInvalidConfig        = errors.New("runtime: invalid config")
+	ErrStoreFactoryRequired = errors.New("runtime: store factory is required")
+	ErrProfileNotFound      = errors.New("runtime: profile not found")
+	ErrProfileRequired      = errors.New("runtime: profile required")
+	ErrProfileMismatch      = errors.New("runtime: profile mismatch")
+	ErrDuplicateProfile     = errors.New("runtime: duplicate profile")
+	ErrDuplicateTool        = errors.New("runtime: duplicate tool")
+	ErrUnknownTool          = errors.New("runtime: unknown tool")
+	ErrUnknownSkill         = errors.New("runtime: unknown skill")
+	ErrUnknownModel         = errors.New("runtime: unknown model")
+	ErrNotImplemented       = errors.New("runtime: not implemented")
 )
 
 // OpenOption 允许在 OpenSession 时按需覆盖装配出的 session.Options。
@@ -49,6 +49,7 @@ type Config struct {
 	PromptHandler ApprovalPromptHandler
 	GetAPIKey     func(ctx context.Context, provider ai.ProviderID) (string, error)
 	Host          session.Host
+	StoreFactory  store.Factory
 }
 
 type compiledProfile struct {
@@ -211,8 +212,11 @@ type SessionCreateOptions struct {
 	ParentSession string
 }
 
-// CreateSession 创建会话文件并按 Profile 打开会话。
-func (r *Runtime) CreateSession(ctx context.Context, path, profileName string, opts SessionCreateOptions, overrides ...OpenOption) (*session.Session, error) {
+// CreateSession 通过配置的 StoreFactory 创建会话并按 Profile 打开。
+func (r *Runtime) CreateSession(ctx context.Context, profileName string, opts SessionCreateOptions, overrides ...OpenOption) (*session.Session, error) {
+	if r.cfg.StoreFactory == nil {
+		return nil, ErrStoreFactoryRequired
+	}
 	if _, ok := r.compiled[profileName]; !ok {
 		return nil, fmt.Errorf("%w: %s", ErrProfileNotFound, profileName)
 	}
@@ -229,21 +233,37 @@ func (r *Runtime) CreateSession(ctx context.Context, path, profileName string, o
 		id = strconv.FormatInt(time.Now().UnixMilli(), 36) + "-" + rand.Text()[:4]
 	}
 	header := store.SessionHeader{
-		Version:       jsonl.CurrentVersion,
+		Version:       store.CurrentVersion,
 		ID:            id,
 		Cwd:           cwd,
 		CreatedAt:     time.Now(),
 		ParentSession: opts.ParentSession,
 		Profile:       profileName,
 	}
-	st, err := jsonl.CreateWithOptions(ctx, path, header, jsonl.Options{})
+	st, err := r.cfg.StoreFactory.Create(ctx, header)
 	if err != nil {
 		return nil, err
 	}
 	s, err := r.OpenSession(ctx, st, profileName, overrides...)
 	if err != nil {
 		_ = st.Close()
-		_ = os.Remove(path)
+		return nil, err
+	}
+	return s, nil
+}
+
+// OpenSessionByID 通过配置的 StoreFactory 按 sessionID 打开并装配会话。
+func (r *Runtime) OpenSessionByID(ctx context.Context, sessionID, profileName string, overrides ...OpenOption) (*session.Session, error) {
+	if r.cfg.StoreFactory == nil {
+		return nil, ErrStoreFactoryRequired
+	}
+	st, err := r.cfg.StoreFactory.Open(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	s, err := r.OpenSession(ctx, st, profileName, overrides...)
+	if err != nil {
+		_ = st.Close()
 		return nil, err
 	}
 	return s, nil

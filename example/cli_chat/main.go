@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unicode"
 
 	"github.com/chzyer/readline"
@@ -21,7 +20,6 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
 	"github.com/muxi-Infra/MAgent/pkg/session"
-	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
 )
 
@@ -42,6 +40,7 @@ type cliSessionHolder struct {
 	profileName string
 	overrides   []runtime.OpenOption
 	model       *ai.Model
+	sessionID   string
 	sessionFile string
 	tools       []agent.Tool
 	printer     *streamPrinter
@@ -49,46 +48,14 @@ type cliSessionHolder struct {
 }
 
 func (h *cliSessionHolder) open(ctx context.Context) error {
-	var sess *session.Session
-	var err error
-	if _, statErr := os.Stat(h.sessionFile); statErr == nil {
-		var st store.Store
-		st, err = jsonl.OpenWithOptions(ctx, h.sessionFile, jsonl.Options{RecoverTruncatedTail: true})
+	sess, err := h.rt.OpenSessionByID(ctx, h.sessionID, h.profileName, h.overrides...)
+	if errors.Is(err, os.ErrNotExist) {
+		sess, err = h.rt.CreateSession(ctx, h.profileName, runtime.SessionCreateOptions{ID: h.sessionID}, h.overrides...)
 		if err != nil {
-			return fmt.Errorf("打开会话存储失败: %w", err)
-		}
-		sess, err = h.rt.OpenSession(ctx, st, h.profileName, h.overrides...)
-		if err != nil {
-			_ = st.Close()
-			return fmt.Errorf("打开会话失败: %w", err)
-		}
-	} else if errors.Is(statErr, os.ErrNotExist) {
-		cwd, cwdErr := os.Getwd()
-		if cwdErr != nil {
-			return fmt.Errorf("获取工作目录失败: %w", cwdErr)
-		}
-		id := strings.TrimSuffix(filepath.Base(h.sessionFile), filepath.Ext(h.sessionFile))
-		if id == "" {
-			id = fmt.Sprintf("cli-%d", time.Now().UnixMilli())
-		}
-		st, createErr := jsonl.CreateWithOptions(ctx, h.sessionFile, store.SessionHeader{
-			Version:   store.CurrentVersion,
-			ID:        id,
-			Cwd:       cwd,
-			CreatedAt: time.Now(),
-			Profile:   h.profileName,
-		}, jsonl.Options{})
-		if createErr != nil {
-			return fmt.Errorf("创建会话存储失败: %w", createErr)
-		}
-		sess, err = h.rt.OpenSession(ctx, st, h.profileName, h.overrides...)
-		if err != nil {
-			_ = st.Close()
-			_ = os.Remove(h.sessionFile)
 			return fmt.Errorf("创建会话失败: %w", err)
 		}
-	} else {
-		return fmt.Errorf("检查会话文件失败: %w", statErr)
+	} else if err != nil {
+		return fmt.Errorf("打开会话失败: %w", err)
 	}
 	unsub := sess.Subscribe(h.printer.onEvent)
 
@@ -182,34 +149,6 @@ func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.
 		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("获取工作目录失败: %w", err)
 	}
 
-	allProfiles, err := runtime.LoadProfilesFromDir(cfg.profileDir)
-	if err != nil {
-		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("加载 Profile 失败: %w", err)
-	}
-	var profile runtime.AgentProfile
-	found := false
-	for i := range allProfiles {
-		if allProfiles[i].Name == cfg.profileName {
-			profile = allProfiles[i]
-			found = true
-		}
-		if allProfiles[i].Provider == "" {
-			allProfiles[i].Provider = provider.ID()
-		}
-		if allProfiles[i].Model == "" {
-			allProfiles[i].Model = detectedModel.ID
-		}
-	}
-	if !found {
-		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("%w: %s", runtime.ErrProfileNotFound, cfg.profileName)
-	}
-	if profile.Provider == "" {
-		profile.Provider = provider.ID()
-	}
-	if profile.Model == "" {
-		profile.Model = detectedModel.ID
-	}
-
 	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}})
 	registered := ai.CloneModel(detectedModel)
 	if existing, ok := models.ChatModel(detectedModel.Provider, detectedModel.ID); ok {
@@ -221,29 +160,29 @@ func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.
 	if err := models.Register(registered); err != nil {
 		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("注册模型失败: %w", err)
 	}
-	model, ok := models.ChatModel(profile.Provider, profile.Model)
-	if !ok {
-		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("%w: %s/%s", runtime.ErrUnknownModel, profile.Provider, profile.Model)
-	}
 
 	var skillReg runtime.SkillRegistry
-	var skillMetas []runtime.SkillMeta
-	if len(profile.Skills) > 0 && strings.TrimSpace(cfg.skillsDir) != "" {
+	if strings.TrimSpace(cfg.skillsDir) != "" {
 		skillReg = runtime.NewSkillRegistryFromFS(os.DirFS(cfg.skillsDir), ".")
-		_, metas, _, err := runtime.PrepareSkills(ctx, skillReg, profile.Skills)
-		if err != nil {
-			return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("加载技能失败: %w", err)
-		}
-		skillMetas = metas
 	}
+
+	sessionDir := filepath.Dir(cfg.sessionFile)
+	sessionID := strings.TrimSuffix(filepath.Base(cfg.sessionFile), filepath.Ext(cfg.sessionFile))
+	if sessionID == "" || sessionID == "." || sessionID == ".." {
+		sessionID = "cli-session"
+	}
+	sessionFile := filepath.Join(sessionDir, sessionID+".jsonl")
 
 	host := &cliHost{}
 	rt, err := runtime.New(runtime.Config{
-		Models:   models,
-		Tools:    newWorkspaceTools(cwd),
-		Profiles: allProfiles,
-		Skills:   skillReg,
-		Host:     host,
+		Models:          models,
+		DefaultProvider: provider.ID(),
+		DefaultModel:    detectedModel.ID,
+		Tools:           newWorkspaceTools(cwd),
+		ProfileDirs:     []string{cfg.profileDir},
+		Skills:          skillReg,
+		Host:            host,
+		StoreFactory:    jsonl.NewFactory(sessionDir, jsonl.Options{RecoverTruncatedTail: true}),
 		PromptHandler: func(ctx context.Context, req session.ApprovalRequest) (session.Approval, error) {
 			ok, err := host.Confirm(ctx, fmt.Sprintf("允许调用工具 %s?", req.ToolName), string(req.Arguments))
 			if err != nil {
@@ -259,22 +198,20 @@ func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.
 		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("初始化 Runtime 失败: %w", err)
 	}
 
-	var selectedTools []agent.Tool
-	for _, name := range profile.Tools {
-		if t, ok := rt.Tool(name); ok {
-			selectedTools = append(selectedTools, t)
-		}
+	profile, ok := rt.Profile(cfg.profileName)
+	if !ok {
+		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("%w: %s", runtime.ErrProfileNotFound, cfg.profileName)
 	}
+	model, ok := models.ChatModel(profile.Provider, profile.Model)
+	if !ok {
+		return runtime.AgentProfile{}, nil, nil, nil, fmt.Errorf("%w: %s/%s", runtime.ErrUnknownModel, profile.Provider, profile.Model)
+	}
+	selectedTools, _ := rt.ProfileTools(cfg.profileName)
+	skillMetas, _ := rt.ProfileSkills(cfg.profileName)
 
 	var overrides []runtime.OpenOption
 	if strings.TrimSpace(cfg.systemOverride) != "" {
-		prompt := cfg.systemOverride
-		if index := runtime.FormatSkillIndex(skillMetas); index != "" {
-			prompt = prompt + "\n\n" + index
-		}
-		overrides = append(overrides, func(o *session.Options) {
-			o.SystemPromptBuilder = session.StaticSystemPrompt(prompt)
-		})
+		overrides = append(overrides, runtime.WithSystemPrompt(cfg.systemOverride))
 	}
 
 	holder := &cliSessionHolder{
@@ -282,7 +219,8 @@ func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.
 		profileName: profile.Name,
 		overrides:   overrides,
 		model:       model,
-		sessionFile: cfg.sessionFile,
+		sessionID:   sessionID,
+		sessionFile: sessionFile,
 		tools:       selectedTools,
 		printer:     newStreamPrinter(),
 		host:        host,
@@ -290,7 +228,7 @@ func assembleCLI(ctx context.Context, cfg cliConfig) (runtime.AgentProfile, *ai.
 	if err := holder.open(ctx); err != nil {
 		return runtime.AgentProfile{}, nil, nil, nil, err
 	}
-	return profile, model, holder, skillMetas, nil
+	return *profile, model, holder, skillMetas, nil
 }
 
 // watchSignals 在生成期间按 Ctrl+C 中断本次输出；空闲时优雅关闭会话并退出。
@@ -477,19 +415,6 @@ func resolveDefaultDir(explicit string, candidates ...string) string {
 		}
 	}
 	return candidates[0]
-}
-
-func loadSelectedProfile(dir, name string) (runtime.AgentProfile, error) {
-	profiles, err := runtime.LoadProfilesFromDir(dir)
-	if err != nil {
-		return runtime.AgentProfile{}, err
-	}
-	for _, p := range profiles {
-		if p.Name == name {
-			return p, nil
-		}
-	}
-	return runtime.AgentProfile{}, fmt.Errorf("%w: %s", runtime.ErrProfileNotFound, name)
 }
 
 func printBanner(profile runtime.AgentProfile, model *ai.Model, tools []agent.Tool, skills []runtime.SkillMeta, sessionFile string) {

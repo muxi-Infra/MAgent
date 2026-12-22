@@ -5,9 +5,11 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"github.com/muxi-Infra/MAgent/pkg/session"
@@ -15,8 +17,9 @@ import (
 )
 
 type stubProvider struct {
-	id     ai.ProviderID
-	models []*ai.Model
+	id       ai.ProviderID
+	models   []*ai.Model
+	onStream func(ai.RequestContext)
 }
 
 func (p *stubProvider) ID() ai.ProviderID          { return p.id }
@@ -24,13 +27,16 @@ func (p *stubProvider) Name() string               { return string(p.id) }
 func (p *stubProvider) BaseURL() string            { return "" }
 func (p *stubProvider) Headers() map[string]string { return nil }
 func (p *stubProvider) ChatModels() []*ai.Model    { return p.models }
-func (p *stubProvider) Stream(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
-	stream, _ := ai.NewAssistantMessageEventStream()
+func (p *stubProvider) Stream(_ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
+	if p.onStream != nil {
+		p.onStream(req)
+	}
+	stream, sink := ai.NewAssistantMessageEventStream()
+	sink.Done(&ai.AssistantMessage{StopReason: ai.StopReasonStop})
 	return stream
 }
-func (p *stubProvider) StreamSimple(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
-	stream, _ := ai.NewAssistantMessageEventStream()
-	return stream
+func (p *stubProvider) StreamSimple(_ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
+	return p.Stream(nil, req, ai.StreamOptions{})
 }
 
 func runtimeTestModels() *ai.Models {
@@ -254,5 +260,168 @@ func TestRuntimeRequiresStoreFactoryForCreateAndOpenByID(t *testing.T) {
 	}
 	if _, err := rt.OpenSessionByID(ctx, "sess-1", "assistant"); !errors.Is(err, ErrStoreFactoryRequired) {
 		t.Fatalf("OpenSessionByID without StoreFactory = %v, want ErrStoreFactoryRequired", err)
+	}
+}
+
+func TestRuntimeDefaultProviderAndModelFallback(t *testing.T) {
+	p := &stubProvider{id: "stub", models: []*ai.Model{
+		{BaseModel: ai.BaseModel{Provider: "stub", ID: "m1"}, ContextWindow: 1000, MaxTokens: 100},
+		{BaseModel: ai.BaseModel{Provider: "stub", ID: "m2"}, ContextWindow: 1000, MaxTokens: 100},
+	}}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+
+	if _, err := New(Config{
+		Models:   models,
+		Profiles: []AgentProfile{{Name: "missing-default"}},
+	}); !errors.Is(err, ErrUnknownModel) {
+		t.Fatalf("缺少默认 Provider/Model 应返回 ErrUnknownModel: %v", err)
+	}
+
+	rt, err := New(Config{
+		Models:          models,
+		DefaultProvider: "stub",
+		DefaultModel:    "m1",
+		Profiles: []AgentProfile{
+			{Name: "fallback-both"},
+			{Name: "fallback-provider", Model: "m2"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	both, ok := rt.Profile("fallback-both")
+	if !ok || both.Provider != "stub" || both.Model != "m1" {
+		t.Fatalf("rt.Profile(fallback-both) = %+v, ok=%v, want stub/m1", both, ok)
+	}
+	provOnly, ok := rt.Profile("fallback-provider")
+	if !ok || provOnly.Provider != "stub" || provOnly.Model != "m2" {
+		t.Fatalf("rt.Profile(fallback-provider) = %+v, ok=%v, want stub/m2", provOnly, ok)
+	}
+}
+
+func TestRuntimeProfileSkillsAndTools(t *testing.T) {
+	skills := NewMemorySkillRegistry(
+		Skill{SkillMeta: SkillMeta{Name: "helper", Description: "协助排查"}, Content: "detail"},
+	)
+	rt, err := New(Config{
+		Models:          runtimeTestModels(),
+		DefaultProvider: "stub",
+		DefaultModel:    "m1",
+		Tools:           []agent.Tool{&stubTool{name: "read"}, &stubTool{name: "write"}},
+		Skills:          skills,
+		Profiles: []AgentProfile{
+			{Name: "assistant", Tools: []string{"*"}, Skills: []string{"helper"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := rt.ProfileSkills("missing"); ok || got != nil {
+		t.Fatalf("ProfileSkills(missing) = %+v, %v, want nil, false", got, ok)
+	}
+	if got, ok := rt.ProfileTools("missing"); ok || got != nil {
+		t.Fatalf("ProfileTools(missing) = %+v, %v, want nil, false", got, ok)
+	}
+
+	gotSkills, ok := rt.ProfileSkills("assistant")
+	if !ok || len(gotSkills) != 1 || gotSkills[0].Name != "helper" {
+		t.Fatalf("ProfileSkills(assistant) = %+v, %v", gotSkills, ok)
+	}
+	gotSkills[0].Name = "mutated"
+	againSkills, _ := rt.ProfileSkills("assistant")
+	if againSkills[0].Name != "helper" {
+		t.Fatalf("修改 ProfileSkills 返回切片不应影响 Runtime 内部状态: %+v", againSkills)
+	}
+
+	gotTools, ok := rt.ProfileTools("assistant")
+	if !ok {
+		t.Fatal("ProfileTools(assistant) should succeed")
+	}
+	var names []string
+	for _, tool := range gotTools {
+		names = append(names, tool.Declaration().Name)
+	}
+	wantNames := []string{"read", "write", "load_skill"}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("ProfileTools(assistant) = %v, want %v", names, wantNames)
+	}
+	gotTools[0] = nil
+	againTools, _ := rt.ProfileTools("assistant")
+	if againTools[0] == nil || againTools[0].Declaration().Name != "read" {
+		t.Fatalf("修改 ProfileTools 返回切片不应影响 Runtime 内部状态: %+v", againTools)
+	}
+}
+
+func TestRuntimeSystemPromptOptions(t *testing.T) {
+	ctx := context.Background()
+	var captured string
+	p := &stubProvider{
+		id: "stub",
+		models: []*ai.Model{
+			{BaseModel: ai.BaseModel{Provider: "stub", ID: "m1"}, ContextWindow: 1000, MaxTokens: 100},
+		},
+		onStream: func(req ai.RequestContext) {
+			captured = req.System.Text
+		},
+	}
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+	skills := NewMemorySkillRegistry(
+		Skill{SkillMeta: SkillMeta{Name: "helper", Description: "协助排查"}, Content: "detail"},
+	)
+	rt, err := New(Config{
+		Models:          models,
+		DefaultProvider: "stub",
+		DefaultModel:    "m1",
+		Skills:          skills,
+		StoreFactory:    jsonl.NewFactory(t.TempDir(), jsonl.Options{}),
+		Profiles: []AgentProfile{
+			{Name: "assistant", SystemPrompt: "base prompt", Skills: []string{"helper"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runWithOptions := func(t *testing.T, opts ...OpenOption) string {
+		t.Helper()
+		captured = ""
+		s, err := rt.CreateSession(ctx, "assistant", SessionCreateOptions{}, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close(context.Background()) }()
+		if _, err := s.Prompt(ctx, session.Input{Text: "hi"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.WaitForIdle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return captured
+	}
+
+	// 1. WithSystemPrompt 单独使用：替换基础提示词并保留 skillIndex
+	got := runWithOptions(t, WithSystemPrompt("override"))
+	if strings.Contains(got, "base prompt") || !strings.HasPrefix(got, "override\n\n") || !strings.Contains(got, "helper: 协助排查") {
+		t.Fatalf("WithSystemPrompt 未正确保留技能索引: %q", got)
+	}
+
+	// 2. WithExtraSystemPrompt 单独使用：追加到 Profile 提示词末尾并保留 skillIndex
+	got = runWithOptions(t, WithExtraSystemPrompt("extra"))
+	if !strings.HasPrefix(got, "base prompt\n\n") || !strings.Contains(got, "helper: 协助排查") || !strings.HasSuffix(got, "\n\nextra") {
+		t.Fatalf("WithExtraSystemPrompt 未正确追加: %q", got)
+	}
+
+	// 3. WithSystemPrompt + WithExtraSystemPrompt 组合：保留 skillIndex 且追加 extra
+	got = runWithOptions(t, WithSystemPrompt("override"), WithExtraSystemPrompt("extra"))
+	if strings.Contains(got, "base prompt") || !strings.HasPrefix(got, "override\n\n") || !strings.Contains(got, "helper: 协助排查") || !strings.HasSuffix(got, "\n\nextra") {
+		t.Fatalf("WithSystemPrompt + WithExtraSystemPrompt 组合结果异常: %q", got)
+	}
+
+	// 4. WithExtraSystemPrompt 空白字符串不生效
+	got = runWithOptions(t, WithExtraSystemPrompt("   "))
+	if !strings.HasPrefix(got, "base prompt\n\n") || !strings.Contains(got, "helper: 协助排查") || strings.Contains(got, "   ") {
+		t.Fatalf("空白 WithExtraSystemPrompt 不应修改提示词: %q", got)
 	}
 }

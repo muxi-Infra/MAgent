@@ -38,6 +38,7 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 	recovery := false
 	lastOverflowAfter := -1
 	for {
+		s.applyPendingTools(ctx)
 		a := runAttempt{recovery: recovery}
 		failure := s.runOnce(r, input, &a)
 		input = nil
@@ -122,8 +123,23 @@ func (s *Session) prepareNextTurn(ctx context.Context, a *runAttempt, turn agent
 		return agent.NextTurnSnapshot{}, err
 	}
 	prunedMsgs, hasPruned, _ := projectContext(ctx, history.Messages, s.history.Model(), s.opts.Compaction.ReserveTokens, s.opts.Context, s.events)
-	if result.EntryID == "" && !hasPruned {
+	pendingTools, hasPendingTools := s.life.TakePendingTools()
+	if hasPendingTools {
+		names, setErr := s.history.SetTools(pendingTools)
+		if setErr != nil {
+			return agent.NextTurnSnapshot{}, setErr
+		}
+		s.emit(ctx, ToolsChanged{Tools: names})
+	}
+	if result.EntryID == "" && !hasPruned && !hasPendingTools {
 		return agent.NextTurnSnapshot{}, nil
 	}
-	return agent.NextTurnSnapshot{Context: &agent.AgentContext{System: a.system, Messages: prunedMsgs}}, nil
+	nextCtx := &agent.AgentContext{System: a.system}
+	if result.EntryID != "" || hasPruned {
+		nextCtx.Messages = prunedMsgs
+	}
+	if hasPendingTools {
+		nextCtx.Tools = pendingTools
+	}
+	return agent.NextTurnSnapshot{Context: nextCtx}, nil
 }

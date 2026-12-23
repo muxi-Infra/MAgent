@@ -11,9 +11,10 @@ import (
 	"strings"
 	"sync"
 
+	"go.yaml.in/yaml/v4"
+
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
-	"go.yaml.in/yaml/v4"
 )
 
 // SkillMeta 仅包含技能元数据，用于启动期校验与轻量索引注入。

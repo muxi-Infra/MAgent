@@ -25,7 +25,7 @@ type readOffloadTool struct {
 
 func (t *readOffloadTool) Declaration() ai.Tool {
 	return ai.Tool{
-		Name:        "read_offload",
+		Name:        ReadOffloadToolName,
 		Description: "Read offloaded tool output by reference with 1-based line pagination.",
 		Parameters: json.RawMessage(`{
 			"type": "object",

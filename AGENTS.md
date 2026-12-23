@@ -11,7 +11,7 @@
 - **每个状态有单一所有者**：层内模块之间不共享可变状态，组装集中在 `pkg/session`（或可选的 `pkg/runtime`）。
 - **上下文治理扩展**：修改上下文卸载（`OffloadStore` / `read_offload`）、L1 投影裁剪或 L2 摘要压缩前，先阅读 [context-management.md](docs/context-management.md)。
 - **会话持久化扩展**：新增条目类型（`store.Entry`）、修改 `store.Factory` 或维护存储适配器（JSONL / MySQL）前，先阅读 [session-store.md](docs/session-store.md)。
-- **Runtime 装配扩展**：修改 Profile 编译、默认模型回退、技能/工具暴露、提示词覆盖或 `example/cli_chat` 接入前，先阅读 [runtime.md](docs/runtime.md)。
+- **Runtime 装配扩展**：修改 Profile 编译、默认模型回退、技能/工具暴露、MCP 接入、提示词覆盖或 `example/cli_chat` 接入前，先阅读 [runtime.md](docs/runtime.md)。
 
 ## 2. 依赖红线（由 `test/arch_test.go` 自动守护）
 

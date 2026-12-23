@@ -61,6 +61,16 @@ func newSession(opts Options) (*Session, error) {
 	}
 	s.events = newEventDispatcher(s.notifyExtensions)
 	s.compactor = newCompactor(opts, s.history, s.events)
+	life.applyTools = func(tools []Tool) []string {
+		names, setErr := s.history.SetTools(tools)
+		if setErr != nil {
+			return nil
+		}
+		return names
+	}
+	life.emitToolsChanged = func(names []string) {
+		s.emit(context.Background(), ToolsChanged{Tools: names})
+	}
 	return s, nil
 }
 

@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -104,5 +109,50 @@ func TestReadOffloadTool(t *testing.T) {
 	}, nil)
 	if err != nil || !nilRes.IsError {
 		t.Fatalf("expected IsError for nil reader, got (%+v, %v)", nilRes, err)
+	}
+}
+
+func TestBuiltInToolsRegisteredAsReserved(t *testing.T) {
+	// 契约测试：pkg/runtime/tools 中每个公开的内置工具构造器产物名称都必须登记在 ReservedNames() 中。
+	builtIns := []agent.Tool{
+		NewLoadSkillTool(nil),
+		NewReadOffloadTool(nil),
+	}
+	for _, tl := range builtIns {
+		name := tl.Declaration().Name
+		if !IsReservedName(name) {
+			t.Fatalf("built-in tool %q is not registered in ReservedNames()", name)
+		}
+	}
+
+	// 通过 AST 扫描 pkg/runtime/tools/*.go，防止新增 New*Tool 时遗漏登记。
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exportedConstructors []string
+	fset := token.NewFileSet()
+	for _, file := range matches {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !fn.Name.IsExported() {
+				continue
+			}
+			if strings.HasPrefix(fn.Name.Name, "New") && strings.HasSuffix(fn.Name.Name, "Tool") {
+				exportedConstructors = append(exportedConstructors, fn.Name.Name)
+			}
+		}
+	}
+	slices.Sort(exportedConstructors)
+	if len(exportedConstructors) != len(builtIns) || len(ReservedNames()) != len(builtIns) {
+		t.Fatalf("built-in tool constructors %v, builtIns=%d, ReservedNames=%v: please register new built-in tool in ReservedNames() and this test",
+			exportedConstructors, len(builtIns), ReservedNames())
 	}
 }

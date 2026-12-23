@@ -134,6 +134,15 @@ func (m *Manager) ServerReady(serverName string) bool {
 	return srv.isReady()
 }
 
+// ServerPrefixes 返回指定服务器名及其清洗后别名对应的工具匹配前缀（如 "<name>__"）。
+func (m *Manager) ServerPrefixes(serverName string) []string {
+	prefixes := []string{serverName + "__"}
+	if sanitized, err := SanitizeIdentifier(serverName); err == nil && sanitized != serverName {
+		prefixes = append(prefixes, sanitized+"__")
+	}
+	return prefixes
+}
+
 // Close 停止所有后台重连协程并关闭全部 MCP 会话连接。
 func (m *Manager) Close(ctx context.Context) error {
 	if m == nil {

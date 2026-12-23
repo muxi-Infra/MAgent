@@ -20,6 +20,7 @@
 
 ## 4. MCP 接入与中台隔离
 
+- **统一工具注册接缝**：`ToolRegistry` 通过包内 `dynamicToolSource` 接缝（由 `mcp.Manager` 实现，提供 `ServerNames`、`ServerTools`、`ServerReady`、`ServerPrefixes` 与 `Close`）统一承接本地工具与远程 MCP 工具的 `Get`、`Select`（`*` / `<server>__*`）、重名冲突校验与连接释放，`Runtime` 不直接耦合双路查找与标识符清洗细节。
 - **连接与配方分离**：MCP 服务器连接配置（`stdio`、`http`、`sse`、认证与重连）注册在 `Config.MCPServers`；`AgentProfile` 保持纯声明式，仅在 `tools` 与 `approval.rules` 中使用 `<server>__*` 或 `<server>__<tool>` 引用。当前仅适配 MCP Tools（不引入 Resources/Prompts 原语），工具统一命名为 `<server>__<tool>`（`server` 不含 `__`、总长不超过 64）。
 - **多业务与用户身份隔离**：多业务中台按业务线隔离独立 `Runtime` 实例，在宿主装配时合并“平台公共 MCP + 业务专属 MCP”（禁止重名覆盖）；同业务多租户/用户调用 HTTP/SSE MCP 时，通过 `ServerConfig.HeaderProvider` 从请求 `ctx` 动态注入身份头（无用户上下文的握手/监听请求返回 `nil, nil`）。
 - **优雅释放与会话刷新**：接入 MCP 时应使用 `NewWithContext` 并在宿主退出时调用 `Runtime.Close` 释放连接；远端推送 `tools/list_changed` 或可选服务器重连上线时，`Runtime` 会锁外调用 `Session.ScheduleTools` 自动同步活跃会话工具集并保留宿主注入的自定义工具。

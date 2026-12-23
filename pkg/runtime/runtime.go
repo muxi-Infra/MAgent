@@ -147,7 +147,6 @@ type Runtime struct {
 	models   *ai.Models
 	tools    *ToolRegistry
 	skills   SkillRegistry
-	mcp      *mcp.Manager
 	profiles map[string]*AgentProfile
 	order    []string
 	compiled map[string]*compiledProfile
@@ -208,7 +207,7 @@ func NewWithContext(ctx context.Context, cfg Config) (*Runtime, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.mcp = mgr
+		r.tools.attachDynamicSource(mgr)
 	}
 
 	for i := range all {
@@ -491,7 +490,7 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 	if err != nil {
 		return nil, err
 	}
-	if r.mcp != nil {
+	if r.tools.hasDynamicSource() {
 		r.mu.Lock()
 		if !r.closed {
 			r.sessions[sessID] = &trackedSession{
@@ -603,23 +602,9 @@ func (r *Runtime) Skill(ctx context.Context, name string) (Skill, error) {
 	return r.skills.Get(ctx, name)
 }
 
-// Tool 按名称查找已注册的工具（含 MCP 工具）。
+// Tool 按名称查找已注册的工具（含本地与动态 MCP 工具）。
 func (r *Runtime) Tool(name string) (agent.Tool, bool) {
-	if t, ok := r.tools.Get(name); ok {
-		return t, true
-	}
-	if r.mcp != nil {
-		if server, _, ok := strings.Cut(name, "__"); ok && server != "" {
-			if list, exists := r.mcp.ServerTools(server); exists {
-				for _, t := range list {
-					if t != nil && t.Declaration().Name == name {
-						return t, true
-					}
-				}
-			}
-		}
-	}
-	return nil, false
+	return r.tools.Get(name)
 }
 
 // ProfileSkills 返回指定 Profile 已装配的技能元数据列表副本。
@@ -646,7 +631,7 @@ func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
 	return out, true
 }
 
-// Close 关闭内部 MCP 连接并清理活跃会话跟踪表，幂等安全。
+// Close 关闭内部动态工具连接并清理活跃会话跟踪表，幂等安全。
 func (r *Runtime) Close(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -655,10 +640,7 @@ func (r *Runtime) Close(ctx context.Context) error {
 	r.closed = true
 	clear(r.sessions)
 	r.mu.Unlock()
-	if r.mcp != nil {
-		return r.mcp.Close(ctx)
-	}
-	return nil
+	return r.tools.Close(ctx)
 }
 
 func (r *Runtime) unregisterSession(id uint64) {
@@ -681,7 +663,7 @@ func (r *Runtime) onMCPToolsChanged(serverName string) {
 		return
 	}
 	for name, cp := range r.compiled {
-		if !profileUsesMCPServer(cp.profile.Tools, serverName) {
+		if !r.tools.usesDynamicServer(cp.profile.Tools, serverName) {
 			continue
 		}
 		resolved, err := r.resolveProfileTools(cp.profile.Tools, cp.loadSkill)
@@ -694,7 +676,7 @@ func (r *Runtime) onMCPToolsChanged(serverName string) {
 	}
 	for _, ts := range r.sessions {
 		cp, ok := r.compiled[ts.profileName]
-		if !ok || !profileUsesMCPServer(cp.profile.Tools, serverName) {
+		if !ok || !r.tools.usesDynamicServer(cp.profile.Tools, serverName) {
 			continue
 		}
 		merged := mergeToolLists(cp.tools, ts.extraTools)
@@ -714,97 +696,20 @@ func (r *Runtime) onMCPToolsChanged(serverName string) {
 }
 
 func (r *Runtime) resolveProfileTools(names []string, loadSkill agent.Tool) ([]agent.Tool, error) {
-	var out []agent.Tool
-	seen := make(map[string]struct{})
-	appendUnique := func(t agent.Tool) {
-		if t == nil {
-			return
-		}
-		n := t.Declaration().Name
-		if _, dup := seen[n]; dup {
-			return
-		}
-		seen[n] = struct{}{}
-		out = append(out, t)
+	selected, err := r.tools.Select(names)
+	if err != nil {
+		return nil, err
 	}
-
-	if len(names) == 1 && names[0] == "*" {
-		local, err := r.tools.Select(names)
-		if err != nil {
-			return nil, err
-		}
-		for _, t := range local {
-			appendUnique(t)
-		}
-		if r.mcp != nil {
-			for _, srv := range r.mcp.ServerNames() {
-				list, _ := r.mcp.ServerTools(srv)
-				for _, t := range list {
-					n := t.Declaration().Name
-					if _, dup := seen[n]; dup {
-						return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, n)
-					}
-					seen[n] = struct{}{}
-					out = append(out, t)
-				}
-			}
-		}
-	} else {
-		for _, entry := range names {
-			if server, isWildcard := strings.CutSuffix(entry, "__*"); isWildcard {
-				if r.mcp == nil {
-					return nil, fmt.Errorf("%w: %s", ErrUnknownTool, entry)
-				}
-				list, ok := r.mcp.ServerTools(server)
-				if !ok {
-					return nil, fmt.Errorf("%w: %s", ErrUnknownTool, entry)
-				}
-				for _, t := range list {
-					n := t.Declaration().Name
-					if _, isLocal := r.tools.Get(n); isLocal {
-						return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, n)
-					}
-					appendUnique(t)
-				}
-				continue
-			}
-
-			if local, ok := r.tools.Get(entry); ok {
-				appendUnique(local)
-				continue
-			}
-
-			if r.mcp != nil {
-				if server, _, hasSep := strings.Cut(entry, "__"); hasSep && server != "" {
-					if list, ok := r.mcp.ServerTools(server); ok {
-						var matched agent.Tool
-						for _, t := range list {
-							if t != nil && t.Declaration().Name == entry {
-								matched = t
-								break
-							}
-						}
-						if matched != nil {
-							appendUnique(matched)
-							continue
-						}
-						if !r.mcp.ServerReady(server) {
-							continue
-						}
-					}
-				}
-			}
-			return nil, fmt.Errorf("%w: %s", ErrUnknownTool, entry)
+	if loadSkill == nil {
+		return selected, nil
+	}
+	skillToolName := loadSkill.Declaration().Name
+	for _, t := range selected {
+		if t != nil && t.Declaration().Name == skillToolName {
+			return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, skillToolName)
 		}
 	}
-
-	if loadSkill != nil {
-		if _, dup := seen[loadSkill.Declaration().Name]; dup {
-			return nil, fmt.Errorf("%w: %s", ErrDuplicateTool, loadSkill.Declaration().Name)
-		}
-		appendUnique(loadSkill)
-	}
-	return slices.Clip(out), nil
+	return append(selected, loadSkill), nil
 }
 
 func validateNoReservedTools(list []agent.Tool, allowedLoadSkill agent.Tool) error {
@@ -822,24 +727,6 @@ func validateNoReservedTools(list []agent.Tool, allowedLoadSkill agent.Tool) err
 		return fmt.Errorf("%w: %s is reserved for built-in runtime tool", ErrDuplicateTool, name)
 	}
 	return nil
-}
-
-func profileUsesMCPServer(names []string, serverName string) bool {
-	if len(names) == 1 && names[0] == "*" {
-		return true
-	}
-	prefixes := []string{serverName + "__"}
-	if sanitized, err := mcp.SanitizeIdentifier(serverName); err == nil && sanitized != serverName {
-		prefixes = append(prefixes, sanitized+"__")
-	}
-	for _, n := range names {
-		for _, prefix := range prefixes {
-			if n == prefix+"*" || strings.HasPrefix(n, prefix) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func diffExtraTools(base, final []agent.Tool) []agent.Tool {

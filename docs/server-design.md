@@ -15,28 +15,15 @@
 
 ## 2. 整体架构与目录结构
 
-```text
-业务前端 / BFF (带 app_token + X-User-Id)       管理员 / 内部脚本 (带 X-Admin-Token)
-                    │                                       │
-                    └───────────────────┬───────────────────┘
-                                        ▼
-                       internal/httpapi + internal/auth
-                    (REST / SSE 双通道推流、鉴权与上下文注入)
-                                        │
-              ┌─────────────────────────┴─────────────────────────┐
-              ▼                                                   ▼
-      internal/registry                                   internal/service
-(ConfigSource: MySQL / Nacos 只读监听)            (活跃 Session 池、AsyncApprover、限流)
-(SkillSource: Composite + Nacos3xAdapter)                         │
-              │                                                   │
-              └─────────────────────────┬─────────────────────────┘
-                                        ▼
-                       pkg/runtime (ToolRegistry + Runtime)
-                       pkg/session → pkg/agent → pkg/ai
-                                        │
-                                        ▼
-                     MySQL (pkg/session/store/mysql + 平台表)
-```
+### 2.1 系统边界与核心链路（概念视图）
+
+![架构总览：Agent 中台与外部系统、核心引擎的关系](assets/arch-overview.png)
+
+![核心链路：请求准入、对话审批与配置平滑切换](assets/arch-key-flows.png)
+
+### 2.2 代码目录与模块边界映射
+
+![中台内部与 SDK 边界契约](assets/server-sdk-contract.png)
 
 ```text
 MAgent/
@@ -46,7 +33,7 @@ MAgent/
 ├── internal/
 │   ├── config/                     # 平台基础配置（MySQL、LLM Provider、Nacos 连接、平台硬上限）
 │   ├── registry/                   # ConfigSource(MySQL/Nacos)、SkillSource 抽象、app_id -> *runtime.Runtime 隔离池
-│   ├── service/                    # 会话编排、活跃 Session 池、AsyncApprover、并发限流与超时控制
+│   ├── service/                    # 会话编排、活跃 Session 池、PromptHandler 审批桥接、并发限流与超时控制
 │   ├── auth/                       # AppToken 与 AdminToken 鉴权，提取 app_id / user_id / trace_id 注入 context
 │   ├── storage/                    # 平台表访问（apps / app_configs / sessions / usage_logs）
 │   └── httpapi/                    # REST + SSE 路由（事件流与审批双通道合并）、DTO 转换与错误码映射
@@ -57,23 +44,29 @@ MAgent/
 
 ## 3. 核心交互流程
 
+![对话、高风险审批与断线续接闭环](assets/server-runtime-flow.png)
+
 ### 3.1 业务入驻与配置生效（一次性初始化 + 热更新）
+
+![配置校验、Tool / Skill 注册与热切换流程](assets/server-config-registry-flow.png)
+
 1. **开通业务**：管理员调用 `POST /admin/v1/apps`（或运维 CLI）开通 `app_id`，生成并一次性返回 `app_token`。
 2. **登记并激活配置**（二选一，均当场校验）：
-   - **上传模式（`inline`）**：调用 `POST /v1/configs` 上传 `runtime.yaml` 正文，存中台 MySQL；
-   - **Nacos 绑定模式（`nacos`）**：调用 `POST /v1/configs` 传入 `{ "nacos_namespace", "nacos_group", "nacos_data_id" }`（受白名单校验），中台对 Nacos **永远只读不写**。
-   - 业务可保留多份历史配置/版本，但同一时刻仅 `platform_apps.active_config_id` 指向的 **1 份配置生效**（通过 `POST /v1/configs/{id}/activate` 切换或一键回滚），不做多份 YAML 合并。
-3. **Nacos 热更新**：绑定模式下 Nacos 推送变更时，后台试构建新 `Runtime`；成功则原子切换并排空关闭旧 `Runtime`，失败则保留旧版本继续服务并记入 `GET /v1/runtime/status` 供业务自查。
+   - **上传模式（`inline`）**：调用 `POST /v1/configs` 上传 `runtime.yaml` 正文，存中台 MySQL；可通过 `POST /v1/configs/{id}/activate` 切换版本或一键回滚到历史配置内容。
+   - **Nacos 绑定模式（`nacos`）**：调用 `POST /v1/configs` 传入 `{ "nacos_namespace", "nacos_group", "nacos_data_id" }`（受白名单校验），中台对 Nacos **永远只读不写**；Nacos 侧同坐标下的内容回滚在 Nacos 控制台完成并自动热推，中台 `activate` 仅用于切换绑定的 Nacos 坐标。
+   - 业务可保留多份历史配置/版本，但同一时刻仅 `platform_apps.active_config_id` 指向的 **1 份配置生效**，不做多份 YAML 合并。
+3. **Nacos 热更新与并发串行**：绑定模式下 Nacos 推送变更时，后台试构建新 `Runtime`；成功则原子切换并排空关闭旧 `Runtime`，失败则保留旧版本继续服务并记入 `GET /v1/runtime/status` 供业务自查。同 `app_id` 的配置激活、Nacos 热推与 `/reload` 均在 `internal/registry` 的 per-app 串行锁内顺序完成（构建新 `Runtime` → 更新 `active_config_id` → 原子替换内存指针），防止 DB 与运行态版本倒挂；旧 `Runtime` 的空闲驱逐、在途排空与 `Close()` 在锁外异步执行。
 
 ### 3.2 流式对话、断线续接与运行期干预
 1. **发起对话**：
-   - **多轮场景**：先 `POST /v1/sessions`（传 `agent_id`）建会话，再 `POST /v1/sessions/{id}/runs` 发起 SSE 流式对话。运行中再次调用 `/runs` 透传 `ErrBusy` 返回 `409 Conflict`；运行中插话或排队统一显式调用 `/steer` 或 `/followup`，复用原 SSE 流输出。
-   - **单轮场景**：直接调用 `POST /v1/runs`，支持 `ephemeral: true`（使用内存 `Store`，不写会话表，仅记用量日志）。
-2. **断线续接**：SSE 连接断开**不中止**后台正在执行的 Run（仅显式调用 `/abort` 时中止）。前端重连后可通过 `GET /v1/sessions/{id}` 检查 `is_streaming`，先拉 `GET /messages` 恢复历史，再订阅 `GET /v1/sessions/{id}/events` 接续实时流。
+   - **多轮场景**：先 `POST /v1/sessions`（传 `agent_id`）建会话，再 `POST /v1/sessions/{id}/runs` 调用 `Session.Prompt` 发起 SSE 流式对话。运行中再次调用 `/runs` 透传 `ErrBusy` 返回 `409 Conflict`；运行中插话或排队统一显式调用 `/steer` 或 `/followup`，复用原 SSE 流输出。
+   - **单轮场景**：直接调用 `POST /v1/runs`，支持 `ephemeral: true`（使用内存 `Store`，不写会话表，仅记用量日志）。`ephemeral` 会话在内存活跃池中记录 `(session_id, app_id, user_id, ephemeral)` 元信息，Run 结算前支持 `/events`、`/approvals` 与 `/abort` 鉴权路由，结算后释放；`/messages` 与 `GET /v1/sessions` 仅查持久化表。
+2. **断线续接与上下文解耦**：发起 Run 时从服务生命周期派生独立 `runCtx`（携带 `app_id`、`user_id`、`trace_id`、`session_id`、`approvalNotifyCh`），与 HTTP `r.Context()` 彻底解耦。HTTP 层仅监听 `r.Context().Done()` 退出当前 SSE 推流循环，SSE 断线**不中止**后台 Run（仅 `/abort` 或服务优雅停机时取消 `runCtx`）。活跃 Run 在内存中维护带递增 `id:` 的事件缓冲窗口；前端重连后可通过 `GET /v1/sessions/{id}` 检查 `is_streaming`，先拉 `GET /messages` 恢复已落盘历史，再携带 `Last-Event-ID`（或 `?after_event_id=`）订阅 `GET /v1/sessions/{id}/events` 补发断线增量并接续实时流。
 
-### 3.3 高风险工具异步审批（SSE 双通道合并）
-由于 `pkg/session` 的 `Event` 接口含包内私有方法 `isEvent()`，外部包无法构造自定义 `session.Event`。中台打开会话时通过 `OpenOption` 为当前 `session_id` 注入专属 `service.AsyncApprover` 与 `approvalNotifyCh`，SSE 推流层通过 `select` 合并 `Session.Subscribe` 与 `approvalNotifyCh`：
-- 命中 Profile `approval` 规则时，`Approve` 挂起工具协程并发送通知 → SSE 下发 `approval_required` → 前端确认后回调 `POST /v1/sessions/{id}/approvals/{tool_call_id}` 放行或拒绝；超时未确认按 fail-closed 自动拒绝。
+### 3.3 高风险工具异步审批（复用 `PromptHandler` + SSE 双通道合并）
+由于 `pkg/session` 的 `Event` 接口含包内私有方法 `isEvent()`，外部包无法构造自定义 `session.Event`。中台复用 `pkg/runtime` 基于 `approval.rules` 编译出的规则匹配能力，在初始化 `Runtime` 时注册统一的 `Config.PromptHandler`：
+- 发起 Run 时通过请求 `ctx` 传递当前 `session_id` 与专属 `approvalNotifyCh`；SSE 推流层通过 `select` 合并 `Session.Subscribe` 与 `approvalNotifyCh`。
+- 仅当命中 Profile `ask` 规则时，`PromptHandler` 挂起工具协程并发送通知 → SSE 下发 `approval_required` → 前端确认后回调 `POST /v1/sessions/{id}/approvals/{tool_call_id}` 放行或拒绝；超时未确认按 fail-closed 自动拒绝。
 
 ### 3.4 动态工具刷新
 业务 MCP Server 推送 `tools/list_changed` → `Runtime` 底层重新解析受影响的 Profile 并锁外调用 `Session.ScheduleTools` → 空闲会话立即生效，运行中会话自动延迟至下一轮 `Turn` 无感切换。
@@ -83,6 +76,8 @@ MAgent/
 ## 4. 多业务隔离与配置模型
 
 ### 4.1 四层隔离机制
+
+![双层鉴权、归属校验与身份透传隔离](assets/server-auth-isolation-flow.png)
 
 | 维度 | 隔离方案 |
 |-|-|
@@ -94,30 +89,33 @@ MAgent/
 ### 4.2 配置格式示例（`runtime.yaml`）与校验护栏
 
 ```yaml
-mcp_servers:
-  order_api:
-    transport: http
-    url: http://order-mcp.internal:8080/mcp
-    optional: false
-    forward_headers: ["X-User-Id", "X-Trace-Id"]
+mcpServers:
+  order_api:                                        # 业务 MCP 服务别名，引用其工具时作为前缀
+    transport: http                                 # 远程中台仅允许 http / sse，静态预检禁止 stdio
+    url: http://order-mcp.internal:8080/mcp         # 业务方自建 MCP 服务地址
+    optional: false                                 # 仅作为运行态健康标识（传给 SDK 时统一设为 Optional: true 以允许后台重连，不阻断激活）
+    forwardHeaders: ["X-User-Id", "X-Trace-Id"]     # 中台解析后转为 HeaderProvider，严禁透传中台 Authorization
 
 profiles:
-  after-sales:
-    model: deepseek-chat
-    system_prompt: |
+  after-sales:                                      # 对外暴露的 agent_id（创建会话/发起对话时传入）
+    model: deepseek-chat                            # 调用模型，须在 platform_apps.allowed_models 白名单内
+    systemPrompt: |                                 # 内联系统提示词（对齐 AgentProfile，远程模式禁用 systemPromptFile）
       你是售后客服助手...
     tools:
-      - "order_api__*"
+      - "order_api__*"                              # 通配引入 order_api 下全部工具（命名规范：<别名>__<工具名>）
     skills:
-      - "refund-policy"
-    max_turns: 12
+      - "refund-policy"                             # 挂载技能包，存在技能时自动注入 load_skill 工具
+    maxTurns: 12                                    # 单次对话最大推理轮数（受平台全局上限 Clamp）
     approval:
-      tools: ["order_api__refund"]
+      default: allow                                # 默认动作：allow / ask / deny
+      rules:
+        "order_api__refund": ask                    # 高风险工具规则：命中 ask 时挂起并通过 SSE 推送前端确认
 ```
 
-- **预检规则**：试构建 `runtime.Runtime`，校验 YAML 语法、`allowed_models` 白名单、保留工具名冲突、必选 MCP 连通性，并**禁用 `systemPromptFile`**（远程模式无本地目录，统一使用内联 `system_prompt` 或拆成 Skill）。
-- **平台硬上限**：`max_turns`、`max_tool_calls` 由中台全局最大值收敛（Clamp）。
-- **引用计数排空**：切换新 `Runtime` 后，旧 `Runtime` 待关联的活跃 Run 全部结算再调用 `Close()`。
+- **预检规则与连通性解耦**：中台定义外层 YAML 结构并在边界解析后映射为 `mcp.ServerConfig` 与 `HeaderProvider`。静态校验（YAML 语法、`allowed_models` 白名单、保留工具名冲突、禁用 `systemPromptFile`、禁止 `transport: stdio`、`nacos_group` 白名单）作为阻断性校验；传给 SDK `mcp.NewManager` 时统一按 `Optional: true` 托管以支持后台重连，连通性状态通过 `Runtime` 只读状态查询暴露在 `GET /v1/runtime/status`，不阻断配置保存、激活或热更新。
+- **平台硬上限**：`maxTurns`、`maxToolCalls` 由中台全局最大值收敛（Clamp）；`daily_token_limit` 在发起 `/runs` 入口做前置检查（允许当笔进行中的 Run 轻微超额），结算后写入 `platform_usage_logs`。
+- **按 Run 排空与空闲会话淘汰**：切换新 `Runtime` 后，立即驱逐旧 `Runtime` 名下已空闲的内存 `Session` 缓存（不影响 MySQL 历史记录），待活跃中的 Run 全部结算后再关闭并释放旧 `Runtime`；用户下轮发消息时，自动通过新 `Runtime.OpenSessionByID` 从 MySQL 透明恢复会话并生效新配置。
+- **停用与密钥轮换边界**：业务线置为 `disabled` 或执行 `rotate-token` 后，入口鉴权中间件立即拦截所有新 HTTP/SSE 请求（分别返回 `403` / `401`），已在后台执行的在途 `Run` 允许自然结算落盘。
 - **密钥隔离**：不在 YAML 明文存放静态密钥，通过环境变量/KMS 占位符注入或按请求透传业务凭证。
 
 ### 4.3 Skill 接入与扩展设计
@@ -178,7 +176,7 @@ profiles:
 | `updated_at` | `DATETIME(3)` | 最近活跃时间 |
 
 - 索引：`idx_app_user_updated (app_id, user_id, updated_at DESC)`
-- **跨表写入顺序**：非 `ephemeral` 会话先调用 `Runtime.NewSession` 落底层 `sessions` 表，成功后再插入 `platform_sessions`；所有业务查询以 `platform_sessions` 为唯一归属入口。
+- **跨表写入顺序**：非 `ephemeral` 会话先调用 `store.Factory.Create` 落底层 `sessions` 表并由 `Runtime.OpenSession` 装配内存会话（恢复会话走 `Runtime.OpenSessionByID`），成功后再插入 `platform_sessions`；`ephemeral: true` 使用内存 `store.Store` 传给 `Runtime.OpenSession`；所有业务查询以 `platform_sessions` 为唯一归属入口。
 
 ### 5.4 `platform_usage_logs`（计量对账与排障）
 
@@ -203,6 +201,8 @@ profiles:
 ---
 
 ## 6. 开放 API 规范（REST + SSE）
+
+完整请求/响应示例、错误码与 SSE 载荷定义见 [server-api.md](server-api.md)。
 
 - 业务接口统一请求头：`Authorization: Bearer <app_token>`，`X-User-Id: <user_id>`（由业务后端 BFF 透传，严禁在浏览器暴露 `app_token`），可选 `X-Trace-Id`。
 - 管理接口统一请求头：`X-Admin-Token: <admin_secret>`（仅限内网/运维）。

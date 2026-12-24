@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -113,15 +115,18 @@ func TestReadOffloadTool(t *testing.T) {
 }
 
 func TestBuiltInToolsRegisteredAsReserved(t *testing.T) {
-	// 契约测试：pkg/runtime/tools 中每个公开的内置工具构造器产物名称都必须登记在 ReservedNames() 中。
+	// 契约测试：pkg/runtime/tools 中每个公开的内置工具构造器产物名称都必须登记在 ReservedNames() 或 SandboxToolNames() 中。
 	builtIns := []agent.Tool{
 		NewLoadSkillTool(nil),
 		NewReadOffloadTool(nil),
+		NewBashTool(nil),
+		NewReadFileTool(nil),
+		NewWriteFileTool(nil),
 	}
 	for _, tl := range builtIns {
 		name := tl.Declaration().Name
-		if !IsReservedName(name) {
-			t.Fatalf("built-in tool %q is not registered in ReservedNames()", name)
+		if !IsReservedName(name) && !IsSandboxToolName(name) {
+			t.Fatalf("built-in tool %q is not registered in ReservedNames() or SandboxToolNames()", name)
 		}
 	}
 
@@ -151,8 +156,48 @@ func TestBuiltInToolsRegisteredAsReserved(t *testing.T) {
 		}
 	}
 	slices.Sort(exportedConstructors)
-	if len(exportedConstructors) != len(builtIns) || len(ReservedNames()) != len(builtIns) {
-		t.Fatalf("built-in tool constructors %v, builtIns=%d, ReservedNames=%v: please register new built-in tool in ReservedNames() and this test",
-			exportedConstructors, len(builtIns), ReservedNames())
+	registeredCount := len(ReservedNames()) + len(SandboxToolNames())
+	if len(exportedConstructors) != len(builtIns) || registeredCount != len(builtIns) {
+		t.Fatalf("built-in tool constructors %v, builtIns=%d, ReservedNames=%v, SandboxToolNames=%v",
+			exportedConstructors, len(builtIns), ReservedNames(), SandboxToolNames())
+	}
+}
+
+func TestWorkspaceTools(t *testing.T) {
+	ctx := context.Background()
+	files := map[string][]byte{}
+
+	bash := NewBashTool(func(_ context.Context, cmd string, _ time.Duration) (string, string, int, error) {
+		if cmd == "fail" {
+			return "", "boom", 2, nil
+		}
+		return "ok:" + cmd, "", 0, nil
+	})
+	read := NewReadFileTool(func(_ context.Context, path string) ([]byte, error) {
+		data, ok := files[path]
+		if !ok {
+			return nil, fmt.Errorf("not found")
+		}
+		return data, nil
+	})
+	write := NewWriteFileTool(func(_ context.Context, path string, data []byte) error {
+		files[path] = data
+		return nil
+	})
+
+	if res, err := write.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"path":"a.txt","content":"hello"}`)}, nil); err != nil || res.IsError {
+		t.Fatalf("write failed: (%+v, %v)", res, err)
+	}
+	if res, err := read.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"path":"a.txt"}`)}, nil); err != nil || res.IsError || res.Content[0].(ai.TextContent).Text != "hello" {
+		t.Fatalf("read unexpected: (%+v, %v)", res, err)
+	}
+	if res, err := bash.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"command":"ls"}`)}, nil); err != nil || res.IsError {
+		t.Fatalf("bash unexpected: (%+v, %v)", res, err)
+	}
+	if res, err := bash.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"command":"fail"}`)}, nil); err != nil || !res.IsError {
+		t.Fatalf("bash nonzero exit should set IsError: (%+v, %v)", res, err)
+	}
+	if res, err := bash.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"command":""}`)}, nil); err != nil || !res.IsError {
+		t.Fatalf("empty command should set IsError: (%+v, %v)", res, err)
 	}
 }

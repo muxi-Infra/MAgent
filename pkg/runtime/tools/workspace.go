@@ -79,7 +79,15 @@ func (t *bashTool) Execute(ctx context.Context, call agent.ToolCall, _ func(agen
 	}
 	stdout, stderr, exitCode, err := t.exec(ctx, cmd, timeout)
 	if err != nil {
-		return errorResult("执行命令失败: %v", err), nil
+		var msg strings.Builder
+		fmt.Fprintf(&msg, "执行命令失败: %v", err)
+		if stdout != "" {
+			fmt.Fprintf(&msg, "\nstdout:\n%s", stdout)
+		}
+		if stderr != "" {
+			fmt.Fprintf(&msg, "\nstderr:\n%s", stderr)
+		}
+		return errorResult("%s", msg.String()), nil
 	}
 
 	var out strings.Builder

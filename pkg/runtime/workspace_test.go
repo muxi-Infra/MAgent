@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
 )
@@ -31,15 +32,6 @@ func (w *stubWorkspace) ReadFile(_ context.Context, path string) ([]byte, error)
 func (w *stubWorkspace) WriteFile(_ context.Context, path string, data []byte) error {
 	w.files[path] = slices.Clone(data)
 	return nil
-}
-
-func (w *stubWorkspace) ListDir(_ context.Context, _ string) ([]string, error) {
-	var out []string
-	for k := range w.files {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out, nil
 }
 
 func (w *stubWorkspace) Close() error {
@@ -72,6 +64,20 @@ func TestRuntimeSandboxRequiresWorkspaceProvider(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig when WorkspaceProvider is nil, got %v", err)
+	}
+}
+
+func TestRuntimeSandboxRejectsConflictingToolAtCompileTime(t *testing.T) {
+	_, err := NewWithContext(context.Background(), Config{
+		Models:            runtimeTestModels(),
+		DefaultProvider:   "stub",
+		DefaultModel:      "m1",
+		Tools:             []agent.Tool{localEchoTool{name: tools.BashToolName}},
+		WorkspaceProvider: &stubWorkspaceProvider{},
+		Profiles:          []AgentProfile{{Name: "coder", Tools: []string{"*"}, Sandbox: true}},
+	})
+	if !errors.Is(err, ErrDuplicateTool) {
+		t.Fatalf("expected ErrDuplicateTool at compile time, got %v", err)
 	}
 }
 
@@ -168,5 +174,14 @@ func TestCompositeSkillRegistry(t *testing.T) {
 	_, err = NewCompositeSkillRegistry(pub, dup).List(ctx)
 	if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "duplicate skill") {
 		t.Fatalf("expected duplicate skill error, got %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := comp.List(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on List, got %v", err)
+	}
+	if _, err := comp.Get(canceled, "common"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on Get, got %v", err)
 	}
 }

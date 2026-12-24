@@ -401,6 +401,9 @@ func NewCompositeSkillRegistry(registries ...SkillRegistry) SkillRegistry {
 }
 
 func (c *compositeSkillRegistry) List(ctx context.Context) ([]SkillMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	seen := make(map[string]struct{})
 	var all []SkillMeta
 	for _, reg := range c.registries {
@@ -420,6 +423,9 @@ func (c *compositeSkillRegistry) List(ctx context.Context) ([]SkillMeta, error) 
 }
 
 func (c *compositeSkillRegistry) Get(ctx context.Context, name string) (Skill, error) {
+	if err := ctx.Err(); err != nil {
+		return Skill{}, err
+	}
 	var found *Skill
 	for _, reg := range c.registries {
 		metas, err := reg.List(ctx)

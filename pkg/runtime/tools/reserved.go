@@ -40,18 +40,17 @@ func IsSandboxToolName(name string) bool {
 
 // ReservedNames 返回按字典序排列的全部全局内置元工具保留名称列表。
 func ReservedNames() []string {
-	out := make([]string, 0, len(reservedNames))
-	for name := range reservedNames {
-		out = append(out, name)
-	}
-	slices.Sort(out)
-	return out
+	return sortedKeys(reservedNames)
 }
 
 // SandboxToolNames 返回按字典序排列的全部沙箱内置工具名称列表。
 func SandboxToolNames() []string {
-	out := make([]string, 0, len(sandboxToolNames))
-	for name := range sandboxToolNames {
+	return sortedKeys(sandboxToolNames)
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for name := range m {
 		out = append(out, name)
 	}
 	slices.Sort(out)

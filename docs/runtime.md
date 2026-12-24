@@ -11,7 +11,7 @@
 ## 2. 提示词覆盖与技能索引
 
 - **保留技能索引**：`OpenSession` 在执行 `overrides` 后通过 `resolveSystemPromptBuilder` 解析包装链。覆盖基础提示词或追加指令应使用 `WithSystemPrompt` / `WithExtraSystemPrompt`；直接覆盖 `opts.SystemPromptBuilder` 会丢失已编译的 `skillIndex`。
-- **保留工具名保护**：`load_skill` 与 `read_offload` 为 Runtime 保留工具名；`Config.Tools` 或 `OpenOption` 注入同名工具时返回 `ErrDuplicateTool`。`read_offload` 在 `overrides` 之后根据 `opts.Context.OffloadStore != nil` 自动注入。新增内置工具须登记至 `pkg/runtime/tools.ReservedNames()`（由 `tools_test.go` 契约测试守护）。
+- **保留工具名保护**：`load_skill` 与 `read_offload` 为全局 Runtime 保留元工具名（`pkg/runtime/tools.ReservedNames()`），`Config.Tools` 或 `OpenOption` 注入同名工具时返回 `ErrDuplicateTool`；`read_offload` 在 `overrides` 之后根据 `opts.Context.OffloadStore != nil` 自动注入。`bash`、`read_file` 与 `write_file` 为会话沙箱内置工具名（`pkg/runtime/tools.SandboxToolNames()`），仅在 Profile 开启 `sandbox: true` 时参与冲突校验并自动注入（非沙箱 Profile 允许宿主自行注册同名工具）。新增内置工具须登记至 `ReservedNames()` 或 `SandboxToolNames()`（由 `tools_test.go` 契约测试守护）。
 
 ## 3. 宿主与示例边界
 

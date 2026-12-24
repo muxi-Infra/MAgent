@@ -171,6 +171,9 @@ func TestWorkspaceTools(t *testing.T) {
 		if cmd == "fail" {
 			return "", "boom", 2, nil
 		}
+		if cmd == "timeout" {
+			return "partial", "timed out", -1, errors.New("deadline exceeded")
+		}
 		return "ok:" + cmd, "", 0, nil
 	})
 	read := NewReadFileTool(func(_ context.Context, path string) ([]byte, error) {
@@ -199,5 +202,8 @@ func TestWorkspaceTools(t *testing.T) {
 	}
 	if res, err := bash.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"command":""}`)}, nil); err != nil || !res.IsError {
 		t.Fatalf("empty command should set IsError: (%+v, %v)", res, err)
+	}
+	if res, err := bash.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"command":"timeout"}`)}, nil); err != nil || !res.IsError || !strings.Contains(resultText(res), "partial") {
+		t.Fatalf("error with output should preserve stdout/stderr: (%+v, %v)", res, err)
 	}
 }

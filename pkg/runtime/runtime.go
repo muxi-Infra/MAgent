@@ -188,13 +188,15 @@ func NewWithContext(ctx context.Context, cfg Config) (*Runtime, error) {
 	}
 	all = append(all, cfg.Profiles...)
 
+	cfgCopy := cfg
+	cfgCopy.WorkspaceMounts = slices.Clone(cfg.WorkspaceMounts)
 	r := &Runtime{
 		models:   cfg.Models,
 		tools:    toolReg,
 		skills:   cfg.Skills,
 		profiles: make(map[string]*AgentProfile, len(all)),
 		compiled: make(map[string]*compiledProfile, len(all)),
-		cfg:      cfg,
+		cfg:      cfgCopy,
 		sessions: make(map[uint64]*trackedSession),
 	}
 
@@ -281,6 +283,11 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 	tools, err := r.resolveProfileTools(profile.Tools, nil)
 	if err != nil {
 		return nil, err
+	}
+	if profile.Sandbox {
+		if err := validateNoSandboxToolConflict(tools); err != nil {
+			return nil, err
+		}
 	}
 	var skillIndex string
 	var skillMetas []SkillMeta
@@ -494,10 +501,8 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 		opts.Tools = append(opts.Tools, tools.NewReadOffloadTool(opts.Context.OffloadStore))
 	}
 	if p.Sandbox {
-		for _, t := range opts.Tools {
-			if t != nil && tools.IsSandboxToolName(t.Declaration().Name) {
-				return nil, fmt.Errorf("%w: %s is reserved when sandbox is enabled", ErrDuplicateTool, t.Declaration().Name)
-			}
+		if err := validateNoSandboxToolConflict(opts.Tools); err != nil {
+			return nil, err
 		}
 		ws, err := r.cfg.WorkspaceProvider.Open(ctx, WorkspaceOpenRequest{
 			SessionID: header.ID,
@@ -723,6 +728,13 @@ func (r *Runtime) onMCPToolsChanged(serverName string) {
 				"profile", name, "server", serverName, "error", err)
 			continue
 		}
+		if cp.profile != nil && cp.profile.Sandbox {
+			if err := validateNoSandboxToolConflict(resolved); err != nil {
+				slog.Warn("runtime: mcp tool conflicts with sandbox built-in tools",
+					"profile", name, "server", serverName, "error", err)
+				continue
+			}
+		}
 		cp.tools = resolved
 	}
 	for _, ts := range r.sessions {
@@ -761,6 +773,15 @@ func (r *Runtime) resolveProfileTools(names []string, loadSkill agent.Tool) ([]a
 		}
 	}
 	return append(selected, loadSkill), nil
+}
+
+func validateNoSandboxToolConflict(list []agent.Tool) error {
+	for _, t := range list {
+		if t != nil && tools.IsSandboxToolName(t.Declaration().Name) {
+			return fmt.Errorf("%w: %s is reserved when sandbox is enabled", ErrDuplicateTool, t.Declaration().Name)
+		}
+	}
+	return nil
 }
 
 func validateNoReservedTools(list []agent.Tool, allowedLoadSkill agent.Tool) error {

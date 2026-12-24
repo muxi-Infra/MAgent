@@ -37,7 +37,6 @@ type Workspace interface {
 	Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 	WriteFile(ctx context.Context, path string, data []byte) error
-	ListDir(ctx context.Context, path string) ([]string, error)
 	Close() error
 }
 

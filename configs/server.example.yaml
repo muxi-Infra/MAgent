@@ -1,0 +1,19 @@
+server:
+  addr: ":8080"
+  shutdownTimeout: 30s
+  adminToken: "${MAGENT_ADMIN_TOKEN}"
+
+mysql:
+  dsn: "${MAGENT_MYSQL_DSN}" # MySQL 连接串（Phase 1 平台表与底层会话持久化共用）
+
+nacos:
+  serverAddr: "" # 可选：Nacos 服务地址（如 nacos.internal:8848）
+
+limits:
+  maxTurns: 24
+  maxToolCalls: 48
+  approvalTimeout: 300s
+  sseHeartbeatInterval: 15s
+
+defaultProvider: openai
+defaultModel: gpt-4o-mini

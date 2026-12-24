@@ -26,6 +26,7 @@ type AgentProfile struct {
 	SamplingParams       map[string]json.RawMessage `yaml:"samplingParams"`
 	Tools                []string                   `yaml:"tools"`
 	Skills               []string                   `yaml:"skills"`
+	Sandbox              bool                       `yaml:"sandbox"`
 	Approval             *ApprovalPolicy            `yaml:"approval"`
 	Compaction           *session.CompactionPolicy  `yaml:"compaction"`
 	Retry                *session.RetryPolicy       `yaml:"retry"`

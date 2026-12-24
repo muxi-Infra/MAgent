@@ -383,3 +383,70 @@ func PrepareSkills(ctx context.Context, reg SkillRegistry, skillNames []string) 
 
 	return FormatSkillIndex(metas), metas, NewLoadSkillTool(reg, skillNames...), nil
 }
+
+type compositeSkillRegistry struct {
+	registries []SkillRegistry
+}
+
+// NewCompositeSkillRegistry 组合多个 SkillRegistry（如平台公共技能与业务私有技能），
+// 并在 List 与 Get 时严格校验并拦截跨源重名冲突。
+func NewCompositeSkillRegistry(registries ...SkillRegistry) SkillRegistry {
+	filtered := make([]SkillRegistry, 0, len(registries))
+	for _, reg := range registries {
+		if reg != nil {
+			filtered = append(filtered, reg)
+		}
+	}
+	return &compositeSkillRegistry{registries: filtered}
+}
+
+func (c *compositeSkillRegistry) List(ctx context.Context) ([]SkillMeta, error) {
+	seen := make(map[string]struct{})
+	var all []SkillMeta
+	for _, reg := range c.registries {
+		metas, err := reg.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range metas {
+			if _, dup := seen[m.Name]; dup {
+				return nil, fmt.Errorf("%w: duplicate skill %q across registries", ErrInvalidConfig, m.Name)
+			}
+			seen[m.Name] = struct{}{}
+			all = append(all, m)
+		}
+	}
+	return all, nil
+}
+
+func (c *compositeSkillRegistry) Get(ctx context.Context, name string) (Skill, error) {
+	var found *Skill
+	for _, reg := range c.registries {
+		metas, err := reg.List(ctx)
+		if err != nil {
+			return Skill{}, err
+		}
+		hasName := false
+		for _, m := range metas {
+			if m.Name == name {
+				hasName = true
+				break
+			}
+		}
+		if !hasName {
+			continue
+		}
+		if found != nil {
+			return Skill{}, fmt.Errorf("%w: duplicate skill %q across registries", ErrInvalidConfig, name)
+		}
+		sk, err := reg.Get(ctx, name)
+		if err != nil {
+			return Skill{}, err
+		}
+		found = &sk
+	}
+	if found == nil {
+		return Skill{}, fmt.Errorf("%w: %s", ErrUnknownSkill, name)
+	}
+	return *found, nil
+}

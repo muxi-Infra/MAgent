@@ -96,18 +96,20 @@ func WithExtraSystemPrompt(extra string) OpenOption {
 
 // Config 定义初始化 Runtime 所需的模型目录、工具池、Profile 与技能注册表。
 type Config struct {
-	Models          *ai.Models
-	DefaultProvider ai.ProviderID
-	DefaultModel    ai.ModelID
-	Tools           []agent.Tool
-	ProfileDirs     []string
-	Profiles        []AgentProfile
-	Skills          SkillRegistry
-	PromptHandler   ApprovalPromptHandler
-	GetAPIKey       func(ctx context.Context, provider ai.ProviderID) (string, error)
-	Host            session.Host
-	StoreFactory    store.Factory
-	MCPServers      map[string]mcp.ServerConfig
+	Models            *ai.Models
+	DefaultProvider   ai.ProviderID
+	DefaultModel      ai.ModelID
+	Tools             []agent.Tool
+	ProfileDirs       []string
+	Profiles          []AgentProfile
+	Skills            SkillRegistry
+	WorkspaceProvider WorkspaceProvider
+	WorkspaceMounts   []WorkspaceMount
+	PromptHandler     ApprovalPromptHandler
+	GetAPIKey         func(ctx context.Context, provider ai.ProviderID) (string, error)
+	Host              session.Host
+	StoreFactory      store.Factory
+	MCPServers        map[string]mcp.ServerConfig
 
 	newMCPManager func(ctx context.Context, servers map[string]mcp.ServerConfig, opts mcp.ManagerOptions) (*mcp.Manager, error)
 }
@@ -272,6 +274,9 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 	case "", agent.ExecParallel, agent.ExecSequential:
 	default:
 		return nil, fmt.Errorf("%w: invalid tool execution mode %q", ErrInvalidConfig, profile.ToolExecution)
+	}
+	if profile.Sandbox && r.cfg.WorkspaceProvider == nil {
+		return nil, fmt.Errorf("%w: profile %q enables sandbox but WorkspaceProvider is nil", ErrInvalidConfig, profile.Name)
 	}
 	tools, err := r.resolveProfileTools(profile.Tools, nil)
 	if err != nil {
@@ -446,10 +451,14 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 	sessID := r.nextSessID
 	r.mu.Unlock()
 
+	var sessionWS Workspace
 	wrappedStore := &trackedStore{
 		Store: st,
 		onClose: func() {
 			r.unregisterSession(sessID)
+			if sessionWS != nil {
+				_ = sessionWS.Close()
+			}
 		},
 	}
 
@@ -484,10 +493,30 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 	if opts.Context != nil && opts.Context.OffloadStore != nil {
 		opts.Tools = append(opts.Tools, tools.NewReadOffloadTool(opts.Context.OffloadStore))
 	}
+	if p.Sandbox {
+		for _, t := range opts.Tools {
+			if t != nil && tools.IsSandboxToolName(t.Declaration().Name) {
+				return nil, fmt.Errorf("%w: %s is reserved when sandbox is enabled", ErrDuplicateTool, t.Declaration().Name)
+			}
+		}
+		ws, err := r.cfg.WorkspaceProvider.Open(ctx, WorkspaceOpenRequest{
+			SessionID: header.ID,
+			Profile:   requested,
+			Mounts:    slices.Clone(r.cfg.WorkspaceMounts),
+		})
+		if err != nil {
+			return nil, err
+		}
+		sessionWS = ws
+		opts.Tools = append(opts.Tools, workspaceTools(ws)...)
+	}
 
 	extraTools := diffExtraTools(baseTools, opts.Tools)
 	sess, err := session.Open(ctx, opts)
 	if err != nil {
+		if sessionWS != nil {
+			_ = sessionWS.Close()
+		}
 		return nil, err
 	}
 	if r.tools.hasDynamicSource() {
@@ -618,7 +647,7 @@ func (r *Runtime) ProfileSkills(name string) ([]SkillMeta, bool) {
 	return slices.Clone(cp.skillMetas), true
 }
 
-// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开、MCP 工具与自动注入的 load_skill）。
+// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开、MCP 工具、自动注入的 load_skill 与沙箱标准工具）。
 func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
 	r.mu.RLock()
 	cp, ok := r.compiled[name]
@@ -627,8 +656,30 @@ func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
 		return nil, false
 	}
 	out := slices.Clone(cp.tools)
+	sandbox := cp.profile != nil && cp.profile.Sandbox
 	r.mu.RUnlock()
+	if sandbox {
+		out = append(out, workspaceTools(nil)...)
+	}
 	return out, true
+}
+
+func workspaceTools(ws Workspace) []agent.Tool {
+	if ws == nil {
+		return []agent.Tool{
+			tools.NewBashTool(nil),
+			tools.NewReadFileTool(nil),
+			tools.NewWriteFileTool(nil),
+		}
+	}
+	return []agent.Tool{
+		tools.NewBashTool(func(ctx context.Context, command string, timeout time.Duration) (string, string, int, error) {
+			res, err := ws.Exec(ctx, ExecRequest{Command: command, Timeout: timeout})
+			return res.Stdout, res.Stderr, res.ExitCode, err
+		}),
+		tools.NewReadFileTool(ws.ReadFile),
+		tools.NewWriteFileTool(ws.WriteFile),
+	}
 }
 
 // Close 关闭内部动态工具连接并清理活跃会话跟踪表，幂等安全。

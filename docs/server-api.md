@@ -1,84 +1,121 @@
 # MAgent Agent 中台 API 规范
 
-本文档定义 MAgent Agent 中台服务的 HTTP/REST 与 SSE 接口契约。架构背景、隔离模型与数据库设计见 [server-design.md](server-design.md)。
+本文档冻结 MAgent Agent 中台服务 Phase 1 的 HTTP/REST 与 SSE 接口契约，作为业务方 BFF、前端与中台服务端共同遵守的对接基准。架构选型与数据模型见 [server-design.md](server-design.md)，底层改造清单见 [server-todo.md](server-todo.md)。
 
-> [!NOTE]
-> 本文档面向 Phase 1 单实例部署形态。接口路径与载荷基于 [server-design.md](server-design.md) 及 `pkg/session` 公开类型定义，随服务端 `cmd/server` 与 `internal/httpapi` 落地同步演进。
+---
 
-## 1. 通用约定
+## 1. 通用契约约定
 
-### 1.1 鉴权与请求头
+### 1.1 鉴权体系与公共请求/响应头
 
-中台按调用方角色区分两套鉴权体系。
+中台按调用角色切分鉴权域，禁止浏览器前端直连中台或持有 `app_token`，所有终端用户请求须经业务后端 BFF 鉴权后代理转发。
 
-| 接口分组 | 路径前缀 | 必填请求头 | 说明 |
+| 接口分组 | 路径范围 | 必填请求头 | 说明 |
 |-|-|-|-|
-| 业务接口 | `/v1/*` | `Authorization: Bearer <app_token>`、`X-User-Id: <user_id>` | 由业务后端 BFF 携带，禁止在浏览器端暴露 `app_token` |
-| 管理与运维接口 | `/admin/v1/*`、`/internal/v1/*` | `X-Admin-Token: <admin_secret>` | 仅限内网管理端或运维脚本调用 |
-| 健康探针 | `/healthz`、`/readyz` | 无 | 供负载均衡与容器编排探活使用 |
+| **业务会话与执行接口** | `/v1/sessions*`、`/v1/runs*` | `Authorization: Bearer <app_token>`<br>`X-User-Id: <user_id>` | `X-User-Id` 为业务侧终端用户唯一标识（长度 `1..128`），作为会话归属、沙箱隔离与单用户并发限流的唯一依据 |
+| **业务配置与能力只读接口** | `/v1/configs*`、`/v1/runtime/status`、`/v1/agents`、`/v1/skills`、`/v1/tools` | `Authorization: Bearer <app_token>` | 应用级管理与自查操作，豁免 `X-User-Id` |
+| **平台管理接口** | `/admin/v1/*` | `X-Admin-Token: <admin_secret>` | 仅对内网管理端或运维工具开放 |
+| **健康探针** | `/healthz`、`/readyz` | 无 | 供负载均衡与容器编排探活使用 |
 
-业务接口支持传入可选请求头 `X-Trace-Id: <trace_id>` 用于全链路追踪。未传入时服务端自动生成并在响应头与错误体中回传。
+公共链路与流式响应头约定如下：
 
-### 1.2 统一错误格式与状态码
+- **`X-Trace-Id`（可选请求头 / 必返响应头）**：调用方传入时原样透传至日志、计量流水与下游 MCP；未传入时服务端自动生成并在所有 HTTP 响应头及错误 JSON 体中回传。
+- **`X-Run-Id`（流式必返响应头）**：`POST /v1/runs` 与 `POST /v1/sessions/{id}/runs` 在建立 `200 OK` SSE 响应时通过响应头返回本次分配的全局唯一 `run_id`。
+- **`X-Session-Id`（单轮直达必返响应头）**：`POST /v1/runs` 在响应头中额外返回自动分配的 `session_id`（含 `ephemeral: true` 场景）。
+- **密钥轮换与停用即时边界**：调用 `rotate-token` 或将业务置为 `disabled` 后，入口中间件立即拦截所有新 HTTP 与 SSE 请求（分别返回 `401` 与 `403`）；已在后台运行中的在途 `Run` 允许自然结算落盘。
 
-所有非 `2xx` 响应均返回统一 JSON 错误体。
+### 1.2 统一错误格式与状态码字典
+
+所有非 `2xx` 响应（以及流式接口在尚未写出 `200 text/event-stream` 响应头前发生的准入拦截）统一返回 `application/json` 错误体：
 
 ```json
 {
 	"error": {
 		"code": "session_busy",
-		"message": "session is currently streaming",
+		"message": "session sess_01J... already has an active run run_01J...",
 		"trace_id": "tr_01J..."
 	}
 }
 ```
 
-常见 HTTP 状态码映射如下。
+> [!IMPORTANT]
+> **SSE 流式错误分界规则**：准入校验失败（鉴权、限流、配额、模型白名单、冷启必填 MCP 未就绪、会话忙）均在 HTTP 握手阶段直接返回下表对应的 `4xx/5xx` JSON。一旦 HTTP `200 OK`（`Content-Type: text/event-stream`）响应头已发出，运行期发生的模型报错、配额轮间熔断或用户中止均通过终态 SSE 事件 `run_settled`（`status: "error"` 或 `"aborted"`）下发，不再篡改 HTTP 状态码。
 
-| HTTP 状态码 | 典型 `error.code` | 触发场景 |
+| HTTP 状态码 | `error.code` | 精确触发条件 |
 |-|-|-|
-| `400 Bad Request` | `invalid_argument` | 缺少必填字段、JSON 格式错误或分页参数越界 |
-| `401 Unauthorized` | `unauthorized` | 缺少或无效的 `app_token`、`X-Admin-Token` 或 `X-User-Id` |
-| `403 Forbidden` | `forbidden` | 业务线已停用、Nacos Group 不在白名单、模型不在白名单或跨用户/跨业务访问会话 |
-| `404 Not Found` | `not_found` | `app_id`、配置版本、`agent_id`、`session_id` 或 `tool_call_id` 不存在 |
-| `409 Conflict` | `session_busy` / `approval_expired` / `approval_already_resolved` | 会话运行中重复 `/runs`（`session.ErrBusy`），或工具审批已超时/已提交 |
-| `422 Unprocessable Entity` | `config_validation_failed` | YAML 语法错误、保留工具名冲突、禁用 `systemPromptFile` 或禁用 `transport: stdio` |
-| `429 Too Many Requests` | `rate_limit_exceeded` / `quota_exceeded` | 触发 `max_qps` 并发限流或 `daily_token_limit` 日配额上限 |
-| `500 Internal Server Error` | `internal_error` | 数据库异常或未预期内部错误 |
+| `400 Bad Request` | `invalid_argument` | JSON 语法错误、缺少必填字段、`input` 中 `text` 与 `images` 同时为空、非法枚举值或分页参数越界 |
+| `401 Unauthorized` | `unauthorized` | 缺失或无效的 `app_token`、`X-Admin-Token`，或会话接口缺失 `X-User-Id` |
+| `403 Forbidden` | `forbidden` | 业务线处于 `disabled` 状态；`nacos_group` 未命中 `allowed_nacos_groups`；目标 Profile 模型未命中 `allowed_models`（含管理员撤回模型）；或跨 `app_id` / `X-User-Id` 越权访问会话与 Run |
+| `404 Not Found` | `not_found` | 目标 `app_id`、配置 ID、`agent_id`、`session_id`、`run_id` 或 `tool_call_id` 不存在（或访问已结算释放的 `ephemeral` 会话历史） |
+| `409 Conflict` | `session_busy` | 会话存在活跃在途 Run（含等待工具审批）时重复发起 `POST /runs` 或调用 `DELETE /v1/sessions/{id}` |
+| `409 Conflict` | `agent_profile_unavailable` | 历史会话绑定的 `agent_id` 在当前最新激活配置中已被删除或重命名，需前端引导新建会话 |
+| `409 Conflict` | `run_not_active` | 订阅 `/events`、调用 `/steer`、`/abort` 或提交审批时，目标会话无活跃 Run 或指定的 `run_id` 已结算结束 |
+| `409 Conflict` | `approval_expired` | 提交审批时，该 `tool_call_id` 已超过 `120s` 窗口并由服务端 `fail-closed` 自动拒绝 |
+| `409 Conflict` | `approval_already_resolved` | 同一 `(run_id, tool_call_id)` 重复提交审批结果 |
+| `410 Gone` | `cursor_expired` | 调用 `GET /v1/sessions/{id}/events` 传入的 `Last-Event-ID` 或 `after_event_id` 已被 `RunBroadcaster` 内存环形缓冲覆盖淘汰，需客户端先拉快照再续流 |
+| `422 Unprocessable Entity` | `config_validation_failed` | YAML 语法非法、引用未注册模型或缺失供应商凭据、保留工具名冲突、使用禁用的 `stdio`/`sse`/`file` 配置、Skill 重名或不存在、或激活时 `optional: false` MCP 连通性探针失败 |
+| `422 Unprocessable Entity` | `invalid_endpoint_url` | `provider_configs.base_url` 或 `mcpServers.url` 命中回环、云元数据、中台内部中间件地址或未命中出站 SSRF 白名单 |
+| `429 Too Many Requests` | `rate_limit_exceeded` | 超过业务级入口速率上限 `max_qps` |
+| `429 Too Many Requests` | `concurrency_limit_exceeded` | 超过业务级总在途并发上限 `max_concurrent_runs`，或超过单用户 `(app_id, X-User-Id)` 非沙箱在途并发上限 `max_user_concurrent_runs`（默认 `3`） |
+| `429 Too Many Requests` | `sandbox_concurrency_exceeded` | 同一 `(app_id, X-User-Id)` 已有 `1` 个在途沙箱 Run（`sandbox: true`）时并发发起第 2 个沙箱 Run |
+| `429 Too Many Requests` | `quota_exceeded` | 当日累计已用 Token 已达到或超过业务 `daily_token_limit` |
+| `500 Internal Server Error` | `internal_error` | 数据库、对象存储或未预期的服务端内部异常 |
+| `503 Service Unavailable` | `mcp_unavailable` | 冷启动降级期间，目标 `agent_id` 依赖的 `optional: false` 业务 MCP 尚未恢复就绪 |
+| `503 Service Unavailable` | `service_unavailable` | 服务处于停机排空阶段（`Draining`）或 `/readyz` 核心依赖未就绪 |
+
+### 1.3 输入边界、限流配额与下游超时硬约束
+
+1. **用户输入对象 `Input`（Phase 1 边界）**：
+   - 仅接受 `text`（UTF-8 字符串）与 `images`（图片数组，单元素结构为 `{ "mime_type": "image/png", "data": "<base64>" }`）。
+   - `text`（去除首尾空白后）与 `images` 不能同时为空，否则返回 `400 invalid_argument`。
+   - **Phase 1 不支持传入通用文档附件，也不提供沙箱生成文件下载接口**（文件输入与产物导出划归 Phase 2）。
+2. **四级限流与软上限日配额（Soft Quota）**：
+   - **并发限流**：同时校验业务总并发 `max_concurrent_runs`、同用户非沙箱并发 `max_user_concurrent_runs`（默认 `3`）与同用户沙箱并发（固定 `1`）。处于在线审批挂起等待中的 Run 仍计入在途并发槽位。
+   - **日配额软上限**：`daily_token_limit` 为业务保护软上限（含对话推理与 L2 摘要压缩 Token，按平台统一固定时区切日）。`/runs` 准入时若当日已消耗 `>= daily_token_limit` 直接返回 `429 quota_exceeded`；Run 执行期间每轮结束实时回写增量，一旦累计超限则在进入下一轮前熔断并以 `run_settled`（`status: "error"`, `stop_reason: "quota_exceeded"`）收尾，正在流式输出的那一轮允许自然完成（高并发入口下存在单轮超调窗口）。
+3. **下游 MCP 平台硬上限**：
+   - 单次 MCP 工具调用超时默认 `30s`，业务配置上限钳制为 `<= 60s`。
+   - 单次 MCP HTTP 响应体硬上限 `5 MiB`，超限直接截断并作为工具执行错误返回给模型，不中断会话。
 
 ---
 
-## 2. 流式对话、审批与断线续接时序
+## 2. 流式对话、审批与断线恢复时序
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor BFF as 业务前端 / BFF
-    participant API as internal/httpapi + auth
-    participant Svc as internal/service
+    actor BFF as 业务 BFF
+    participant API as internal/httpapi
+    participant Svc as internal/service + RunBroadcaster
     participant Sess as pkg/session
-    participant MCP as 业务 MCP Server
+    participant MCP as 业务无状态 HTTP MCP
 
-    BFF->>API: POST /v1/sessions/{id}/runs (text/event-stream)
-    API->>Svc: 鉴权并获取活跃 Session
-    Svc->>Sess: 发起 Run，合并订阅通道与 approvalNotifyCh
-    Sess-->>API: message_delta (增量输出)
+    BFF->>API: POST /v1/sessions/{id}/runs (Accept: text/event-stream)
+    API->>Svc: 校验归属/配额/并发，分配 run_id，装载 Session
+    API-->>BFF: 200 OK (Headers: X-Run-Id, X-Trace-Id)
+    Svc->>Sess: 启动异步推理 (runCtx 与 HTTP 连接解耦)
+    Sess-->>Svc: MessageUpdate
+    Svc-->>API: 块级差分写入环形缓冲 -> event: message_delta (id: 1..N)
     API-->>BFF: SSE event: message_delta
 
-    Sess->>Svc: 命中高风险规则，Config.PromptHandler 挂起工具协程
-    Svc-->>API: approvalNotifyCh 推送审批通知
-    API-->>BFF: SSE event: approval_required (tool_call_id, tool_name, arguments)
+    Sess->>Svc: 命中 ask 规则挂起 (默认 120s 超时)
+    Svc-->>API: 登记 pending_approvals 并落库审计 -> event: approval_required
+    API-->>BFF: SSE event: approval_required
 
-    Note over BFF,API: 若 SSE 意外断开，后台 Run 不中止
-    BFF->>API: GET /v1/sessions/{id} 检查 is_streaming
-    BFF->>API: GET /v1/sessions/{id}/messages 拉取历史消息
-    BFF->>API: GET /v1/sessions/{id}/events (携带 Last-Event-ID) 接续实时 SSE 流
+    Note over BFF,API: 场景：客户端网络闪断或页面刷新（后台 Run 继续运行）
+    BFF->>API: GET /v1/sessions/{id}/events?run_id=... (Last-Event-ID: 12)
+    alt 游标仍在环形缓冲窗口内
+        API-->>BFF: 200 OK 先补发缓冲增量帧，再接续实时 SSE 流
+    else 断线过久游标已淘汰
+        API-->>BFF: 410 Gone {"error":{"code":"cursor_expired"}}
+        BFF->>API: GET /v1/sessions/{id} + GET /v1/sessions/{id}/messages 拉全量快照与最新 last_event_id
+        BFF->>API: GET /v1/sessions/{id}/events?run_id=...&after_event_id=<last_event_id> 重新接续
+    end
 
-    BFF->>API: POST /v1/sessions/{id}/approvals/{tool_call_id} {allow: true}
-    API->>Svc: 唤醒挂起工具协程
-    Svc->>MCP: 透传 X-User-Id / X-Trace-Id 调用工具
-    MCP-->>Svc: 返回工具结果
-    Svc-->>API: tool_end -> message_end -> run_settled
+    BFF->>API: POST /v1/sessions/{id}/runs/{run_id}/approvals/{tool_call_id} {"allow":true}
+    API->>Svc: 持久化审批决定并唤醒工具协程 -> 发出 tool_start
+    Svc->>MCP: POST /mcp (注入托管服务间鉴权 + X-User-Id / X-Trace-Id)
+    MCP-->>Svc: 工具执行结果 (<= 5 MiB)
+    Svc-->>API: tool_end -> message_end -> (落账、Close Session、全量清场 /workspace、摘除 activeRuns)
     API-->>BFF: SSE event: run_settled
 ```
 
@@ -86,23 +123,46 @@ sequenceDiagram
 
 ## 3. 业务入驻与管理接口（`/admin/v1`）
 
+本组接口统一要求请求头 `X-Admin-Token: <admin_secret>`。
+
 ### 3.1 开通业务线
 
-- **接口**：`POST /admin/v1/apps`
+- **方法与路径**：`POST /admin/v1/apps`
+- **说明**：创建业务档案并一次性返回明文 `app_token`（服务端仅存 SHA-256 哈希）。业务提交的大模型 `provider_configs` 与下游 MCP 服务间认证凭据 `mcp_configs` 均由中台使用主密钥加密落库（密文带 `v1:` 版本前缀），严禁通过环境变量占位符读取宿主机密钥。
 - **请求体**：
 
 ```json
 {
 	"app_id": "after-sales-cn",
 	"name": "国内售后客服",
-	"allowed_models": ["deepseek-chat", "deepseek-reasoner"],
+	"allowed_models": ["openai/deepseek-chat", "openai/deepseek-reasoner"],
+	"provider_configs": {
+		"openai": {
+			"api_key": "sk-xxxxxxxxxxxxxxxx",
+			"base_url": "https://api.deepseek.com/v1"
+		}
+	},
+	"mcp_configs": {
+		"order_api": {
+			"bearer_token": "mcp_svc_secret_xxxxxx",
+			"headers": {
+				"X-Caller-App": "magent-platform"
+			}
+		}
+	},
 	"allowed_nacos_groups": ["after-sales-cn"],
 	"max_qps": 50,
+	"max_concurrent_runs": 100,
+	"max_user_concurrent_runs": 3,
 	"daily_token_limit": 10000000
 }
 ```
 
-- **响应**（`201 Created`）：明文 `app_token` 仅在创建与轮换时返回一次，服务端仅持久化其 SHA-256 哈希。
+- **字段默认值与约束**：
+  - `allowed_nacos_groups`：省略或为空时默认设为 `[app_id]`。
+  - `max_user_concurrent_runs`：省略时默认 `3`（须 `>= 1` 且 `<= max_concurrent_runs`）。
+  - `mcp_configs`：键名对应 `runtime.yaml` 中 `mcpServers` 的服务别名；`bearer_token`（自动组装为出站 `Authorization: Bearer <token>`）与自定义静态 `headers` 均可选，调用下游 MCP 时由中台自动解密注入。
+- **响应**（`201 Created`）：
 
 ```json
 {
@@ -110,15 +170,15 @@ sequenceDiagram
 	"name": "国内售后客服",
 	"app_token": "magent_app_xxxxxxxxxxxxxxxx",
 	"status": "active",
-	"created_at": "2026-12-23T03:00:00Z"
+	"created_at": "2026-12-25T10:00:00Z"
 }
 ```
 
 ### 3.2 查询已入驻业务列表
 
-- **接口**：`GET /admin/v1/apps`
-- **查询参数**：`status`（可选：`active` / `disabled`）、`page`（默认 `1`）、`page_size`（默认 `20`）。
-- **响应**（`200 OK`）：返回业务档案数组及配额设置，不返回 `token_hash`。
+- **方法与路径**：`GET /admin/v1/apps`
+- **查询参数**：`status`（可选：`active` / `disabled`）、`page`（默认 `1`）、`page_size`（默认 `20`，最大 `100`）。
+- **响应**（`200 OK`）：所有托管密钥严格脱敏，仅返回存在性布尔标记与非敏感 Header 键名列表。
 
 ```json
 {
@@ -126,59 +186,83 @@ sequenceDiagram
 		{
 			"app_id": "after-sales-cn",
 			"name": "国内售后客服",
-			"allowed_models": ["deepseek-chat"],
+			"allowed_models": ["openai/deepseek-chat", "openai/deepseek-reasoner"],
+			"provider_configs": {
+				"openai": {
+					"has_api_key": true,
+					"base_url": "https://api.deepseek.com/v1"
+				}
+			},
+			"mcp_configs": {
+				"order_api": {
+					"has_bearer_token": true,
+					"header_keys": ["X-Caller-App"]
+				}
+			},
 			"allowed_nacos_groups": ["after-sales-cn"],
 			"active_config_id": 102,
 			"max_qps": 50,
+			"max_concurrent_runs": 100,
+			"max_user_concurrent_runs": 3,
 			"daily_token_limit": 10000000,
 			"status": "active",
-			"updated_at": "2026-12-23T03:10:00Z"
+			"updated_at": "2026-12-25T10:10:00Z"
 		}
 	],
 	"total": 1
 }
 ```
 
-### 3.3 更新业务配额与白名单
+### 3.3 修改业务配置、配额或启停状态
 
-- **接口**：`PATCH /admin/v1/apps/{app_id}`
-- **请求体**（所有字段均可选，按传入字段局部更新）：
+- **方法与路径**：`PATCH /admin/v1/apps/{app_id}`
+- **局部更新语义**：
+  - 顶层未传入的字段保持原值不变。
+  - 更新 `provider_configs`、`mcp_configs`、`allowed_nacos_groups` 或 `status` 时，服务端在 per-app 串行锁内联动重建并原子切换 `Runtime`。
+  - 更新 `allowed_models`、限流参数或 `daily_token_limit` 立即在准入层生效，不中断或重建现有 `Runtime`。
+- **请求体示例**：
 
 ```json
 {
-	"allowed_models": ["deepseek-chat"],
-	"allowed_nacos_groups": ["after-sales-cn", "shared-tools"],
-	"max_qps": 100,
+	"allowed_models": ["openai/deepseek-chat"],
+	"mcp_configs": {
+		"order_api": {
+			"bearer_token": "mcp_svc_secret_rotated_yyyy"
+		}
+	},
+	"max_concurrent_runs": 200,
+	"max_user_concurrent_runs": 3,
 	"daily_token_limit": 20000000,
 	"status": "active"
 }
 ```
 
-- **响应**（`200 OK`）：返回更新后的业务档案。
+- **响应**（`200 OK`）：返回与 `3.2` 单元素结构一致的脱敏业务档案。
 
-### 3.4 轮换业务密钥
+### 3.4 轮换业务访问令牌
 
-- **接口**：`POST /admin/v1/apps/{app_id}/rotate-token`
-- **说明**：立即作废旧 `app_token` 并生成新密钥。业务线置为 `disabled` 或轮换密钥后，入口鉴权中间件立即拦截所有新 HTTP/SSE 请求（分别返回 `403` / `401`），已在后台执行的在途 `Run` 允许自然结算落盘。
+- **方法与路径**：`POST /admin/v1/apps/{app_id}/rotate-token`
+- **说明**：立即作废旧 `app_token` 并返回一次性新明文令牌。
 - **响应**（`200 OK`）：
 
 ```json
 {
 	"app_id": "after-sales-cn",
 	"app_token": "magent_app_yyyyyyyyyyyyyyyy",
-	"rotated_at": "2026-12-23T03:20:00Z"
+	"rotated_at": "2026-12-25T10:20:00Z"
 }
 ```
 
 ---
 
-## 4. 业务配置与状态自查（`/v1/configs`）
+## 4. 业务配置与运行状态接口（`/v1/configs`, `/v1/runtime/status`）
 
-同一 `app_id` 可保存多份配置版本，但同一时刻仅 `platform_apps.active_config_id` 指向的一份配置生效，不做多份 YAML 合并。
+本组接口使用 `Authorization: Bearer <app_token>` 鉴权，豁免 `X-User-Id`。同一业务线可保留多份配置记录，同一时刻仅 `active_config_id` 指向的 1 份配置生效。
 
-### 4.1 查看配置版本列表
+### 4.1 查询配置版本列表
 
-- **接口**：`GET /v1/configs`
+- **方法与路径**：`GET /v1/configs`
+- **查询参数**：`page`（默认 `1`）、`page_size`（默认 `20`，最大 `100`）。
 - **响应**（`200 OK`）：
 
 ```json
@@ -187,37 +271,27 @@ sequenceDiagram
 	"items": [
 		{
 			"id": 102,
-			"name": "prod-v2",
+			"name": "nacos-prod",
 			"config_mode": "nacos",
 			"nacos_namespace": "prod",
 			"nacos_group": "after-sales-cn",
 			"nacos_data_id": "runtime.yaml",
-			"created_at": "2026-12-23T03:05:00Z"
+			"created_at": "2026-12-25T10:05:00Z"
 		},
 		{
 			"id": 101,
 			"name": "inline-v1",
 			"config_mode": "inline",
-			"created_at": "2026-12-23T02:50:00Z"
+			"created_at": "2026-12-25T09:50:00Z"
 		}
-	]
+	],
+	"total": 2
 }
 ```
 
 ### 4.2 创建配置记录
 
-- **接口**：`POST /v1/configs`
-- **请求体（`inline` 模式）**：
-
-```json
-{
-	"name": "inline-v2",
-	"config_mode": "inline",
-	"config_yaml": "mcpServers:\n  order_api:\n    transport: http\n    url: http://order-mcp.internal:8080/mcp\n...",
-	"activate": true
-}
-```
-
+- **方法与路径**：`POST /v1/configs`
 - **请求体（`nacos` 绑定模式）**：
 
 ```json
@@ -231,29 +305,58 @@ sequenceDiagram
 }
 ```
 
-- **校验护栏**：
-  - 校验 `nacos_group` 必须在 `platform_apps.allowed_nacos_groups` 白名单内。
-  - 静态预检（YAML 语法、`allowed_models` 白名单、保留工具名 `load_skill`/`read_offload` 冲突、禁用 `systemPromptFile`、禁止 `transport: stdio`）作为阻断性校验；MCP 连通性探测结果仅作为状态/告警返回，不阻断配置保存或激活。
-- **响应**（`201 Created`）：返回新建配置 ID、激活状态与装配出的工具摘要。
+- **请求体（`inline` 上传模式）**：
 
-### 4.3 激活或回滚指定配置
+```json
+{
+	"name": "inline-v2",
+	"config_mode": "inline",
+	"config_yaml": "mcpServers:\n  order_api:\n    transport: http\n    url: http://order-mcp.internal:8080/mcp\n    tools:\n      - name: query\n        description: 查询订单详情\n        inputSchema:\n          type: object\n          properties:\n            order_id: { type: string }\n          required: [order_id]\n...",
+	"activate": true
+}
+```
 
-- **接口**：`POST /v1/configs/{id}/activate`
-- **说明**：重新校验目标配置并试构建新 `Runtime`，成功后原子切换并排空关闭旧 `Runtime`；静态校验失败时保留旧版本继续服务并返回 `422`。`inline` 模式支持切回历史 YAML 内容实现回滚；`nacos` 模式仅切换绑定的 Nacos 坐标，同坐标下的内容回滚在 Nacos 侧操作并自动热推。
+- **阻断性预检规则（失败返回 `422` 或 `403`）**：
+  1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`schemaSource`、`skillSources`）必须全部在 `allowed_nacos_groups` 内，否则返回 `403 forbidden`。
+  2. **MCP 协议与 Schema 校验**：仅允许 `transport: http`（禁用 `stdio`、`sse`），`url` 须通过 SSRF 白名单校验；每个 `mcpServers.<alias>` 必须内联声明 `tools` Schema 列表或绑定有效的 Nacos `schemaSource`；`forwardHeaders` 严禁包含 `Authorization`。
+  3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须同时存在于平台模型目录、业务 `provider_configs` 与 `allowed_models`；禁止自定义工具占用全局保留名（`load_skill`、`read_offload`、`grep_offload`）及开启 `sandbox: true` 时的沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）；禁用本地文件路径字段 `systemPromptFile` 与 `from: file`。
+  4. **Skill 存在性与按需同步**：公共与私有 Skill 禁止重名；若本地缓存缺失配置引用的 Skill，预检自动触发一次 Nacos Skill Registry 同步拉取，仍不存在则返回 `422`。
+  5. **激活期连通性探针**：当 `activate: true` 时，并行探测所有 MCP Server 连通性；任一 `optional: false` MCP 探针失败将直接阻断激活并返回 `422 config_validation_failed`。
+- **响应**（`201 Created`）：
+
+```json
+{
+	"id": 102,
+	"name": "nacos-prod",
+	"config_mode": "nacos",
+	"activated": true,
+	"active_config_id": 102,
+	"agents": ["after-sales"],
+	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"]
+}
+```
+
+### 4.3 激活、回滚或强制刷新配置
+
+- **方法与路径**：`POST /v1/configs/{id}/activate`
+- **行为契约**：
+  - **版本切换与回滚**：将指定历史配置 `{id}` 重新做完整预检与 `optional: false` MCP 探针校验，通过后原子切换为当前 `active_config_id` 并更新 `last_known_good` 快照，旧 `Runtime` 等待在途 Run 排空后释放。
+  - **幂等重入强制刷新**：允许对当前已生效的 `active_config_id` 再次调用本接口。重入调用会立即重拉 Nacos 配置与 `schemaSource`、绕过 5 分钟 TTL 立即核验同步最新 `skillSources`、重新执行 MCP 连通性探针并重建 `Runtime`。
 - **响应**（`200 OK`）：
 
 ```json
 {
-	"active_config_id": 101,
+	"active_config_id": 102,
 	"agents": ["after-sales"],
-	"tools": ["order_api__query", "order_api__refund", "load_skill"]
+	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"]
 }
 ```
 
 ### 4.4 干跑预检配置
 
-- **接口**：`POST /v1/configs/validate`
-- **请求体**：传入 `config_id` 或 `config_yaml` 二选一。
+- **方法与路径**：`POST /v1/configs/validate`
+- **说明**：传入已保存的 `config_id` 或待测 `config_yaml`（二选一），执行与激活完全一致的静态预检与 MCP 连通性探测，但不修改 `active_config_id`、不影响线上流量。校验未通过时仍返回 `200 OK` 并在 `errors` 数组中列出结构化原因（仅入参格式本身非法时返回 `400`）。
+- **请求体**：
 
 ```json
 {
@@ -261,35 +364,56 @@ sequenceDiagram
 }
 ```
 
-- **响应**（`200 OK`）：返回 `valid: true/false`、报错明细或最终装配出的工具与 Agent 清单，不修改 `active_config_id`。
+- **响应**（`200 OK`）：
 
-### 4.5 查询当前运行状态
+```json
+{
+	"valid": true,
+	"agents": ["after-sales"],
+	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"],
+	"errors": []
+}
+```
 
-- **接口**：`GET /v1/runtime/status`
-- **响应**（`200 OK`）：返回当前生效配置 ID、各 MCP Server 连通状态以及最近一次 Nacos 推送热更新失败信息。
+### 4.5 查询当前运行时健康状态
+
+- **方法与路径**：`GET /v1/runtime/status`
+- **说明**：返回当前生效配置、冷启动降级标记、各 MCP Server 实时就绪状态以及配置、提示词、MCP Schema 和 Skill 最近一次后台同步的错误信息。
+- **响应**（`200 OK`）：
 
 ```json
 {
 	"active_config_id": 102,
+	"degraded": false,
+	"config_source": "live",
 	"mcp_servers": [
 		{
 			"name": "order_api",
 			"optional": false,
 			"ready": true,
-			"tool_count": 4
+			"tool_count": 2
 		}
 	],
-	"last_reload_error": ""
+	"last_reload_error": "",
+	"prompt_sync_error": "",
+	"schema_sync_error": "",
+	"skill_sync_error": ""
 }
 ```
 
+- **关键字段枚举**：
+  - `config_source`：`"live"`（实时源正常装配）或 `"snapshot"`（冷启动因 Nacos 故障回退至 MySQL `last_known_good` 快照）。
+  - `degraded`：当 `config_source == "snapshot"`，或冷启动期存在 `optional: false` 的 MCP Server `ready == false` 时为 `true`；全部恢复后自动置回 `false`。
+
 ---
 
-## 5. 能力、会话与对话执行（`/v1/agents`, `/v1/sessions`, `/v1/runs`）
+## 5. 能力、会话与对话执行接口
+
+`/v1/agents`、`/v1/skills`、`/v1/tools` 仅需 `Authorization: Bearer <app_token>`；其余 `/v1/sessions*` 与 `/v1/runs*` 接口必须同时携带 `X-User-Id`。
 
 ### 5.1 列出可用 Agent Profile
 
-- **接口**：`GET /v1/agents`
+- **方法与路径**：`GET /v1/agents`
 - **响应**（`200 OK`）：
 
 ```json
@@ -297,17 +421,76 @@ sequenceDiagram
 	"items": [
 		{
 			"agent_id": "after-sales",
+			"description": "国内售后订单查询与退款助手",
+			"provider": "openai",
 			"model": "deepseek-chat",
-			"tools": ["order_api__query", "order_api__refund", "load_skill"],
+			"sandbox": false,
+			"ready": true,
+			"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"],
 			"skills": ["refund-policy"]
 		}
 	]
 }
 ```
 
-### 5.2 创建会话
+### 5.2 列出可用 Skill
 
-- **接口**：`POST /v1/sessions`
+- **方法与路径**：`GET /v1/skills`
+- **响应**（`200 OK`）：`scope` 取值为 `"public"`（平台公共）或 `"private"`（业务 Nacos 私有）。
+
+```json
+{
+	"items": [
+		{
+			"name": "refund-policy",
+			"description": "售后退款判断规范与流程",
+			"scope": "private",
+			"source": "nacos"
+		}
+	]
+}
+```
+
+### 5.3 列出可用 Tool
+
+- **方法与路径**：`GET /v1/tools`
+- **响应**（`200 OK`）：`source` 取值为 `"builtin"`（内置元工具）、`"platform"`（平台公共 Go 工具）、`"mcp"`（业务 MCP 工具）或 `"sandbox"`（沙箱工具，含 `bash`、`read_file`、`write_file`、`stage_offload`）。
+
+```json
+{
+	"items": [
+		{
+			"name": "order_api__refund",
+			"description": "向订单系统发起退款申请",
+			"scope": "private",
+			"source": "mcp"
+		},
+		{
+			"name": "read_offload",
+			"description": "按行分页回读已卸载至 OSS 的超长工具输出",
+			"scope": "public",
+			"source": "builtin"
+		},
+		{
+			"name": "grep_offload",
+			"description": "在已卸载至 OSS 的超长工具输出中按模式检索匹配行",
+			"scope": "public",
+			"source": "builtin"
+		},
+		{
+			"name": "stage_offload",
+			"description": "将已卸载至 OSS 的超长输出按需分片直传至沙箱 /workspace 供脚本处理",
+			"scope": "public",
+			"source": "sandbox"
+		}
+	]
+}
+```
+
+### 5.4 创建持久化会话
+
+- **方法与路径**：`POST /v1/sessions`
+- **说明**：校验 `agent_id` 在当前激活配置中存在，原子写入 `sessions` 与 `platform_sessions` 表，不提前分配沙箱资源。`title` 可选（默认空字符串，最多 `255` 字符）。
 - **请求体**：
 
 ```json
@@ -325,14 +508,14 @@ sequenceDiagram
 	"agent_id": "after-sales",
 	"title": "订单退款咨询",
 	"status": "active",
-	"created_at": "2026-12-23T03:30:00Z"
+	"created_at": "2026-12-25T10:30:00Z"
 }
 ```
 
-### 5.3 查询历史会话列表
+### 5.5 分页查询用户会话列表
 
-- **接口**：`GET /v1/sessions`
-- **查询参数**：`status`（默认 `active`，可选 `archived`）、`page`、`page_size`。服务端按 `(app_id, X-User-Id)` 过滤归属权。
+- **方法与路径**：`GET /v1/sessions`
+- **查询参数**：`status`（默认 `active`，可选 `archived`）、`page`（默认 `1`）、`page_size`（默认 `20`，最大 `100`）。仅返回归属当前 `(app_id, X-User-Id)` 的持久化会话（不含 `ephemeral` 会话）。
 - **响应**（`200 OK`）：
 
 ```json
@@ -343,85 +526,139 @@ sequenceDiagram
 			"agent_id": "after-sales",
 			"title": "订单退款咨询",
 			"status": "active",
-			"updated_at": "2026-12-23T03:35:00Z"
+			"created_at": "2026-12-25T10:30:00Z",
+			"updated_at": "2026-12-25T10:35:00Z"
 		}
 	],
 	"total": 1
 }
 ```
 
-### 5.4 查询会话运行态快照
+### 5.6 查询单会话运行态快照
 
-- **接口**：`GET /v1/sessions/{id}`
-- **说明**：字段直接映射 `pkg/session.State`，前端重连时可通过 `is_streaming` 判断后台是否仍有 Run 在执行。
+- **方法与路径**：`GET /v1/sessions/{id}`
+- **说明**：用于页面刷新、跨端打开或 `410 cursor_expired` 后的状态恢复。当会话无在途 Run 时，`is_streaming` 为 `false`，`active_run_id` 为 `""`，`last_event_id` 为 `0`，`streaming_message` 为 `null`，`pending_approvals` 为 `[]`。
 - **响应**（`200 OK`）：
 
 ```json
 {
 	"session_id": "sess_01J...",
 	"agent_id": "after-sales",
+	"provider": "openai",
 	"model": "deepseek-chat",
 	"thinking_level": "off",
-	"tools": ["order_api__query", "order_api__refund", "load_skill"],
+	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"],
 	"leaf_id": "entry_01J...",
 	"is_streaming": true,
+	"active_run_id": "run_01J...",
+	"last_event_id": 12,
+	"streaming_message": {
+		"role": "assistant",
+		"content": [{ "type": "text", "text": "正在核对您的订单..." }]
+	},
 	"pending_tool_calls": ["call_01J..."],
+	"pending_approvals": [
+		{
+			"run_id": "run_01J...",
+			"tool_call_id": "call_01J...",
+			"tool_name": "order_api__refund",
+			"arguments": { "order_id": "20261223001" },
+			"timeout_seconds": 120,
+			"expires_at": "2026-12-25T10:38:00Z"
+		}
+	],
 	"error_message": ""
 }
 ```
 
-### 5.5 获取会话历史消息
+### 5.7 分页获取会话历史消息
 
-- **接口**：`GET /v1/sessions/{id}/messages`
-- **说明**：返回主分支历史消息列表，供前端首屏恢复或断线重连后补齐上下文。
+- **方法与路径**：`GET /v1/sessions/{id}/messages`
+- **查询参数**：
+  - `limit`：单页条数，默认 `50`，范围 `1..200`。
+  - `before_id`：可选，向上翻页游标（传入上一页返回的首条消息 `entry_id`）。不传表示获取最新一页（含在途 Run 尚未落盘的首轮内存消息）。
+- **返回顺序与对齐约定**：
+  - 返回的 `messages` 数组内部按时间**正序**排列（可直接渲染对话流），`has_more: true` 表示更早之前仍有历史记录，取 `messages[0].entry_id` 作为下一次请求的 `before_id` 即可向上翻页。
+  - 直接回溯主分支原始 `MessageEntry`，不受 L2 上下文摘要压缩影响，早期对话气泡不会丢失。
+  - 若当前会话有活跃在途 Run，最新一页自动返回对齐游标 `active_run_id` 与 `after_event_id`（对应快照采集时刻的 `last_event_id`）。
 - **响应**（`200 OK`）：
 
 ```json
 {
 	"session_id": "sess_01J...",
+	"active_run_id": "run_01J...",
+	"after_event_id": 12,
+	"has_more": false,
 	"messages": [
 		{
+			"entry_id": "entry_01J001",
 			"role": "user",
-			"content": [{ "type": "text", "text": "我要申请退款" }]
+			"content": [{ "type": "text", "text": "我要申请退款" }],
+			"created_at": "2026-12-25T10:35:01Z"
 		},
 		{
+			"entry_id": "entry_01J002",
 			"role": "assistant",
-			"content": [{ "type": "text", "text": "请提供您的订单号。" }]
+			"content": [{ "type": "text", "text": "请提供您的订单号。" }],
+			"created_at": "2026-12-25T10:35:04Z"
 		}
 	]
 }
 ```
 
-### 5.6 归档会话
+### 5.8 归档会话
 
-- **接口**：`DELETE /v1/sessions/{id}`
-- **说明**：将 `platform_sessions.status` 置为 `archived` 并释放内存中活跃 `Session` 实例。
-- **响应**（`200 OK`）：`{ "session_id": "sess_01J...", "status": "archived" }`。
+- **方法与路径**：`DELETE /v1/sessions/{id}`
+- **说明**：
+  - 若会话仍有活跃在途 Run（含等待审批），拒绝归档并返回 `409 session_busy`，调用方须先调用 `/abort` 等待结算后再归档。
+  - 归档成功后将 `platform_sessions.status` 置为 `archived`（幂等：对已归档会话重复调用仍返回 `200 OK`），并清理该会话在 OSS `OffloadStore` 下 `<app_id>/<session_id>/` 前缀的全部卸载对象。已归档会话不允许再发起 `POST /v1/sessions/{id}/runs`（返回 `409 Conflict`）。
+- **响应**（`200 OK`）：
 
-### 5.7 单轮一步直达执行
+```json
+{
+	"session_id": "sess_01J...",
+	"status": "archived"
+}
+```
 
-- **接口**：`POST /v1/runs`
-- **说明**：一步完成会话创建与单轮流式对话，响应 `Content-Type: text/event-stream`。
-  - 无论 `ephemeral` 为 `true` 或 `false`，服务端均分配 `session_id` 并通过响应头 `X-Session-Id`（以及 `approval_required` 事件载荷）返回。
-  - `ephemeral: true`：使用内存 `Store`，不写数据库会话表，仅记录 `platform_usage_logs`；内存活跃池保留 `(session_id, app_id, user_id, ephemeral)` 元信息至本轮 Run 结算后释放，期间支持 `/events`（断线重连）、`/approvals/{tool_call_id}` 与 `/abort`，不支持查 `/messages` 与会话列表。
-  - `ephemeral: false`（默认）：持久化会话，支持后续多轮对话与历史查询。
+### 5.9 单轮一步直达执行
+
+- **方法与路径**：`POST /v1/runs`
+- **说明**：一步完成会话初始化并发起首轮流式推理。成功通过准入后返回 `200 OK`（`Content-Type: text/event-stream`），并在响应头回传 `X-Session-Id`、`X-Run-Id`、`X-Trace-Id`。
 - **请求体**：
 
 ```json
 {
 	"agent_id": "after-sales",
+	"title": "快速订单查询",
+	"ephemeral": true,
 	"input": {
 		"text": "帮我查询订单 20261223001 的状态",
 		"images": []
-	},
-	"ephemeral": true
+	}
 }
 ```
 
-### 5.8 发起多轮流式对话
+- **`ephemeral` 模式能力对照表**：
 
-- **接口**：`POST /v1/sessions/{id}/runs`
-- **说明**：在已有会话上发起一轮对话，响应 `Content-Type: text/event-stream`。若当前会话正在运行，透传 `session.ErrBusy` 返回 `409 Conflict`。
+| 行为维度 | `ephemeral: false`（默认） | `ephemeral: true`（单轮无痕模式） |
+|-|-|-|
+| 会话与消息落库（`sessions` / `entries`） | 持久化写入 MySQL | 纯内存 `Store`，不写 MySQL 会话表 |
+| Run 状态与计量落库（`platform_runs` / `usage_logs` / `approval_logs`） | 持久化写入 | 持久化写入 |
+| Run 运行期间调用 `/events`、`/steer`、`/abort`、`/approvals` | 支持 | 支持 |
+| Run 结算后继续发起下一轮 `/sessions/{id}/runs` 或查 `/messages` | 支持 | 不支持（返回 `404 not_found`） |
+
+### 5.10 在已有会话上发起新一轮对话
+
+- **方法与路径**：`POST /v1/sessions/{id}/runs`
+- **说明**：按 Run 装载已有持久化会话并开启流式输出，响应头返回 `X-Run-Id` 与 `X-Trace-Id`。服务端在完成账单落库、`Session.Close()`、沙箱 `/workspace` 全量清场并移出 `activeRuns` 后才发出 `run_settled` 事件（同时对极短窗口内紧接到达的下轮请求做收尾等待屏障，避免前端收到 `run_settled` 立即发下轮消息时误触 `409`）。
+- **准入拦截契约**：
+  - 当前会话正在执行或挂起审批：返回 `409 session_busy`。
+  - 会话已归档：返回 `409 Conflict`。
+  - 历史会话绑定的 `agent_id` 在当前生效配置中已下线：返回 `409 agent_profile_unavailable`。
+  - 历史会话自动跟随当前 `AgentProfile` 最新配置的模型；若该模型已被管理员移出 `allowed_models`：返回 `403 forbidden`。
+  - 冷启动降级期间该 `agent_id` 依赖的 `optional: false` MCP 尚未恢复：返回 `503 mcp_unavailable`。
+  - 命中速率、总并发、单用户非沙箱并发（`3`）、单用户沙箱并发（`1`）或日配额上限：返回对应 `429` 错误码。
 - **请求体**：
 
 ```json
@@ -433,23 +670,30 @@ sequenceDiagram
 }
 ```
 
-### 5.9 断线重连订阅实时流
+### 5.11 断线重连只读订阅事件流
 
-- **接口**：`GET /v1/sessions/{id}/events`
-- **请求头 / 参数**：支持传入 `Last-Event-ID` 请求头或查询参数 `?after_event_id=<id>`。
-- **说明**：只读订阅当前正在执行的 SSE 流，响应 `Content-Type: text/event-stream`。SSE 连接断开不会中止后台 Run，前端重连时应先查 `GET /v1/sessions/{id}` 与 `GET /messages` 恢复已落盘历史，再带 `Last-Event-ID` 订阅本接口，服务端会先补发缓冲窗口内错过的增量帧再接续实时流。
+- **方法与路径**：`GET /v1/sessions/{id}/events`
+- **查询参数与请求头**：
+  - `run_id`（查询参数，推荐必传）：目标订阅的 `run_id`；省略时默认绑定当前会话正在执行的 `active_run_id`。
+  - 游标参数（可选）：优先读取查询参数 `?after_event_id=<int>`，未传时读取标准请求头 `Last-Event-ID: <int>`；两者均未传或为 `0` 时从当前环形缓冲最早可用帧开始推送（若缓冲尚未溢出则从 `id: 1` 开始）。
+- **精确状态机契约**：
+  1. **会话无活跃 Run 或 `run_id` 已结算结束**：返回 `409 run_not_active`（客户端此时直接调 `GET /v1/sessions/{id}/messages` 读取完整落盘结果即可）。
+  2. **游标命中环形缓冲窗口**：返回 `200 OK`（`Content-Type: text/event-stream`），先按序补发 `id > after_event_id` 的全部缓冲事件，随后无缝切换至实时推流直至 `run_settled`。
+  3. **游标早于环形缓冲保留的最老事件（缓冲已溢出覆盖）**：返回 `410 cursor_expired`。客户端标准恢复流程为：
+     - 调用 `GET /v1/sessions/{id}/messages` 获取已完成的轮次消息；
+     - 调用 `GET /v1/sessions/{id}` 获取当前正在生成的半成品 `streaming_message`、`pending_approvals` 与最新 `last_event_id`；
+     - 携带 `run_id` 与 `after_event_id=<last_event_id>` 重新订阅本接口。
 
-### 5.10 运行中插话纠偏与排队
+### 5.12 运行中插话纠偏
 
-- **接口**：
-  - `POST /v1/sessions/{id}/steer`（映射 `Session.Steer`，当前轮工具执行后优先注入）
-  - `POST /v1/sessions/{id}/followup`（映射 `Session.FollowUp`，当前 Run 结束后追加执行）
+- **方法与路径**：`POST /v1/sessions/{id}/steer`
+- **说明**：向当前活跃 Run 注入高优先级纠偏消息（在当前轮工具执行完毕后立即消费并复用当前 Run 的 SSE 流输出）。中台不提供跨轮排队 `/followup` 接口，下一轮独立提问统一在收到 `run_settled` 后调用 `POST /v1/sessions/{id}/runs`。会话无活跃 Run 时返回 `409 run_not_active`。
 - **请求体**：
 
 ```json
 {
 	"input": {
-		"text": "先核对物流状态再退款",
+		"text": "先核对物流签收状态，未签收再发起退款",
 		"images": []
 	}
 }
@@ -459,64 +703,148 @@ sequenceDiagram
 
 ```json
 {
+	"session_id": "sess_01J...",
+	"run_id": "run_01J...",
 	"disposition": "queued"
 }
 ```
 
-### 5.11 中止当前运行
+### 5.13 中止当前运行
 
-- **接口**：`POST /v1/sessions/{id}/abort`
-- **说明**：触发 `Session.Abort`，中止当前模型流或工具执行并结算本次 Run。
-- **响应**（`200 OK`）：`{ "session_id": "sess_01J...", "aborted": true }`。
+- **方法与路径**：`POST /v1/sessions/{id}/abort`
+- **说明**：取消当前活跃 Run 的 `runCtx`（同时立即唤醒任何挂起中的在线审批并记为 `aborted`），驱动后台结算落账并向 SSE 订阅端发出 `run_settled`（`status: "aborted"`）。若当前无活跃 Run，返回 `409 run_not_active`。
+- **响应**（`200 OK`）：
 
-### 5.12 提交高风险工具审批结果
+```json
+{
+	"session_id": "sess_01J...",
+	"run_id": "run_01J...",
+	"aborted": true
+}
+```
 
-- **接口**：`POST /v1/sessions/{id}/approvals/{tool_call_id}`
-- **说明**：唤醒被 `Config.PromptHandler` 挂起的高风险工具协程；挂起队列对 `tool_call_id` 做原子摘除，首次提交返回 `200 OK`；若已超时（服务端 fail-closed 自动拒绝）或已被处理，重复提交返回 `409 Conflict`（`approval_expired` / `approval_already_resolved`）；仅不存在的会话或 `tool_call_id` 返回 `404`。
+### 5.14 提交高风险工具在线审批决定
+
+- **方法与路径**：`POST /v1/sessions/{id}/runs/{run_id}/approvals/{tool_call_id}`
+- **说明**：对指定 `(session_id, run_id, tool_call_id)` 挂起的高风险工具提交用户放行或拒绝决定，结果同步落库 `platform_approval_logs`。
+- **状态码判定矩阵**：
+  - `200 OK`：该审批处于待决窗口内（默认 `120s`），首次成功受理并唤醒工具协程。
+  - `404 not_found`：`session_id` 不存在，或该 `run_id` 下从未产生过此 `tool_call_id` 审批请求。
+  - `409 run_not_active`：目标 `run_id` 已整体结算或被中止。
+  - `409 approval_expired`：目标审批已超过 `120s` 超时窗口，已被服务端按 `fail-closed` 自动拒绝。
+  - `409 approval_already_resolved`：该 `tool_call_id` 此前已完成人工审批提交，禁止重复覆盖。
 - **请求体**：
 
 ```json
 {
 	"allow": true,
-	"reason": "用户已在前端弹窗确认退款"
+	"reason": "用户已在前端弹窗确认退款金额无误"
 }
 ```
 
-- **响应**（`200 OK`）：`{ "tool_call_id": "call_01J...", "allow": true }`。
+- **响应**（`200 OK`）：
+
+```json
+{
+	"run_id": "run_01J...",
+	"tool_call_id": "call_01J...",
+	"allow": true,
+	"decided_at": "2026-12-25T10:36:15Z"
+}
+```
 
 ---
 
-## 6. 内部运维与健康探针
+## 6. 健康探针接口
 
-### 6.1 手动触发配置重载
-
-- **接口**：`POST /internal/v1/apps/{app_id}/reload`
-- **鉴权**：`X-Admin-Token`
-- **说明**：强制拉取当前激活配置并执行预检与 `Runtime` 热切换，返回预检结果与最新 `active_config_id`。
-
-### 6.2 存活与就绪探针
-
-- **`GET /healthz`**：进程存活返回 `200 OK` `{ "status": "ok" }`。
-- **`GET /readyz`**：检查 MySQL 连通性与核心依赖状态，全部就绪返回 `200 OK`，否则返回 `503 Service Unavailable`。
+- **`GET /healthz`**：进程存活探针，固定返回 `200 OK` `{ "status": "ok" }`。
+- **`GET /readyz`**：就绪探针，检查 MySQL 连通性、核心配置池初始化完成且进程未处于停机排空（`Draining`）状态；就绪返回 `200 OK` `{ "status": "ready" }`，否则返回 `503 Service Unavailable`。
 
 ---
 
-## 7. SSE 事件协议
+## 7. SSE 事件协议（冻结 v1 载荷）
 
-流式接口（`POST /v1/runs`、`POST /v1/sessions/{id}/runs`、`GET /v1/sessions/{id}/events`）统一使用标准 Server-Sent Events 格式输出，每条业务事件包含递增的 `id`、`event` 与 `data` 字段。超过 **15 秒**无业务事件输出时，服务端发送一条注释心跳帧 `: ping\n\n` 保活（不占用事件 `id`）。
+### 7.1 帧编码、心跳与时序不变量
+
+1. **标准帧格式**：所有流式端点（`POST /v1/runs`、`POST /v1/sessions/{id}/runs`、`GET /v1/sessions/{id}/events`）输出 UTF-8 编码的标准 SSE 文本流。每条业务帧严格包含 `id`（当前 `run_id` 内从 `1` 开始单调连续递增的正整数）、`event` 与单行 JSON `data`，以 `\n\n` 结尾。
+2. **保活心跳**：连接空闲超过 **15 秒**无业务事件产生时，服务端写出注释帧 `: ping\n\n`（不分配事件 `id`，不计入环形缓冲）。
+3. **严格时序不变量**：
+   - 无需审批的工具：`tool_start` -> `tool_end`。
+   - 命中 `ask` 审批规则的工具：必定先发出 `approval_required`；若用户放行（`allow: true`），再发出 `tool_start` -> `tool_end`；若用户拒绝或 `120s` 超时（`allow: false`），不发出 `tool_start`，直接将拒绝说明作为工具失败结果交由模型总结。
+   - `run_settled` 恒为单次 `run_id` 的最后一条业务事件；收到 `run_settled` 后服务端主动关闭当前 HTTP 响应流，且保证此时会话已解除锁定、可立即受理下一轮 `POST /v1/sessions/{id}/runs`。
+
+### 7.2 事件类型总表
+
+| `event` 名称 | 语义说明 |
+|-|-|
+| `message_delta` | Assistant 流式增量块（文本片段、推理思考片段或工具调用参数片段） |
+| `message_end` | 单条完整消息生成完毕（用户消息、Assistant 回复或工具结果消息） |
+| `tool_start` | 工具通过校验/审批，正式开始执行 |
+| `tool_end` | 工具执行完毕并返回结果（含超长输出卸载后的预览文本） |
+| `approval_required` | 高风险工具挂起，等待前端在 `timeout_seconds`（默认 `120` 秒）内确认 |
+| `run_settled` | 本次 Run 完成账单结算与资源释放，携带终态、汇总 Token 用量与可选错误信息 |
+
+### 7.3 各事件 `data` JSON 载荷规范
+
+#### 1) `message_delta`
+
+`content_type` 取值为 `"text"`、`"thinking"` 或 `"tool_call"`：
 
 ```text
-id: 12
+id: 1
 event: message_delta
-data: {"delta":"正在为您查询订单...","thinking":""}
+data: {"run_id":"run_01J...","message_id":"msg_01J...","turn_index":0,"block_index":0,"content_type":"text","delta":"正在为您核实订单...","thinking":"","tool_call":null}
 
 ```
 
-| 事件名 | 来源 | 说明 | 关键载荷字段 |
-|-|-|-|-|
-| `message_delta` | `session.MessageUpdate` | 增量推送 assistant 文本与 thinking 内容 | `delta`、`thinking` |
-| `message_end` | `session.MessageEnd` | 单条消息已完整生成并落盘 | `role`、`content` |
-| `tool_start` | `session.ToolExecutionStart` | 工具开始执行 | `tool_call_id`、`tool_name`、`arguments` |
-| `tool_end` | `session.ToolExecutionEnd` | 工具执行结束 | `tool_call_id`、`tool_name`、`is_error`、`result` |
-| `approval_required` | `Config.PromptHandler` 通知 | 高风险工具挂起等待用户确认 | `session_id`、`tool_call_id`、`tool_name`、`arguments`、`timeout_seconds` |
-| `run_settled` | `session.AgentSettled` | 本次 Run 结算完成，标志当前 SSE 流结束 | `status`（`settled` / `aborted` / `error`）、`error`（可选） |
+当 `content_type` 为 `"tool_call"` 时，`tool_call` 字段携带 `{ "id": "call_01J...", "name": "order_api__refund", "arguments_delta": "{\"order_id\":" }`。
+
+#### 2) `message_end`
+
+```text
+id: 8
+event: message_end
+data: {"run_id":"run_01J...","message_id":"msg_01J...","turn_index":0,"role":"assistant","content":[{"type":"text","text":"正在为您发起退款申请。"},{"type":"tool_call","id":"call_01J...","name":"order_api__refund","arguments":{"order_id":"20261223001"}}]}
+
+```
+
+#### 3) `approval_required`
+
+```text
+id: 9
+event: approval_required
+data: {"run_id":"run_01J...","session_id":"sess_01J...","tool_call_id":"call_01J...","tool_name":"order_api__refund","arguments":{"order_id":"20261223001"},"timeout_seconds":120,"expires_at":"2026-12-25T10:38:00Z"}
+
+```
+
+#### 4) `tool_start`
+
+```text
+id: 10
+event: tool_start
+data: {"run_id":"run_01J...","tool_call_id":"call_01J...","tool_name":"order_api__refund","arguments":{"order_id":"20261223001"}}
+
+```
+
+#### 5) `tool_end`
+
+```text
+id: 11
+event: tool_end
+data: {"run_id":"run_01J...","tool_call_id":"call_01J...","tool_name":"order_api__refund","is_error":false,"result":[{"type":"text","text":"退款单 RF2026122509 已受理"}]}
+
+```
+
+#### 6) `run_settled`
+
+- `status` 枚举：`"settled"`（正常完成）、`"aborted"`（调用 `/abort` 或停机中止）、`"error"`（模型故障、达到 `maxTurns` 上限或触发 `quota_exceeded` 轮间配额熔断）。
+- `usage` 为本次 Run 内所有对话推理与 L2 摘要压缩轮次的实耗累加值。
+
+```text
+id: 18
+event: run_settled
+data: {"run_id":"run_01J...","session_id":"sess_01J...","status":"settled","stop_reason":"end_turn","leaf_id":"entry_01J006","usage":{"input_tokens":1420,"output_tokens":285,"cache_read_tokens":640,"cache_write_tokens":0},"error":null}
+
+```
+
+当 `status` 为 `"error"` 时，`error` 字段结构为 `{"code":"quota_exceeded","message":"daily token limit reached"}`。

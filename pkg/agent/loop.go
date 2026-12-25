@@ -171,6 +171,7 @@ func (s *runState) loop() error {
 		if err != nil {
 			return err
 		}
+		turn.snapshot.HasPendingSteering = len(pending) > 0
 		if s.req.PrepareNextTurn != nil && s.ctx.Err() == nil {
 			next, hookErr := invoke(RunErrorHook, func() (NextTurnSnapshot, error) {
 				return s.req.PrepareNextTurn(s.ctx, turn.snapshot)

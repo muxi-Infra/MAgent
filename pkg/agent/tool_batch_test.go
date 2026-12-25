@@ -121,14 +121,26 @@ func TestToolBatch_ParallelExecutesConcurrentlyAndPreservesOrder(t *testing.T) {
 		t.Fatalf("AfterToolCall order = %v, want [call-a call-b]", afterOrder)
 	}
 
-	// 验证事件顺序：Start(a), Start(b) 在前；End(a), End(b) 在后且严格按原序。
+	// 验证事件顺序：两个工具都在各自的 End 之前发出 Start，且 End 严格按原序收尾。
 	if len(events) < 4 {
 		t.Fatalf("expected at least 4 events, got %d", len(events))
 	}
-	s0, ok0 := events[0].(ToolExecutionStart)
-	s1, ok1 := events[1].(ToolExecutionStart)
-	if !ok0 || !ok1 || s0.ToolCallID != "call-a" || s1.ToolCallID != "call-b" {
-		t.Fatalf("first two events = (%T:%+v, %T:%+v), want Start(call-a), Start(call-b)", events[0], events[0], events[1], events[1])
+	startIdx := make(map[string]int, 2)
+	endIdx := make(map[string]int, 2)
+	for idx, ev := range events {
+		switch e := ev.(type) {
+		case ToolExecutionStart:
+			startIdx[e.ToolCallID] = idx
+		case ToolExecutionEnd:
+			endIdx[e.ToolCallID] = idx
+		}
+	}
+	for _, id := range []string{"call-a", "call-b"} {
+		si, okS := startIdx[id]
+		ei, okE := endIdx[id]
+		if !okS || !okE || si >= ei {
+			t.Fatalf("expected Start before End for %s, startIdx=%v endIdx=%v events=%+v", id, startIdx, endIdx, events)
+		}
 	}
 	e0, ok2 := events[len(events)-2].(ToolExecutionEnd)
 	e1, ok3 := events[len(events)-1].(ToolExecutionEnd)

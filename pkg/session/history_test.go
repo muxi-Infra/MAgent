@@ -316,3 +316,141 @@ func TestCancelBeforeFirstCommit(t *testing.T) {
 		t.Fatal(items, err)
 	}
 }
+
+func TestBranchState_UnregisteredAssistantModelKeepsDefault(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	assistantPayload, err := json.Marshal(&ai.AssistantMessage{
+		Provider:   "retired-provider",
+		Model:      "retired-model",
+		StopReason: ai.StopReasonStop,
+		Content:    []ai.Content{ai.TextContent{Text: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []store.Entry{
+		&store.MessageEntry{BaseEntry: store.BaseEntry{ID: "u1"}, Role: string(ai.RoleUser), Payload: json.RawMessage(`{"content":[{"type":"text","text":"hello"}]}`)},
+		&store.MessageEntry{BaseEntry: store.BaseEntry{ID: "a1", ParentID: "u1"}, Role: string(ai.RoleAssistant), Payload: assistantPayload},
+	} {
+		if err := opts.Store.Append(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := openSession(t, opts)
+	got := s.State().Model
+	if got == nil || got.ID != opts.Model.ID {
+		t.Fatalf("expected default model %q when assistant model is unregistered, got %+v", opts.Model.ID, got)
+	}
+}
+
+func TestOpen_OverrideRestoredModel(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	newModel := &ai.Model{BaseModel: ai.BaseModel{ID: "new-active", Provider: "test"}}
+	if err := opts.Store.Append(ctx, &store.ModelChangeEntry{
+		BaseEntry: store.BaseEntry{ID: "mc1"},
+		Provider:  opts.Model.Provider,
+		ModelID:   opts.Model.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.Model = newModel
+	opts.OverrideRestoredModel = true
+	s := openSession(t, opts)
+	if got := s.State().Model; got == nil || got.ID != "new-active" {
+		t.Fatalf("expected overridden model new-active, got %+v", got)
+	}
+}
+
+func TestRawMessages_PaginationAndBusyBypass(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	entries := []store.Entry{
+		&store.MessageEntry{BaseEntry: store.BaseEntry{ID: "m1"}, Role: string(ai.RoleUser), Payload: json.RawMessage(`{"content":[{"type":"text","text":"1"}]}`)},
+		&store.MessageEntry{BaseEntry: store.BaseEntry{ID: "m2", ParentID: "m1"}, Role: string(ai.RoleAssistant), Payload: json.RawMessage(`{"content":[{"type":"text","text":"2"}]}`)},
+		&store.CompactionEntry{BaseEntry: store.BaseEntry{ID: "c1", ParentID: "m2"}, Summary: "compacted", FirstKeptEntryID: "m3"},
+		&store.MessageEntry{BaseEntry: store.BaseEntry{ID: "m3", ParentID: "c1"}, Role: string(ai.RoleUser), Payload: json.RawMessage(`{"content":[{"type":"text","text":"3"}]}`)},
+		&store.MessageEntry{BaseEntry: store.BaseEntry{ID: "m4", ParentID: "m3"}, Role: string(ai.RoleAssistant), Payload: json.RawMessage(`{"content":[{"type":"text","text":"4"}]}`)},
+	}
+	for _, e := range entries {
+		if err := opts.Store.Append(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := openSession(t, opts)
+
+	page1, err := s.RawMessages(ctx, RawMessagePageOptions{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !page1.HasMore || page1.NextBefore != "m3" || len(page1.Items) != 2 || page1.Items[0].ID != "m3" || page1.Items[1].ID != "m4" {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+
+	page2, err := s.RawMessages(ctx, RawMessagePageOptions{BeforeID: page1.NextBefore, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page2.HasMore || page2.NextBefore != "" || len(page2.Items) != 2 || page2.Items[0].ID != "m1" || page2.Items[1].ID != "m2" {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+
+	// 验证流式运行期调用 RawMessages 不返回 ErrBusy。
+	started := make(chan struct{})
+	release := make(chan struct{})
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		close(started)
+		<-release
+		return playEvents(ctx, req, agent.AgentStart{}, agent.MessageEnd{Message: agent.WrapMessage(reply("ok"))})
+	}
+	if _, err := s.Prompt(ctx, Input{Text: "busy"}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if _, err := s.ActivePath(ctx); !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ActivePath ErrBusy while running, got %v", err)
+	}
+	duringRun, err := s.RawMessages(ctx, RawMessagePageOptions{Limit: 1})
+	if err != nil || len(duringRun.Items) != 1 {
+		t.Fatalf("RawMessages should succeed while running, got items=%d err=%v", len(duringRun.Items), err)
+	}
+	close(release)
+	if err := s.WaitForIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBeforeNextTurn_QuotaAbort(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	quotaErr := errors.New("daily token quota exceeded")
+	opts.BeforeNextTurn = func(_ context.Context, _ agent.TurnSnapshot) error {
+		return quotaErr
+	}
+	s := openSession(t, opts)
+	turnCount := 0
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		turnCount++
+		call := &ai.AssistantMessage{
+			StopReason: ai.StopReasonToolUse,
+			Content:    []ai.Content{ai.ToolCall{ID: "tc1", Name: "lookup", Arguments: json.RawMessage("{}")}},
+		}
+		snapshot := agent.TurnSnapshot{TurnIndex: 0, Message: call, ToolResults: []ToolResult{{}}}
+		if _, err := playEvents(ctx, req, agent.AgentStart{}, agent.TurnStart{}, agent.MessageEnd{Message: agent.WrapMessage(call)}, agent.TurnEnd{Message: call}); err != nil {
+			return agent.RunResult{}, err
+		}
+		_, err := req.PrepareNextTurn(ctx, snapshot)
+		return agent.RunResult{}, err
+	}
+	if _, err := s.Prompt(ctx, Input{Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	var runErr *RunError
+	if err := s.WaitForIdle(ctx); !errors.As(err, &runErr) || !errors.Is(err, quotaErr) {
+		t.Fatalf("expected quotaErr wrapped in RunError, got %v", err)
+	}
+	if turnCount != 1 {
+		t.Fatalf("expected exactly 1 turn before abort, got %d", turnCount)
+	}
+}

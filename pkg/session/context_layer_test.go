@@ -43,15 +43,15 @@ func TestOffloadToolResult_FileAndTruncateFallback(t *testing.T) {
 		if parsed := parseOffloadRef(gotText); parsed != ev.OffloadRef {
 			t.Fatalf("parseOffloadRef(%q) = %q, want %q", gotText, parsed, ev.OffloadRef)
 		}
-		raw, err := os.ReadFile(ev.OffloadRef)
+		if ev.OffloadRef != "sess-1/call-1.txt" {
+			t.Fatalf("期望纯逻辑键 sess-1/call-1.txt，实际: %q", ev.OffloadRef)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(ev.OffloadRef)))
 		if err != nil {
 			t.Fatalf("读取卸载文件失败: %v", err)
 		}
 		if string(raw) != largeText {
 			t.Fatalf("卸载文件内容不一致，got len=%d want len=%d", len(raw), len(largeText))
-		}
-		if filepath.Dir(ev.OffloadRef) != filepath.Join(dir, "sess-1") {
-			t.Fatalf("卸载路径目录不符: %s", ev.OffloadRef)
 		}
 	})
 
@@ -272,6 +272,48 @@ func TestFileOffloadStore_Read(t *testing.T) {
 	}
 	if strings.Contains(hugeGot, "next_offset=") {
 		t.Fatalf("单行文件最后一行截断不应返回死循环 next_offset，实际: %s", hugeGot)
+	}
+}
+
+func TestFileOffloadStore_Search(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := NewFileOffloadStore(dir)
+	searcher, ok := st.(OffloadSearcher)
+	if !ok {
+		t.Fatal("NewFileOffloadStore must implement OffloadSearcher")
+	}
+
+	content := "alpha one\nbeta two\nalpha three\ngamma four\nalpha five"
+	ref, err := st.Save(ctx, "s1", "c-search", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref != "s1/c-search.txt" {
+		t.Fatalf("ref = %q, want s1/c-search.txt", ref)
+	}
+
+	got, err := searcher.Search(ctx, ref, "alpha", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "[matches 1-2 of 3") || !strings.Contains(got, "L1: alpha one") || !strings.Contains(got, "L3: alpha three") || strings.Contains(got, "L5: alpha five") {
+		t.Fatalf("Search result mismatch: %s", got)
+	}
+
+	none, err := searcher.Search(ctx, ref, "not_found", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(none, "no matches found") {
+		t.Fatalf("expected no matches notice, got: %s", none)
+	}
+
+	if _, err := searcher.Search(ctx, ref, "[invalid", 10); err == nil {
+		t.Fatal("expected invalid regex error")
+	}
+	if _, err := searcher.Search(ctx, "../escape.txt", "alpha", 10); err == nil {
+		t.Fatal("expected path traversal error")
 	}
 }
 

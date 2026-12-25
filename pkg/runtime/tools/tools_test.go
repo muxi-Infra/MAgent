@@ -119,9 +119,11 @@ func TestBuiltInToolsRegisteredAsReserved(t *testing.T) {
 	builtIns := []agent.Tool{
 		NewLoadSkillTool(nil),
 		NewReadOffloadTool(nil),
+		NewGrepOffloadTool(nil),
 		NewBashTool(nil),
 		NewReadFileTool(nil),
 		NewWriteFileTool(nil),
+		NewStageOffloadTool(nil),
 	}
 	for _, tl := range builtIns {
 		name := tl.Declaration().Name
@@ -205,5 +207,37 @@ func TestWorkspaceTools(t *testing.T) {
 	}
 	if res, err := bash.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"command":"timeout"}`)}, nil); err != nil || !res.IsError || !strings.Contains(resultText(res), "partial") {
 		t.Fatalf("error with output should preserve stdout/stderr: (%+v, %v)", res, err)
+	}
+}
+
+type stubOffloadSearcher struct {
+	fn func(ctx context.Context, ref, pattern string, maxMatches int) (string, error)
+}
+
+func (s stubOffloadSearcher) Search(ctx context.Context, ref, pattern string, maxMatches int) (string, error) {
+	return s.fn(ctx, ref, pattern, maxMatches)
+}
+
+func TestGrepAndStageOffloadTools(t *testing.T) {
+	ctx := context.Background()
+	grepTool := NewGrepOffloadTool(stubOffloadSearcher{
+		fn: func(_ context.Context, ref, pattern string, maxMatches int) (string, error) {
+			if ref == "s1/c1.txt" && pattern == "err" && maxMatches == 5 {
+				return "[matches 1-1 of 1]\nL1: err line", nil
+			}
+			return "", errors.New("unexpected")
+		},
+	})
+	res, err := grepTool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"ref":"s1/c1.txt","pattern":"err","max_matches":5}`)}, nil)
+	if err != nil || res.IsError || !strings.Contains(resultText(res), "L1: err line") {
+		t.Fatalf("grep_offload unexpected: (%+v, %v)", res, err)
+	}
+
+	stageTool := NewStageOffloadTool(func(_ context.Context, ref, destPath string) (string, error) {
+		return fmt.Sprintf("staged %s -> %s", ref, destPath), nil
+	})
+	stageRes, err := stageTool.Execute(ctx, agent.ToolCall{Arguments: json.RawMessage(`{"ref":"s1/c1.txt","dest_path":"/workspace/in.txt"}`)}, nil)
+	if err != nil || stageRes.IsError || !strings.Contains(resultText(stageRes), "staged s1/c1.txt -> /workspace/in.txt") {
+		t.Fatalf("stage_offload unexpected: (%+v, %v)", stageRes, err)
 	}
 }

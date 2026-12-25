@@ -105,6 +105,9 @@ type (
 	CompactionEnd struct {
 		Reason                    CompactionReason
 		TokensBefore, TokensAfter int
+		Usage                     *ai.Usage
+		Provider                  ai.ProviderID
+		ModelID                   ai.ModelID
 		Error                     string
 	}
 	ToolOutputOffloaded struct {

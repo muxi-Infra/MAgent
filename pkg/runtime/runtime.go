@@ -103,8 +103,11 @@ type Config struct {
 	ProfileDirs       []string
 	Profiles          []AgentProfile
 	Skills            SkillRegistry
+	OffloadStore      session.OffloadStore
+	AppID             string
 	WorkspaceProvider WorkspaceProvider
 	WorkspaceMounts   []WorkspaceMount
+	LazyWorkspace     bool
 	PromptHandler     ApprovalPromptHandler
 	GetAPIKey         func(ctx context.Context, provider ai.ProviderID) (string, error)
 	Host              session.Host
@@ -112,6 +115,21 @@ type Config struct {
 	MCPServers        map[string]mcp.ServerConfig
 
 	newMCPManager func(ctx context.Context, servers map[string]mcp.ServerConfig, opts mcp.ManagerOptions) (*mcp.Manager, error)
+}
+
+type workspaceUserKey struct{}
+
+// WithWorkspaceUser 在上下文中附带当前租户用户标识，供 Sandbox 打开工作区时透传到 WorkspaceOpenRequest.UserID。
+func WithWorkspaceUser(ctx context.Context, userID string) context.Context {
+	return context.WithValue(ctx, workspaceUserKey{}, strings.TrimSpace(userID))
+}
+
+func workspaceUserFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(workspaceUserKey{}).(string)
+	return v
 }
 
 type compiledProfile struct {
@@ -494,26 +512,46 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 		}
 	}
 	opts.SystemPromptBuilder = resolveSystemPromptBuilder(opts.SystemPromptBuilder, skillIndex)
+	if r.cfg.OffloadStore != nil {
+		if opts.Context == nil {
+			opts.Context = &session.ContextPolicy{OffloadStore: r.cfg.OffloadStore}
+		} else if opts.Context.OffloadStore == nil {
+			cp := *opts.Context
+			cp.OffloadStore = r.cfg.OffloadStore
+			opts.Context = &cp
+		}
+	}
 	if err := validateNoReservedTools(opts.Tools, baseLoadSkill); err != nil {
 		return nil, err
 	}
+	var activeOffload session.OffloadStore
 	if opts.Context != nil && opts.Context.OffloadStore != nil {
-		opts.Tools = append(opts.Tools, tools.NewReadOffloadTool(opts.Context.OffloadStore))
+		activeOffload = opts.Context.OffloadStore
+		opts.Tools = append(opts.Tools, offloadTools(activeOffload)...)
 	}
 	if p.Sandbox {
 		if err := validateNoSandboxToolConflict(opts.Tools); err != nil {
 			return nil, err
 		}
-		ws, err := r.cfg.WorkspaceProvider.Open(ctx, WorkspaceOpenRequest{
+		openReq := WorkspaceOpenRequest{
+			AppID:     r.cfg.AppID,
+			UserID:    workspaceUserFromContext(ctx),
 			SessionID: header.ID,
 			Profile:   requested,
 			Mounts:    slices.Clone(r.cfg.WorkspaceMounts),
-		})
-		if err != nil {
-			return nil, err
+		}
+		var ws Workspace
+		if r.cfg.LazyWorkspace {
+			ws = NewLazyWorkspace(r.cfg.WorkspaceProvider, openReq)
+		} else {
+			var openErr error
+			ws, openErr = r.cfg.WorkspaceProvider.Open(ctx, openReq)
+			if openErr != nil {
+				return nil, openErr
+			}
 		}
 		sessionWS = ws
-		opts.Tools = append(opts.Tools, workspaceTools(ws)...)
+		opts.Tools = append(opts.Tools, workspaceTools(ws, activeOffload)...)
 	}
 
 	extraTools := diffExtraTools(baseTools, opts.Tools)
@@ -652,7 +690,7 @@ func (r *Runtime) ProfileSkills(name string) ([]SkillMeta, bool) {
 	return slices.Clone(cp.skillMetas), true
 }
 
-// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开、MCP 工具、自动注入的 load_skill 与沙箱标准工具）。
+// ProfileTools 返回指定 Profile 已装配的工具列表副本（包含通配展开、MCP 工具、自动注入的 load_skill、offload 工具与沙箱标准工具）。
 func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
 	r.mu.RLock()
 	cp, ok := r.compiled[name]
@@ -662,22 +700,219 @@ func (r *Runtime) ProfileTools(name string) ([]agent.Tool, bool) {
 	}
 	out := slices.Clone(cp.tools)
 	sandbox := cp.profile != nil && cp.profile.Sandbox
+	offload := r.cfg.OffloadStore
 	r.mu.RUnlock()
+	if offload != nil {
+		out = append(out, offloadTools(offload)...)
+	}
 	if sandbox {
-		out = append(out, workspaceTools(nil)...)
+		out = append(out, workspaceTools(nil, offload)...)
 	}
 	return out, true
 }
 
-func workspaceTools(ws Workspace) []agent.Tool {
+// ToolScope 描述工具所属的作用域分类。
+type ToolScope string
+
+const (
+	ToolScopeGlobal  ToolScope = "global"
+	ToolScopeSandbox ToolScope = "sandbox"
+	ToolScopeMCP     ToolScope = "mcp"
+)
+
+// ToolSource 描述工具的来源分类。
+type ToolSource string
+
+const (
+	ToolSourceBuiltin ToolSource = "builtin"
+	ToolSourceLocal   ToolSource = "local"
+)
+
+// ToolInfo 描述已装配工具的只读自省元信息，包含作用域与来源标签。
+type ToolInfo struct {
+	Declaration ai.Tool
+	Scope       ToolScope
+	Source      string // ToolSourceBuiltin / ToolSourceLocal / "<mcp_server>"
+}
+
+// MCPServerStatus 描述单台 MCP 服务器的连通与就绪状态。
+type MCPServerStatus struct {
+	Name      string
+	Ready     bool
+	ToolCount int
+}
+
+// RuntimeStatus 描述 Runtime 当前的只读运行状态快照。
+type RuntimeStatus struct {
+	Closed     bool
+	MCPServers []MCPServerStatus
+}
+
+// ProbeMCPServer 对指定 MCP 服务器执行显式连通性探针（供激活预检或后台探活调用）。
+func (r *Runtime) ProbeMCPServer(ctx context.Context, serverName string) error {
+	dyn := r.tools.dynamicSource()
+	if dyn == nil {
+		return fmt.Errorf("%w: no mcp servers configured", ErrInvalidConfig)
+	}
+	return dyn.Probe(ctx, serverName)
+}
+
+// ProbeMCPServers 并行探测全部已配置 MCP 服务器的连通性，返回各服务器名对应的探测错误。
+func (r *Runtime) ProbeMCPServers(ctx context.Context) map[string]error {
+	dyn := r.tools.dynamicSource()
+	if dyn == nil {
+		return nil
+	}
+	return dyn.ProbeAll(ctx)
+}
+
+// Skills 返回当前 Runtime 已注册的全部可用技能元数据列表副本。
+func (r *Runtime) Skills(ctx context.Context) []SkillMeta {
+	if r.cfg.Skills == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	metas, err := r.cfg.Skills.List(ctx)
+	if err != nil {
+		return nil
+	}
+	return slices.Clone(metas)
+}
+
+// ToolInfos 返回指定 Profile（或 profileName 为空时返回全局已注册工具）的只读自省信息列表。
+func (r *Runtime) ToolInfos(profileName string) ([]ToolInfo, bool) {
+	if profileName == "" {
+		r.mu.RLock()
+		offload := r.cfg.OffloadStore
+		var anySkills, anySandbox bool
+		for _, cp := range r.compiled {
+			if cp.loadSkill != nil {
+				anySkills = true
+			}
+			if cp.profile != nil && cp.profile.Sandbox {
+				anySandbox = true
+			}
+		}
+		r.mu.RUnlock()
+
+		var infos []ToolInfo
+		for _, t := range r.tools.localTools() {
+			infos = append(infos, ToolInfo{Declaration: t.Declaration(), Scope: ToolScopeGlobal, Source: string(ToolSourceLocal)})
+		}
+		r.forEachMCPServer(func(srv string, _ bool, srvTools []agent.Tool) {
+			for _, t := range srvTools {
+				infos = append(infos, ToolInfo{Declaration: t.Declaration(), Scope: ToolScopeMCP, Source: srv})
+			}
+		})
+		if anySkills {
+			infos = append(infos, ToolInfo{Declaration: tools.NewLoadSkillTool(nil).Declaration(), Scope: ToolScopeGlobal, Source: string(ToolSourceBuiltin)})
+		}
+		if offload != nil {
+			for _, t := range offloadTools(offload) {
+				infos = append(infos, ToolInfo{Declaration: t.Declaration(), Scope: ToolScopeGlobal, Source: string(ToolSourceBuiltin)})
+			}
+		}
+		if anySandbox {
+			for _, t := range workspaceTools(nil, offload) {
+				infos = append(infos, ToolInfo{Declaration: t.Declaration(), Scope: ToolScopeSandbox, Source: string(ToolSourceBuiltin)})
+			}
+		}
+		return infos, true
+	}
+
+	r.mu.RLock()
+	cp, ok := r.compiled[profileName]
+	sandbox := ok && cp.profile != nil && cp.profile.Sandbox
+	r.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+
+	ptools, ok := r.ProfileTools(profileName)
+	if !ok {
+		return nil, false
+	}
+
+	mcpSource := make(map[string]string)
+	r.forEachMCPServer(func(srv string, _ bool, srvTools []agent.Tool) {
+		for _, t := range srvTools {
+			mcpSource[t.Declaration().Name] = srv
+		}
+	})
+
+	infos := make([]ToolInfo, 0, len(ptools))
+	for _, t := range ptools {
+		decl := t.Declaration()
+		switch {
+		case sandbox && tools.IsSandboxToolName(decl.Name):
+			infos = append(infos, ToolInfo{Declaration: decl, Scope: ToolScopeSandbox, Source: string(ToolSourceBuiltin)})
+		case tools.IsReservedName(decl.Name):
+			infos = append(infos, ToolInfo{Declaration: decl, Scope: ToolScopeGlobal, Source: string(ToolSourceBuiltin)})
+		case mcpSource[decl.Name] != "":
+			infos = append(infos, ToolInfo{Declaration: decl, Scope: ToolScopeMCP, Source: mcpSource[decl.Name]})
+		default:
+			infos = append(infos, ToolInfo{Declaration: decl, Scope: ToolScopeGlobal, Source: string(ToolSourceLocal)})
+		}
+	}
+	return infos, true
+}
+
+// Status 返回当前 Runtime 的关闭状态与各 MCP 服务器连通状态快照。
+func (r *Runtime) Status() RuntimeStatus {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+
+	status := RuntimeStatus{Closed: closed}
+	r.forEachMCPServer(func(name string, ready bool, srvTools []agent.Tool) {
+		status.MCPServers = append(status.MCPServers, MCPServerStatus{
+			Name:      name,
+			Ready:     ready,
+			ToolCount: len(srvTools),
+		})
+	})
+	return status
+}
+
+func (r *Runtime) forEachMCPServer(fn func(name string, ready bool, tools []agent.Tool)) {
+	dyn := r.tools.dynamicSource()
+	if dyn == nil {
+		return
+	}
+	for _, name := range dyn.ServerNames() {
+		srvTools, _ := dyn.ServerTools(name)
+		fn(name, dyn.ServerReady(name), srvTools)
+	}
+}
+
+func offloadTools(store session.OffloadStore) []agent.Tool {
+	if store == nil {
+		return nil
+	}
+	out := []agent.Tool{tools.NewReadOffloadTool(store)}
+	if searcher, ok := store.(tools.OffloadSearcher); ok {
+		out = append(out, tools.NewGrepOffloadTool(searcher))
+	}
+	return out
+}
+
+const stageOffloadChunkBytes = 1 << 20 // 1 MiB 单片写入上限
+
+func workspaceTools(ws Workspace, offload session.OffloadStore) []agent.Tool {
 	if ws == nil {
-		return []agent.Tool{
+		out := []agent.Tool{
 			tools.NewBashTool(nil),
 			tools.NewReadFileTool(nil),
 			tools.NewWriteFileTool(nil),
 		}
+		if offload != nil {
+			out = append(out, tools.NewStageOffloadTool(nil))
+		}
+		return out
 	}
-	return []agent.Tool{
+	out := []agent.Tool{
 		tools.NewBashTool(func(ctx context.Context, command string, timeout time.Duration) (string, string, int, error) {
 			res, err := ws.Exec(ctx, ExecRequest{Command: command, Timeout: timeout})
 			return res.Stdout, res.Stderr, res.ExitCode, err
@@ -685,6 +920,78 @@ func workspaceTools(ws Workspace) []agent.Tool {
 		tools.NewReadFileTool(ws.ReadFile),
 		tools.NewWriteFileTool(ws.WriteFile),
 	}
+	if offload != nil {
+		stager := func(ctx context.Context, ref, destPath string) (string, error) {
+			rawReader, ok := offload.(session.OffloadRawReader)
+			if !ok {
+				return "", fmt.Errorf("offload store does not support raw reading")
+			}
+			data, err := rawReader.ReadRaw(ctx, ref)
+			if err != nil {
+				return "", err
+			}
+			if err := writeWorkspaceChunked(ctx, ws, destPath, data); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("staged %d bytes from %q to %q", len(data), ref, destPath), nil
+		}
+		out = append(out, tools.NewStageOffloadTool(stager))
+	}
+	return out
+}
+
+func writeWorkspaceChunked(ctx context.Context, ws Workspace, destPath string, data []byte) error {
+	if len(data) <= stageOffloadChunkBytes {
+		return ws.WriteFile(ctx, destPath, data)
+	}
+	var partPaths []string
+	cleanup := func() {
+		if len(partPaths) == 0 {
+			return
+		}
+		var quoted []string
+		for _, p := range partPaths {
+			quoted = append(quoted, shellQuote(p))
+		}
+		_, _ = ws.Exec(context.WithoutCancel(ctx), ExecRequest{
+			Command: "rm -f " + strings.Join(quoted, " "),
+			Timeout: 10 * time.Second,
+		})
+	}
+
+	for offset := 0; offset < len(data); offset += stageOffloadChunkBytes {
+		end := min(offset+stageOffloadChunkBytes, len(data))
+		partPath := fmt.Sprintf("%s.part.%d", destPath, len(partPaths))
+		partPaths = append(partPaths, partPath)
+		if err := ws.WriteFile(ctx, partPath, data[offset:end]); err != nil {
+			cleanup()
+			return err
+		}
+	}
+
+	var quotedParts []string
+	for _, p := range partPaths {
+		quotedParts = append(quotedParts, shellQuote(p))
+	}
+	cmd := fmt.Sprintf("cat %s > %s && rm -f %s",
+		strings.Join(quotedParts, " "),
+		shellQuote(destPath),
+		strings.Join(quotedParts, " "),
+	)
+	res, err := ws.Exec(ctx, ExecRequest{Command: cmd, Timeout: 30 * time.Second})
+	if err != nil {
+		cleanup()
+		return err
+	}
+	if res.ExitCode != 0 {
+		cleanup()
+		return fmt.Errorf("merge staged chunks failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+	}
+	return nil
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
 // Close 关闭内部动态工具连接并清理活跃会话跟踪表，幂等安全。

@@ -453,3 +453,293 @@ func TestManager_RealStdioSubprocess(t *testing.T) {
 		t.Fatalf("unexpected stdio result: %+v", res.Content)
 	}
 }
+
+func TestConfigWithDefaults_ToolTimeoutAndMaxResponseBytes(t *testing.T) {
+	def := (ServerConfig{Transport: TransportHTTP, URL: "https://x"}).withDefaults()
+	if def.ToolTimeout != 30*time.Second {
+		t.Fatalf("default ToolTimeout = %v, want 30s", def.ToolTimeout)
+	}
+	if def.MaxResponseBytes != 5<<20 {
+		t.Fatalf("default MaxResponseBytes = %d, want 5 MiB", def.MaxResponseBytes)
+	}
+	clamped := (ServerConfig{Transport: TransportHTTP, URL: "https://x", ToolTimeout: 120 * time.Second}).withDefaults()
+	if clamped.ToolTimeout != 60*time.Second {
+		t.Fatalf("clamped ToolTimeout = %v, want 60s", clamped.ToolTimeout)
+	}
+}
+
+func TestStaticTools_LazyConnectProbeAndReadyReset(t *testing.T) {
+	ctx := t.Context()
+	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "static-srv", Version: "v1"}, nil)
+	srv.AddTool(&sdkmcp.Tool{Name: "echo", Description: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(_ context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "pong"}}}, nil
+	})
+
+	var connectCount atomic.Int32
+	mgr, err := NewManager(ctx, map[string]ServerConfig{
+		"static": {
+			Transport: TransportHTTP,
+			URL:       "https://unused.local/mcp",
+			StaticTools: []StaticToolSchema{
+				{Name: "echo", Description: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+			Reconnect: &ReconnectPolicy{Disabled: true},
+		},
+	}, ManagerOptions{
+		transportFactory: func(_ string, _ ServerConfig) (sdkmcp.Transport, error) {
+			connectCount.Add(1)
+			cTr, sTr := sdkmcp.NewInMemoryTransports()
+			go func() {
+				_ = srv.Run(ctx, sTr)
+			}()
+			return cTr, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager static failed: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	if connectCount.Load() != 0 {
+		t.Fatalf("expected 0 connects before first call/probe, got %d", connectCount.Load())
+	}
+	if mgr.ServerReady("static") {
+		t.Fatal("expected ServerReady=false before connect")
+	}
+	tools, ok := mgr.ServerTools("static")
+	if !ok || len(tools) != 1 || tools[0].Declaration().Name != "static__echo" {
+		t.Fatalf("unexpected static tools: (%v, %v)", tools, ok)
+	}
+
+	// 首次调用触发懒建连
+	res, err := tools[0].Execute(ctx, agent.ToolCall{ID: "1", Name: "static__echo", Arguments: json.RawMessage(`{}`)}, nil)
+	if err != nil || res.IsError || connectCount.Load() != 1 {
+		t.Fatalf("lazy connect execute failed: res=%+v err=%v connects=%d", res, err, connectCount.Load())
+	}
+	if !mgr.ServerReady("static") {
+		t.Fatal("expected ServerReady=true after lazy connect")
+	}
+
+	// 显式探针
+	if err := mgr.Probe(ctx, "static"); err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	errs := mgr.ProbeAll(ctx)
+	if errs["static"] != nil {
+		t.Fatalf("ProbeAll failed: %+v", errs)
+	}
+
+	// 断线清理后 ready 置回 false
+	_ = mgr.servers["static"].closeSession()
+	if mgr.ServerReady("static") {
+		t.Fatal("expected ServerReady=false after closeSession")
+	}
+}
+
+func TestHTTPTransport_LimitAnd4xxIsolation(t *testing.T) {
+	ctx := t.Context()
+	var mode atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("user token forbidden"))
+			return
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(strings.Repeat("A", 1024)))
+			return
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		}
+	}))
+	defer ts.Close()
+
+	client, err := newAuthHTTPClient((ServerConfig{
+		Transport:        TransportHTTP,
+		URL:              ts.URL,
+		MaxResponseBytes: 128,
+	}).withDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. tools/call 作用域下 403 转为 JSON-RPC error 响应，返回 200 隔离传输断连。
+	mode.Store(1)
+	req, _ := http.NewRequestWithContext(withToolCallScope(ctx), http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":42,"method":"tools/call"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("4xx isolation Do err = %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 JSON-RPC error wrapper, got %d", resp.StatusCode)
+	}
+	var rpc struct {
+		ID    int `json:"id"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rpc); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if rpc.ID != 42 || rpc.Error == nil || !strings.Contains(rpc.Error.Message, "HTTP 403") {
+		t.Fatalf("unexpected rpc error payload: %+v", rpc)
+	}
+
+	// 2. 超过 MaxResponseBytes 触发受限读取报错。
+	mode.Store(2)
+	req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL, strings.NewReader(`{}`))
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp2.Body.Close() }()
+	buf := make([]byte, 2048)
+	total := 0
+	var readErr error
+	for {
+		n, err := resp2.Body.Read(buf[total:])
+		total += n
+		if err != nil {
+			readErr = err
+			break
+		}
+	}
+	if readErr == nil || !strings.Contains(readErr.Error(), "exceeds limit") {
+		t.Fatalf("expected exceeds limit error, got total=%d err=%v", total, readErr)
+	}
+}
+
+func TestHTTPTransport_PostSSELimit_404PassThrough_LargeRequestNotTruncated(t *testing.T) {
+	ctx := t.Context()
+	var gotReqLen atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/post-sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: " + strings.Repeat("X", 512) + "\n\n"))
+		case "/not-found":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("session expired"))
+		case "/large-req":
+			var buf [64 * 1024]byte
+			var total int64
+			for {
+				n, err := r.Body.Read(buf[:])
+				total += int64(n)
+				if err != nil {
+					break
+				}
+			}
+			gotReqLen.Store(total)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+		}
+	}))
+	defer ts.Close()
+
+	client, err := newAuthHTTPClient((ServerConfig{
+		Transport:        TransportHTTP,
+		URL:              ts.URL,
+		MaxResponseBytes: 128,
+	}).withDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. POST 返回 text/event-stream 也必须受 MaxResponseBytes 限制
+	sseReq, _ := http.NewRequestWithContext(withToolCallScope(ctx), http.MethodPost, ts.URL+"/post-sse", strings.NewReader(`{"jsonrpc":"2.0","id":1}`))
+	sseResp, err := client.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1024)
+	var sseErr error
+	for {
+		_, err := sseResp.Body.Read(buf)
+		if err != nil {
+			sseErr = err
+			break
+		}
+	}
+	_ = sseResp.Body.Close()
+	if sseErr == nil || !strings.Contains(sseErr.Error(), "exceeds limit") {
+		t.Fatalf("expected POST SSE response to hit limit error, got %v", sseErr)
+	}
+
+	// 2. 404 不被 wrapBusinessErrorResponse 掩盖，原样透出
+	nfReq, _ := http.NewRequestWithContext(withToolCallScope(ctx), http.MethodPost, ts.URL+"/not-found", strings.NewReader(`{"jsonrpc":"2.0","id":2}`))
+	nfResp, err := client.Do(nfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = nfResp.Body.Close()
+	if nfResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 pass-through, got %d", nfResp.StatusCode)
+	}
+
+	// 3. 超过 1 MiB 的出站请求体不被截断
+	largePayload := `{"jsonrpc":"2.0","id":3,"params":"` + strings.Repeat("Z", maxToolCallInspectBytes+4096) + `"}`
+	largeReq, _ := http.NewRequestWithContext(withToolCallScope(ctx), http.MethodPost, ts.URL+"/large-req", strings.NewReader(largePayload))
+	largeResp, err := client.Do(largeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = largeResp.Body.Close()
+	if gotReqLen.Load() != int64(len(largePayload)) {
+		t.Fatalf("large request truncated: got %d bytes, want %d bytes", gotReqLen.Load(), len(largePayload))
+	}
+}
+
+func TestStaticTools_ProbeFailTriggersReconnectAndConcurrentSafety(t *testing.T) {
+	ctx := t.Context()
+	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "static-srv", Version: "v1"}, nil)
+	srv.AddTool(&sdkmcp.Tool{Name: "echo", Description: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "ok"}}}, nil
+	})
+
+	var allowConnect atomic.Bool
+	mgr, err := NewManager(ctx, map[string]ServerConfig{
+		"static": {
+			Transport: TransportHTTP,
+			URL:       "https://unused.local/mcp",
+			StaticTools: []StaticToolSchema{
+				{Name: "echo", Description: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+			Reconnect: &ReconnectPolicy{InitialDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond},
+		},
+	}, ManagerOptions{
+		transportFactory: func(_ string, _ ServerConfig) (sdkmcp.Transport, error) {
+			if !allowConnect.Load() {
+				return nil, errors.New("server temporarily unreachable")
+			}
+			cTr, sTr := sdkmcp.NewInMemoryTransports()
+			go func() {
+				_ = srv.Run(ctx, sTr)
+			}()
+			return cTr, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	// 初次探针失败后应触发后台重连
+	if err := mgr.Probe(ctx, "static"); err == nil {
+		t.Fatal("expected initial probe to fail while server unreachable")
+	}
+	allowConnect.Store(true)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !mgr.ServerReady("static") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !mgr.ServerReady("static") {
+		t.Fatal("expected background reconnect triggered after probe failure to mark server ready")
+	}
+}

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -296,4 +298,136 @@ func TestToolProgressDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, updates, []string{"during"})
+}
+
+func TestParallelBatchApprovalNoBarrier(t *testing.T) {
+	callA := ai.ToolCall{ID: "A", Name: "test", Arguments: json.RawMessage(`{}`)}
+	callB := ai.ToolCall{ID: "B", Name: "test", Arguments: json.RawMessage(`{}`)}
+	first := assistant(ai.StopReasonStop, callA, callB)
+	req := requestFor(t, first)
+	req.ToolExecution = ExecParallel
+	req.MaxParallel = 1
+
+	var mu sync.Mutex
+	var timeline []string
+	record := func(item string) {
+		mu.Lock()
+		defer mu.Unlock()
+		timeline = append(timeline, item)
+	}
+
+	bExecuted := make(chan struct{})
+	releaseA := make(chan struct{})
+	aStarted := make(chan struct{})
+
+	req.Tools = []Tool{&testTool{name: "test", execute: func(_ context.Context, call ToolCall, _ func(PartialResult)) (ToolResult, error) {
+		if call.ID == "B" {
+			close(bExecuted)
+		}
+		return ToolResult{StructuredContent: call.ID, Terminate: true}, nil
+	}}}
+
+	req.BeforeToolCall = func(ctx context.Context, call ToolCall) (ToolCallDecision, error) {
+		if call.ID == "A" {
+			record("approval_required:" + call.ID)
+			close(aStarted)
+			select {
+			case <-releaseA:
+			case <-ctx.Done():
+				return ToolCallDecision{}, ctx.Err()
+			}
+		}
+		return ToolCallDecision{}, nil
+	}
+
+	req.OnEvent = func(_ context.Context, e AgentEvent) error {
+		switch ev := e.(type) {
+		case ToolExecutionStart:
+			record("tool_start:" + ev.ToolCallID)
+		case ToolExecutionEnd:
+			record("tool_end:" + ev.ToolCallID)
+		}
+		return nil
+	}
+
+	done := make(chan error, 1)
+	var res RunResult
+	go func() {
+		var err error
+		res, _, err = recordedRun(t, t.Context(), req)
+		done <- err
+	}()
+
+	<-aStarted
+	<-bExecuted
+
+	mu.Lock()
+	snapshot := slices.Clone(timeline)
+	mu.Unlock()
+	if slices.Contains(snapshot, "tool_start:A") {
+		t.Fatalf("tool_start:A emitted before approval released: %v", snapshot)
+	}
+
+	close(releaseA)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	idxApprovalA := slices.Index(timeline, "approval_required:A")
+	idxStartA := slices.Index(timeline, "tool_start:A")
+	if idxApprovalA < 0 || idxStartA < 0 || idxApprovalA >= idxStartA {
+		t.Fatalf("expected approval_required:A before tool_start:A, got %v", timeline)
+	}
+
+	msgA := standardMessage(res.AddedMessages[1]).(*ai.ToolResultMessage)
+	msgB := standardMessage(res.AddedMessages[2]).(*ai.ToolResultMessage)
+	equal(t, msgA.ToolCallID, "A")
+	equal(t, msgB.ToolCallID, "B")
+}
+
+func TestParallelBatchApprovalRejectedNoStartEvent(t *testing.T) {
+	for _, mode := range []ToolExecutionMode{ExecParallel, ExecSequential} {
+		t.Run(string(mode), func(t *testing.T) {
+			callA := ai.ToolCall{ID: "A", Name: "test", Arguments: json.RawMessage(`{}`)}
+			callB := ai.ToolCall{ID: "B", Name: "test", Arguments: json.RawMessage(`{}`)}
+			first := assistant(ai.StopReasonStop, callA, callB)
+			req := requestFor(t, first)
+			req.ToolExecution = mode
+
+			req.Tools = []Tool{&testTool{name: "test", execute: func(_ context.Context, call ToolCall, _ func(PartialResult)) (ToolResult, error) {
+				if call.ID == "A" {
+					t.Fatal("blocked tool A must not execute")
+				}
+				return ToolResult{StructuredContent: call.ID, Terminate: true}, nil
+			}}}
+
+			req.BeforeToolCall = func(_ context.Context, call ToolCall) (ToolCallDecision, error) {
+				if call.ID == "A" {
+					return ToolCallDecision{Block: true, Reason: "rejected by user", Terminate: true}, nil
+				}
+				return ToolCallDecision{}, nil
+			}
+
+			var startIDs, endIDs []string
+			req.OnEvent = func(_ context.Context, e AgentEvent) error {
+				switch ev := e.(type) {
+				case ToolExecutionStart:
+					startIDs = append(startIDs, ev.ToolCallID)
+				case ToolExecutionEnd:
+					endIDs = append(endIDs, ev.ToolCallID)
+				}
+				return nil
+			}
+
+			res, _, err := recordedRun(t, t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			equal(t, startIDs, []string{"B"})
+			equal(t, endIDs, []string{"B"})
+			msgA := standardMessage(res.AddedMessages[1]).(*ai.ToolResultMessage)
+			equal(t, msgA.ToolCallID, "A")
+			equal(t, msgA.IsError, true)
+		})
+	}
 }

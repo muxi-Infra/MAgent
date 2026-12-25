@@ -169,6 +169,14 @@ func (s *stubDynamicToolSource) ServerPrefixes(server string) []string {
 	return []string{server + "__"}
 }
 
+func (s *stubDynamicToolSource) Probe(context.Context, string) error {
+	return nil
+}
+
+func (s *stubDynamicToolSource) ProbeAll(context.Context) map[string]error {
+	return nil
+}
+
 func (s *stubDynamicToolSource) Close(context.Context) error {
 	s.closed = true
 	return nil

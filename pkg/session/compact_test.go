@@ -352,3 +352,66 @@ func TestRewindAcrossCompaction(t *testing.T) {
 		t.Fatal(questions)
 	}
 }
+
+func TestCompactionEnd_EmitsUsageAndModel(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	opts.Compaction = &CompactionPolicy{KeepRecentTokens: ai.EstimateTokens([]ai.Message{reply("ok")}) + 1}
+	opts.Summarizer = summaryFunc(func(_ context.Context, _ compaction.SummaryInput) (compaction.Summary, error) {
+		return compaction.Summary{
+			Text:     "summary with usage",
+			Usage:    &ai.Usage{Input: 120, Output: 45},
+			Provider: "test-provider",
+			ModelID:  "summary-model",
+		}, nil
+	})
+	s := openSession(t, opts)
+	var gotEnd *CompactionEnd
+	s.Subscribe(func(_ context.Context, event Event) {
+		if e, ok := event.(CompactionEnd); ok {
+			cp := e
+			gotEnd = &cp
+		}
+	})
+	addTurn(t, s, "first", "ok")
+	addTurn(t, s, "second", "ok")
+	if _, err := s.Compact(ctx, CompactOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if gotEnd == nil || gotEnd.Usage == nil || gotEnd.Usage.Input != 120 || gotEnd.Usage.Output != 45 {
+		t.Fatalf("expected CompactionEnd usage Input=120 Output=45, got %+v", gotEnd)
+	}
+	if gotEnd.Provider != "test-provider" || gotEnd.ModelID != "summary-model" {
+		t.Fatalf("expected summary model test-provider/summary-model, got %s/%s", gotEnd.Provider, gotEnd.ModelID)
+	}
+}
+
+func TestCompactionEnd_PreservesUsageOnEmptySummaryError(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	opts.Compaction = &CompactionPolicy{KeepRecentTokens: ai.EstimateTokens([]ai.Message{reply("ok")}) + 1}
+	opts.Summarizer = summaryFunc(func(_ context.Context, _ compaction.SummaryInput) (compaction.Summary, error) {
+		return compaction.Summary{
+			Text:     "   ", // 触发 checkedSummarizer 空摘要错误
+			Usage:    &ai.Usage{Input: 88, Output: 12},
+			Provider: "test-provider",
+			ModelID:  "summary-model",
+		}, nil
+	})
+	s := openSession(t, opts)
+	var gotEnd *CompactionEnd
+	s.Subscribe(func(_ context.Context, event Event) {
+		if e, ok := event.(CompactionEnd); ok {
+			cp := e
+			gotEnd = &cp
+		}
+	})
+	addTurn(t, s, "first", "ok")
+	addTurn(t, s, "second", "ok")
+	if _, err := s.Compact(ctx, CompactOptions{}); err == nil {
+		t.Fatal("expected empty summary error")
+	}
+	if gotEnd == nil || gotEnd.Error == "" || gotEnd.Usage == nil || gotEnd.Usage.Input != 88 || gotEnd.ModelID != "summary-model" {
+		t.Fatalf("expected usage and model preserved on error, got %+v", gotEnd)
+	}
+}

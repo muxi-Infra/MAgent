@@ -36,11 +36,13 @@ type SummaryInput struct {
 	CustomInstructions string
 }
 
-// Summary 表示 Summarizer 返回的摘要正文、用量与可选详情。
+// Summary 表示 Summarizer 返回的摘要正文、用量、实际执行模型与可选详情。
 type Summary struct {
-	Text    string
-	Usage   *ai.Usage
-	Details any
+	Text     string
+	Usage    *ai.Usage
+	Provider ai.ProviderID
+	ModelID  ai.ModelID
+	Details  any
 }
 
 // Config 定义压缩阈值与保留窗口配置。

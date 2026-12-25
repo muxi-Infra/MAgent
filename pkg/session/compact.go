@@ -170,8 +170,17 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 	}
 	result.TokensBefore = effectiveTokens
 	c.events.Emit(ctx, CompactionStart{Reason: reason, TokensBefore: effectiveTokens})
+	var summaryProvider ai.ProviderID
+	var summaryModelID ai.ModelID
 	defer func() {
-		end := CompactionEnd{Reason: reason, TokensBefore: effectiveTokens, TokensAfter: result.TokensAfter}
+		end := CompactionEnd{
+			Reason:       reason,
+			TokensBefore: effectiveTokens,
+			TokensAfter:  result.TokensAfter,
+			Usage:        result.Usage.Clone(),
+			Provider:     summaryProvider,
+			ModelID:      summaryModelID,
+		}
 		if err != nil {
 			end.Error = err.Error()
 		}
@@ -202,6 +211,11 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 		prefix = nil
 	}
 	summary, details, err := c.Summarize(ctx, input, prefix)
+	result.Usage = summary.Usage.Clone()
+	summaryProvider, summaryModelID = summary.Provider, summary.ModelID
+	if summaryModelID == "" && c.opts.Summarizer == nil && model != nil && (err == nil || summary.Usage != nil) {
+		summaryProvider, summaryModelID = model.Provider, model.ID
+	}
 	if err != nil {
 		return result, err
 	}
@@ -214,7 +228,7 @@ func (c *compactor) Compact(ctx context.Context, reason CompactionReason, system
 	}
 	result.EntryID, result.Summary, result.FirstKeptEntryID = entry.ID, entry.Summary, entry.FirstKeptEntryID
 	result.TokensAfter = compaction.EstimateContextTokens(prunedMsgs[cut:]) + ai.EstimateTokens([]ai.Message{ai.NewUserText(summary.Text)})
-	result.Usage, result.Details = summary.Usage.Clone(), summary.Details
+	result.Details = summary.Details
 	return result, nil
 }
 

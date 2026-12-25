@@ -111,8 +111,13 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 // prepareNextTurn 只在还有下一轮时预压缩或应用投影裁剪，保持本次 Run 锁定的 System 不变。
 func (s *Session) prepareNextTurn(ctx context.Context, a *runAttempt, turn agent.TurnSnapshot) (agent.NextTurnSnapshot, error) {
 	queued := s.queue.HasPending()
-	if !queued && !a.steered && len(turn.ToolResults) == 0 {
+	if !queued && !a.steered && !turn.HasPendingSteering && len(turn.ToolResults) == 0 {
 		return agent.NextTurnSnapshot{}, nil
+	}
+	if s.opts.BeforeNextTurn != nil {
+		if err := s.opts.BeforeNextTurn(ctx, turn); err != nil {
+			return agent.NextTurnSnapshot{}, err
+		}
 	}
 	result, err := s.compactor.Compact(ctx, CompactionNextTurn, a.system, s.opts.Compaction.CustomInstructions)
 	if err != nil {

@@ -37,16 +37,18 @@ type Options struct {
 	Store  store.Store
 
 	// 可选运行时配置
-	ThinkingLevel       ThinkingLevel
-	Tools               []Tool
-	SystemPromptBuilder SystemPromptBuilder
-	Summarizer          compaction.Summarizer
-	Compaction          *CompactionPolicy
-	Context             *ContextPolicy
-	Retry               *RetryPolicy
-	Extensions          []Extension
-	Approver            Approver
-	MessageRoles        []MessageRole
+	ThinkingLevel         ThinkingLevel
+	OverrideRestoredModel bool // 打开已有会话时用 Model 覆盖历史记录恢复出的模型
+	Tools                 []Tool
+	SystemPromptBuilder   SystemPromptBuilder
+	Summarizer            compaction.Summarizer
+	Compaction            *CompactionPolicy
+	Context               *ContextPolicy
+	Retry                 *RetryPolicy
+	Extensions            []Extension
+	Approver              Approver
+	MessageRoles          []MessageRole
+	BeforeNextTurn        func(ctx context.Context, turn agent.TurnSnapshot) error // 进入下一轮前的外部检查点（如日配额熔断）
 
 	// 模型调用默认参数与凭证
 	StreamDefaults agent.StreamDefaults
@@ -198,6 +200,16 @@ type CompactionPolicy struct {
 type OffloadStore interface {
 	Save(ctx context.Context, sessionID, toolCallID, content string) (string, error)
 	Read(ctx context.Context, ref string, offset, limit int) (string, error)
+}
+
+// OffloadSearcher 是 OffloadStore 的可选只读检索扩展，供 grep_offload 按正则或关键字检索卸载内容。
+type OffloadSearcher interface {
+	Search(ctx context.Context, ref, pattern string, maxMatches int) (string, error)
+}
+
+// OffloadRawReader 是 OffloadStore 的可选只读原始字节读取扩展，供 stage_offload 无损搬运到沙箱工作区。
+type OffloadRawReader interface {
+	ReadRaw(ctx context.Context, ref string) ([]byte, error)
 }
 
 // ContextPolicy 配置分层上下文卸载（L0）与投影期裁剪（L1）策略。

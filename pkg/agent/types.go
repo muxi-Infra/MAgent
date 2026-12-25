@@ -98,9 +98,10 @@ type RequestSnapshot struct {
 
 // TurnSnapshot 封装本轮助手回复与工具执行结果，供 FinishTurn / PrepareNextTurn 消费。
 type TurnSnapshot struct {
-	TurnIndex   int
-	Message     *ai.AssistantMessage
-	ToolResults []ToolResult
+	TurnIndex          int
+	Message            *ai.AssistantMessage
+	ToolResults        []ToolResult
+	HasPendingSteering bool
 }
 
 // NextTurnSnapshot 允许 PrepareNextTurn 替换下一轮上下文、模型、思考级别并追加消息。

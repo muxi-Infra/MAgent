@@ -41,11 +41,13 @@ type toolExecutor struct {
 
 // preparedToolCall 保存单次工具调用在准备阶段（步骤 1-3）的结果。
 // 当 errResult 非 nil 时，说明准备阶段已失败或被拦截，后续执行阶段应跳过 Tool.Execute。
+// blocked 为 true 表示由 BeforeToolCall 拒绝/异常拦截，不发射 ToolExecutionStart / ToolExecutionEnd。
 type preparedToolCall struct {
 	rawCall   ai.ToolCall
 	tool      Tool
 	call      ToolCall
 	errResult *ToolResult
+	blocked   bool
 }
 
 // newToolExecutor 根据单次 run 的配置构建工具执行器；未指定执行模式时默认使用 ExecParallel。
@@ -145,12 +147,12 @@ func (e *toolExecutor) prepareToolCall(ctx context.Context, raw ai.ToolCall) pre
 		})
 		if err != nil || d.Block {
 			if d.Reason != "" {
-				return preparedToolCall{rawCall: raw, errResult: toolFailure(d.Reason, d.Terminate)}
+				return preparedToolCall{rawCall: raw, errResult: toolFailure(d.Reason, d.Terminate), blocked: true}
 			}
 			if err != nil {
-				return preparedToolCall{rawCall: raw, errResult: toolFailure(err.Error(), d.Terminate)}
+				return preparedToolCall{rawCall: raw, errResult: toolFailure(err.Error(), d.Terminate), blocked: true}
 			}
-			return preparedToolCall{rawCall: raw, errResult: toolFailure("tool call blocked", d.Terminate)}
+			return preparedToolCall{rawCall: raw, errResult: toolFailure("tool call blocked", d.Terminate), blocked: true}
 		}
 	}
 	return preparedToolCall{rawCall: raw, tool: tool, call: toolCall}
@@ -284,22 +286,24 @@ func buildToolResultMessage(raw ai.ToolCall, res ToolResult, duration time.Durat
 
 // executeSingle 按顺序运行单个 ai.ToolCall 的完整五步管道并派发 Start / Update* / End 生命周期事件。
 func (e *toolExecutor) executeSingle(ctx context.Context, raw ai.ToolCall) (ToolResult, *ai.ToolResultMessage, error) {
-	start := ToolExecutionStart{ToolCallID: raw.ID, ToolName: raw.Name, Arguments: raw.Arguments}
-	err := e.emit(start)
-	if err != nil {
-		return ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: err.Error()}}}, nil, err
-	}
 	p := e.prepareToolCall(ctx, raw)
+	if !p.blocked {
+		start := ToolExecutionStart{ToolCallID: raw.ID, ToolName: raw.Name, Arguments: raw.Arguments}
+		if err := e.emit(start); err != nil {
+			return ToolResult{IsError: true, Content: []ai.Content{ai.TextContent{Text: err.Error()}}}, nil, err
+		}
+	}
 	res, duration, err := e.executePrepared(ctx, p)
 	if err != nil {
 		return res, nil, err
 	}
 	res, msg := e.finalizeToolCall(ctx, p, res, duration)
-	err = e.emit(ToolExecutionEnd{ToolCallID: raw.ID, ToolName: raw.Name, Result: res})
-	if err != nil {
-		res.IsError = true
-		res.Content = []ai.Content{ai.TextContent{Text: err.Error()}}
-		return res, nil, err
+	if !p.blocked {
+		if err := e.emit(ToolExecutionEnd{ToolCallID: raw.ID, ToolName: raw.Name, Result: res}); err != nil {
+			res.IsError = true
+			res.Content = []ai.Content{ai.TextContent{Text: err.Error()}}
+			return res, nil, err
+		}
 	}
 	return res, msg, nil
 }

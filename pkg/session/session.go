@@ -59,6 +59,7 @@ func newSession(opts Options) (*Session, error) {
 		suspend:   newSuspensionGate(life),
 		history:   newHistoryStore(opts.Store, opts.Models, opts.Model, opts.ThinkingLevel, opts.Tools, roles),
 	}
+	s.history.overrideModel = opts.OverrideRestoredModel
 	s.events = newEventDispatcher(s.notifyExtensions)
 	s.compactor = newCompactor(opts, s.history, s.events)
 	life.applyTools = func(tools []Tool) []string {

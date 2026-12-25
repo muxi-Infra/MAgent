@@ -10,32 +10,32 @@
 
 ### 1.1 `pkg/session`
 
-- [ ] **`OffloadStore` 纯逻辑键与检索扩展**：修复 `NewFileOffloadStore` 双重拼接 `sessionID` 目录的问题，确保落库转录 `entries.payload` 仅记录后端无关的逻辑 `ref`；补充只读检索接口以支撑 `grep_offload`。
-- [ ] **L2 压缩用量透出**：在 `CompactionEnd` 事件中补充 `Usage *ai.Usage` 与实际执行的摘要模型标识，供中台累加真实 Token 消耗并落库计费。
-- [ ] **内存版 `store.Store` 实现**：提供进程内纯内存 `store.Store`，供单轮 `POST /v1/runs`（`ephemeral: true`）跳过 `sessions` 与 `entries` 表落盘。
-- [ ] **会话恢复模型覆盖与空模型修复**：支持在打开已有会话时按当前激活 `AgentProfile` 的模型覆盖历史记录模型，并修复 `historyStore.BranchState` 在模型未注册时静默置 `nil` 的缺陷。
-- [ ] **主分支原始消息分页读取**：提供从指定 `leaf_id` 沿 `parent_id` 倒序回溯原始 `MessageEntry` 的分页读取方法，绕开 `TranscriptAt` 压缩裁剪以及流式运行期 `Session.ActivePath` 返回 `ErrBusy` 的限制。
+- [x] **`OffloadStore` 纯逻辑键与检索扩展**：修复 `NewFileOffloadStore` 双重拼接 `sessionID` 目录的问题，确保落库转录 `entries.payload` 仅记录后端无关的逻辑 `ref`；补充只读检索接口以支撑 `grep_offload`。
+- [x] **L2 压缩用量透出**：在 `CompactionEnd` 事件中补充 `Usage *ai.Usage` 与实际执行的摘要模型标识，供中台累加真实 Token 消耗并落库计费。
+- [x] **内存版 `store.Store` 实现**：提供进程内纯内存 `store.Store`，供单轮 `POST /v1/runs`（`ephemeral: true`）跳过 `sessions` 与 `entries` 表落盘。
+- [x] **会话恢复模型覆盖与空模型修复**：支持在打开已有会话时按当前激活 `AgentProfile` 的模型覆盖历史记录模型，并修复 `historyStore.BranchState` 在模型未注册时静默置 `nil` 的缺陷。
+- [x] **主分支原始消息分页读取**：提供从指定 `leaf_id` 沿 `parent_id` 倒序回溯原始 `MessageEntry` 的分页读取方法，绕开 `TranscriptAt` 压缩裁剪以及流式运行期 `Session.ActivePath` 返回 `ErrBusy` 的限制。
 
 ### 1.2 `pkg/agent`
 
-- [ ] **消除并行工具批次的审批同步屏障**：在 `executeBatchParallel` 中，将单工具的 `prepareToolCall`（含审批挂起）、放行后发射 `ToolExecutionStart`、获取 `MaxParallel` 信号量与 `executePrepared` 收口到同一个单工具并发协程内，防止单个 `120s` 在线审批阻塞同批次其他安全工具执行，并保证前端事件严格按 `approval_required -> tool_start` 顺序到达。
-- [ ] **轮间配额熔断扩展点**：利用 `FinishTurn` 或 `PrepareNextTurn` 检查点支持外部注入日配额超额熔断判定，允许当前流式轮次自然收尾并在进入下一轮前中止返回结构化错误。
+- [x] **消除并行工具批次的审批同步屏障**：在 `executeBatchParallel` 中，将单工具的 `prepareToolCall`（含审批挂起）、放行后发射 `ToolExecutionStart`、获取 `MaxParallel` 信号量与 `executePrepared` 收口到同一个单工具并发协程内，防止单个 `120s` 在线审批阻塞同批次其他安全工具执行，并保证前端事件严格按 `approval_required -> tool_start` 顺序到达。
+- [x] **轮间配额熔断扩展点**：利用 `FinishTurn` 或 `PrepareNextTurn` 检查点支持外部注入日配额超额熔断判定，允许当前流式轮次自然收尾并在进入下一轮前中止返回结构化错误。
 
 ### 1.3 `pkg/runtime` 与 `pkg/runtime/mcp`
 
-- [ ] **MCP 静态 Schema 装配支持**：在 `mcp.ServerConfig` 中支持直接传入来自 Nacos 配置的静态工具 Schema 列表，跳过构建期强制远程 `tools/list` 拉取，支持首次 `tools/call` 懒建连与显式连通性探针（供 `activate` / `validate` 与后台重连探活使用）。
-- [ ] **MCP 传输边界硬限与错误隔离**：
+- [x] **MCP 静态 Schema 装配支持**：在 `mcp.ServerConfig` 中支持直接传入来自 Nacos 配置的静态工具 Schema 列表，跳过构建期强制远程 `tools/list` 拉取，支持首次 `tools/call` 懒建连与显式连通性探针（供 `activate` / `validate` 与后台重连探活使用）。
+- [x] **MCP 传输边界硬限与错误隔离**：
   - 在 `mcp` HTTP 传输层对单次响应体增加硬性字节上限（默认 `5 MiB`，使用受限读取防止下游异常大包导致 OOM），并为 `ToolTimeout` 提供平台兜底钳制（默认 `30s`，上限 `60s`）。
   - 隔离单次用户调用返回的 HTTP `400/401/403` 等非 `2xx` 业务错误，转化为工具错误结果交还模型，不触发共享连接断开重连。
   - 修复 `mcp.Manager` 断线清理时未将 `ready` 置回 `false` 的状态滞后问题，并支持多 MCP Server 并行探针握手。
-- [ ] **沙箱工作区契约增强与 Lazy Open**：
+- [x] **沙箱工作区契约增强与 Lazy Open**：
   - `WorkspaceOpenRequest` 增加 `AppID` 与 `UserID` 字段，将临时目录清场动作与 `Workspace.Close()` 连接释放解耦。
   - 支持工作区 Lazy Open 包装（首次真正调用沙箱工具时通过 `sync.Once` 打开工作区，纯问答轮次零沙箱冷启开销）。
-- [ ] **内置保留工具补齐**：
+- [x] **内置保留工具补齐**：
   - 全局保留工具新增 `grep_offload`。
   - 沙箱保留工具（`sandbox: true` 时生效）新增 `stage_offload`，支持由宿主直接从 `OffloadStore` 读取内容并分片写入沙箱 `/workspace`，不经模型上下文搬运。
   - 更新 `ProfileTools` 只读查询结果，如实反映自动注入的 `read_offload`、`grep_offload` 与 `stage_offload`。
-- [ ] **运行时自省只读接口**：在 `Runtime` 上导出支撑 `GET /v1/skills`、`GET /v1/tools`（含 `scope` / `source` 标签）与 `GET /v1/runtime/status`（各 MCP 连通状态）的只读查询方法。
+- [x] **运行时自省只读接口**：在 `Runtime` 上导出支撑 `GET /v1/skills`、`GET /v1/tools`（含 `scope` / `source` 标签）与 `GET /v1/runtime/status`（各 MCP 连通状态）的只读查询方法。
 
 ---
 

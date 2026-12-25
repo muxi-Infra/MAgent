@@ -16,6 +16,8 @@ type dynamicToolSource interface {
 	ServerTools(server string) ([]agent.Tool, bool)
 	ServerReady(server string) bool
 	ServerPrefixes(server string) []string
+	Probe(ctx context.Context, server string) error
+	ProbeAll(ctx context.Context) map[string]error
 	Close(ctx context.Context) error
 }
 
@@ -27,6 +29,18 @@ type ToolRegistry struct {
 
 	mu      sync.RWMutex
 	dynamic dynamicToolSource
+}
+
+// localTools 按注册顺序返回本地静态工具列表副本。
+func (r *ToolRegistry) localTools() []agent.Tool {
+	if r == nil {
+		return nil
+	}
+	out := make([]agent.Tool, 0, len(r.order))
+	for _, name := range r.order {
+		out = append(out, r.byName[name])
+	}
+	return out
 }
 
 // NewToolRegistry 创建工具注册表，校验非空工具、非空名称与重名冲突，并保留注册顺序。

@@ -3,6 +3,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,9 @@ import (
 
 const (
 	defaultConnectTimeout   = 15 * time.Second
+	defaultToolTimeout      = 30 * time.Second
+	maxToolTimeout          = 60 * time.Second
+	defaultMaxResponseBytes = 5 << 20 // 5 MiB
 	defaultInitialReconnect = 1 * time.Second
 	defaultMaxReconnect     = 30 * time.Second
 	maxToolNameLength       = 64
@@ -50,6 +54,13 @@ type ReconnectPolicy struct {
 // 在握手、ListTools 或后台监听等无用户上下文请求中，回调应返回 nil, nil。
 type HeaderProvider func(ctx context.Context) (http.Header, error)
 
+// StaticToolSchema 描述来自外部配置（如 Nacos）的静态 MCP 工具定义，用于跳过启动期远程 tools/list 拉取。
+type StaticToolSchema struct {
+	Name        string          `yaml:"name" json:"name"`
+	Description string          `yaml:"description,omitempty" json:"description,omitempty"`
+	InputSchema json.RawMessage `yaml:"inputSchema,omitempty" json:"inputSchema,omitempty"`
+}
+
 // ServerConfig 描述单台 MCP 服务器的连接、认证、超时与重连配置。
 type ServerConfig struct {
 	Transport TransportType `yaml:"transport"`
@@ -68,10 +79,14 @@ type ServerConfig struct {
 	BearerTokenEnv string            `yaml:"bearerTokenEnv"`
 	HeaderProvider HeaderProvider    `yaml:"-"`
 
-	// 超时与重连
-	ConnectTimeout time.Duration    `yaml:"connectTimeout"`
-	ToolTimeout    time.Duration    `yaml:"toolTimeout"`
-	Reconnect      *ReconnectPolicy `yaml:"reconnect"`
+	// 静态工具定义（非空时跳过启动期远程 tools/list，支持首次 tools/call 懒建连）
+	StaticTools []StaticToolSchema `yaml:"staticTools,omitempty"`
+
+	// 超时、响应上限与重连
+	ConnectTimeout   time.Duration    `yaml:"connectTimeout"`
+	ToolTimeout      time.Duration    `yaml:"toolTimeout"`
+	MaxResponseBytes int64            `yaml:"maxResponseBytes,omitempty"`
+	Reconnect        *ReconnectPolicy `yaml:"reconnect"`
 }
 
 type yamlServersFile struct {
@@ -92,8 +107,13 @@ func (c ServerConfig) Validate(serverName string) error {
 	if _, err := sanitizeServerName(serverName); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
-	if c.ConnectTimeout < 0 || c.ToolTimeout < 0 {
-		return fmt.Errorf("%w: negative timeout for server %q", ErrInvalidConfig, serverName)
+	if c.ConnectTimeout < 0 || c.ToolTimeout < 0 || c.MaxResponseBytes < 0 {
+		return fmt.Errorf("%w: negative timeout or size limit for server %q", ErrInvalidConfig, serverName)
+	}
+	for _, st := range c.StaticTools {
+		if strings.TrimSpace(st.Name) == "" {
+			return fmt.Errorf("%w: empty static tool name for server %q", ErrInvalidConfig, serverName)
+		}
 	}
 	if c.Reconnect != nil {
 		if c.Reconnect.InitialDelay < 0 || c.Reconnect.MaxDelay < 0 || c.Reconnect.MaxRetries < 0 {
@@ -121,8 +141,26 @@ func (c ServerConfig) Validate(serverName string) error {
 func (c ServerConfig) withDefaults() ServerConfig {
 	out := c
 	out.Args = slices.Clone(c.Args)
+	if len(c.StaticTools) > 0 {
+		out.StaticTools = make([]StaticToolSchema, len(c.StaticTools))
+		for i, st := range c.StaticTools {
+			out.StaticTools[i] = StaticToolSchema{
+				Name:        st.Name,
+				Description: st.Description,
+				InputSchema: slices.Clone(st.InputSchema),
+			}
+		}
+	}
 	if c.ConnectTimeout == 0 {
 		out.ConnectTimeout = defaultConnectTimeout
+	}
+	if out.ToolTimeout <= 0 {
+		out.ToolTimeout = defaultToolTimeout
+	} else if out.ToolTimeout > maxToolTimeout {
+		out.ToolTimeout = maxToolTimeout
+	}
+	if out.MaxResponseBytes <= 0 {
+		out.MaxResponseBytes = defaultMaxResponseBytes
 	}
 	var rp ReconnectPolicy
 	if c.Reconnect != nil {

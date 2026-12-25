@@ -106,8 +106,10 @@ func (s *defaultSummarizer) Summarize(ctx context.Context, in SummaryInput) (Sum
 
 	usage := msg.Usage
 	return Summary{
-		Text:  extractAssistantText(msg),
-		Usage: &usage,
+		Text:     extractAssistantText(msg),
+		Usage:    &usage,
+		Provider: s.model.Provider,
+		ModelID:  s.model.ID,
 	}, nil
 }
 
@@ -132,7 +134,15 @@ func CompactWithSplit(ctx context.Context, s Summarizer, mainIn, prefixIn Summar
 		return err
 	})
 	if err := g.Wait(); err != nil {
-		return Summary{}, err
+		provider, modelID := mainSum.Provider, mainSum.ModelID
+		if modelID == "" {
+			provider, modelID = prefixSum.Provider, prefixSum.ModelID
+		}
+		return Summary{
+			Usage:    mergeUsage(mainSum.Usage, prefixSum.Usage),
+			Provider: provider,
+			ModelID:  modelID,
+		}, err
 	}
 
 	var parts []string
@@ -143,9 +153,15 @@ func CompactWithSplit(ctx context.Context, s Summarizer, mainIn, prefixIn Summar
 		parts = append(parts, "### Current Turn Prefix\n"+t)
 	}
 
+	provider, modelID := mainSum.Provider, mainSum.ModelID
+	if modelID == "" {
+		provider, modelID = prefixSum.Provider, prefixSum.ModelID
+	}
 	return Summary{
-		Text:  strings.Join(parts, "\n\n"),
-		Usage: mergeUsage(mainSum.Usage, prefixSum.Usage),
+		Text:     strings.Join(parts, "\n\n"),
+		Usage:    mergeUsage(mainSum.Usage, prefixSum.Usage),
+		Provider: provider,
+		ModelID:  modelID,
 	}, nil
 }
 

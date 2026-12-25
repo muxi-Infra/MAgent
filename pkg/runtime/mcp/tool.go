@@ -58,6 +58,12 @@ func (t *mcpTool) Execute(ctx context.Context, call agent.ToolCall, _ func(agent
 		return agent.ToolResult{}, err
 	}
 	sess := t.sessions.activeSession()
+	if sess == nil && t.sessions.hasStaticTools() {
+		if err := t.sessions.ensureConnected(ctx); err != nil {
+			return errorToolResult(fmt.Sprintf("mcp server %q connect failed: %v", t.serverName, err)), nil
+		}
+		sess = t.sessions.activeSession()
+	}
 	if sess == nil {
 		return errorToolResult(fmt.Sprintf("mcp server %q is disconnected", t.serverName)), nil
 	}
@@ -67,10 +73,10 @@ func (t *mcpTool) Execute(ctx context.Context, call agent.ToolCall, _ func(agent
 		args = call.Arguments
 	}
 
-	callCtx := ctx
+	callCtx := withToolCallScope(ctx)
 	var cancel context.CancelFunc
 	if t.timeout > 0 {
-		callCtx, cancel = context.WithTimeout(ctx, t.timeout)
+		callCtx, cancel = context.WithTimeout(callCtx, t.timeout)
 		defer cancel()
 	}
 

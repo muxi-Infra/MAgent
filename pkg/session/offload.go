@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -20,9 +21,12 @@ const (
 	defaultReadOffloadLimit    = 200
 	maxReadOffloadLimit        = 500
 	maxReadOffloadChars        = 16000
+	defaultSearchOffloadLimit  = 50
+	maxSearchOffloadLimit      = 200
 )
 
 // NewFileOffloadStore 返回将大工具输出落盘到 <baseDir>/<sessionID>/<toolCallID>.txt 的 OffloadStore。
+// Save 返回后端无关的逻辑键 <sessionID>/<toolCallID>.txt，Read 与 Search 均基于该逻辑键读取。
 func NewFileOffloadStore(baseDir string) OffloadStore {
 	return &fileOffloadStore{baseDir: strings.TrimSpace(baseDir)}
 }
@@ -39,16 +43,18 @@ func (s *fileOffloadStore) Save(ctx context.Context, sessionID, toolCallID, cont
 	if s.baseDir == "" {
 		return "", fmt.Errorf("session: empty offload base dir")
 	}
-	dir := filepath.Join(s.baseDir, sanitizePathSegment(sessionID, "default"))
+	segSession := sanitizePathSegment(sessionID, "default")
+	segTool := sanitizePathSegment(toolCallID, "tool")
+	ref := segSession + "/" + segTool + ".txt"
+	dir := filepath.Join(s.baseDir, segSession)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	name := sanitizePathSegment(toolCallID, "tool") + ".txt"
-	path := filepath.Join(dir, name)
+	path := filepath.Join(s.baseDir, filepath.FromSlash(ref))
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return "", err
 	}
-	return path, nil
+	return ref, nil
 }
 
 func (s *fileOffloadStore) Read(ctx context.Context, ref string, offset, limit int) (string, error) {
@@ -86,34 +92,18 @@ func (s *fileOffloadStore) Read(ctx context.Context, ref string, offset, limit i
 	// 为头尾元信息预留空间，防止单次返回超过 L0 阈值引起二次卸载。
 	const bodyBudget = maxReadOffloadChars - 512
 	var body strings.Builder
+	bodyRunes := 0
 	actualEnd := startIdx
 	hitBudget := false
 	for i := startIdx; i < endLimit; i++ {
-		line := lines[i]
-		runes := []rune(line)
-		remaining := bodyBudget - utf8.RuneCountInString(body.String())
-		if i > startIdx {
-			remaining-- // 预留换行符
-		}
-		if remaining <= 0 {
-			hitBudget = true
-			break
-		}
-		if len(runes) > remaining {
-			if i > startIdx {
-				body.WriteByte('\n')
-			}
-			body.WriteString(string(runes[:remaining]))
-			body.WriteString("...(line truncated)")
+		ok, truncated := appendBudgetedLine(&body, &bodyRunes, bodyBudget, lines[i], i == startIdx)
+		if ok {
 			actualEnd = i + 1
+		}
+		if truncated {
 			hitBudget = true
 			break
 		}
-		if i > startIdx {
-			body.WriteByte('\n')
-		}
-		body.WriteString(line)
-		actualEnd = i + 1
 	}
 
 	header := fmt.Sprintf("[lines %d-%d of %d]", offset, actualEnd, totalLines)
@@ -125,6 +115,110 @@ func (s *fileOffloadStore) Read(ctx context.Context, ref string, offset, limit i
 		return fmt.Sprintf("%s\n%s\n...[final line truncated at char limit; no further lines]", header, body.String()), nil
 	}
 	return fmt.Sprintf("%s\n%s", header, body.String()), nil
+}
+
+func (s *fileOffloadStore) ReadRaw(ctx context.Context, ref string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	safePath, err := resolvePathWithinBase(s.baseDir, ref)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(safePath)
+}
+
+func (s *fileOffloadStore) Search(ctx context.Context, ref, pattern string, maxMatches int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return "", fmt.Errorf("session: empty search pattern")
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return "", fmt.Errorf("session: invalid search pattern: %w", err)
+	}
+	safePath, err := resolvePathWithinBase(s.baseDir, ref)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(safePath)
+	if err != nil {
+		return "", err
+	}
+	if maxMatches <= 0 {
+		maxMatches = defaultSearchOffloadLimit
+	}
+	if maxMatches > maxSearchOffloadLimit {
+		maxMatches = maxSearchOffloadLimit
+	}
+
+	lines := strings.Split(string(data), "\n")
+	totalLines := len(lines)
+	const bodyBudget = maxReadOffloadChars - 512
+	var body strings.Builder
+	bodyRunes := 0
+	matched := 0
+	totalMatched := 0
+	truncated := false
+
+	for i, line := range lines {
+		if !re.MatchString(line) {
+			continue
+		}
+		totalMatched++
+		if matched >= maxMatches || truncated {
+			continue
+		}
+		entry := fmt.Sprintf("L%d: %s", i+1, line)
+		ok, lineTruncated := appendBudgetedLine(&body, &bodyRunes, bodyBudget, entry, matched == 0)
+		if ok {
+			matched++
+		}
+		if lineTruncated {
+			truncated = true
+		}
+	}
+
+	if totalMatched == 0 {
+		return fmt.Sprintf("[no matches found for pattern %q in %d lines]", pattern, totalLines), nil
+	}
+	header := fmt.Sprintf("[matches 1-%d of %d for pattern %q in %d lines]", matched, totalMatched, pattern, totalLines)
+	if matched < totalMatched || truncated {
+		return fmt.Sprintf("%s\n%s\n...[more matches omitted; refine pattern or increase max_matches]", header, body.String()), nil
+	}
+	return fmt.Sprintf("%s\n%s", header, body.String()), nil
+}
+
+// appendBudgetedLine 在字符预算内向 body 追加一行；返回本次是否写入了内容（ok）及是否触发截断上限（truncated）。
+func appendBudgetedLine(body *strings.Builder, bodyRunes *int, budget int, line string, first bool) (ok, truncated bool) {
+	remaining := budget - *bodyRunes
+	if !first {
+		remaining-- // 预留换行符
+	}
+	if remaining <= 0 {
+		return false, true
+	}
+	runes := []rune(line)
+	if len(runes) > remaining {
+		if !first {
+			body.WriteByte('\n')
+			*bodyRunes++
+		}
+		body.WriteString(string(runes[:remaining]))
+		body.WriteString("...(line truncated)")
+		*bodyRunes += remaining + len("...(line truncated)")
+		return true, true
+	}
+	if !first {
+		body.WriteByte('\n')
+		*bodyRunes++
+	}
+	body.WriteString(line)
+	*bodyRunes += len(runes)
+	return true, false
 }
 
 func isWithinBase(baseDir, target string) bool {
@@ -140,11 +234,15 @@ func resolvePathWithinBase(baseDir, ref string) (string, error) {
 	if ref == "" {
 		return "", fmt.Errorf("session: empty offload ref")
 	}
+	if filepath.IsAbs(ref) || strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "\\") {
+		return "", fmt.Errorf("session: offload ref %q must be a relative logical key", ref)
+	}
 	baseAbs, err := filepath.Abs(baseDir)
 	if err != nil {
 		return "", err
 	}
-	refAbs, err := filepath.Abs(ref)
+	target := filepath.Join(baseAbs, filepath.FromSlash(ref))
+	refAbs, err := filepath.Abs(target)
 	if err != nil {
 		return "", err
 	}

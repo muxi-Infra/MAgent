@@ -34,6 +34,7 @@ type historyStore struct {
 	hasCommittedAssistant bool
 
 	model         *ai.Model
+	overrideModel bool
 	thinkingLevel ThinkingLevel
 	tools         []Tool
 	toolNames     []string
@@ -269,15 +270,18 @@ func (h *historyStore) BranchState(leaf store.EntryID) (branchState, error) {
 			modelChange = entry
 		}
 	}
-	if modelChange != nil {
+	if h.overrideModel && defaultModel != nil {
+		state.model = cloneModel(defaultModel)
+	} else if modelChange != nil {
 		model, err := h.resolveModelChange(modelChange)
 		if err != nil {
 			return state, err
 		}
 		state.model = cloneModel(model)
 	} else if history.ModelID != "" {
-		model, _ := h.models.ChatModel(history.Provider, history.ModelID)
-		state.model = cloneModel(model)
+		if model, ok := h.models.ChatModel(history.Provider, history.ModelID); ok && model != nil {
+			state.model = cloneModel(model)
+		}
 	}
 	if history.ThinkingLevel != "" {
 		state.level = history.ThinkingLevel
@@ -689,4 +693,95 @@ func (s *Session) Tree(ctx context.Context) ([]TreeNode, error) {
 	roots := children[""]
 	slices.Reverse(roots)
 	return roots, nil
+}
+
+// RawMessagePageOptions 描述从指定叶节点沿父指针倒序分页读取原始消息的查询参数。
+type RawMessagePageOptions struct {
+	LeafID   store.EntryID // 为空时默认读取当前 Store 的叶节点
+	BeforeID store.EntryID // 游标条目 ID（不含该条目）；为空时从 LeafID 开始
+	Limit    int           // 单页最大返回的 MessageEntry 条数；<= 0 表示不限制
+}
+
+// RawMessagePage 表示主分支原始 MessageEntry 的分页读取结果。
+type RawMessagePage struct {
+	Items      []*store.MessageEntry // 按时间正序（从旧到新）排列的本页消息
+	NextBefore store.EntryID         // 下一页游标（本页最旧一条的 ID；无更多时为空）
+	HasMore    bool
+}
+
+// RawMessages 从指定叶节点沿 parent_id 倒序回溯原始 MessageEntry，绕开压缩裁剪且不受运行期 ErrBusy 限制。
+func (s *Session) RawMessages(ctx context.Context, opts RawMessagePageOptions) (RawMessagePage, error) {
+	if err := ctx.Err(); err != nil {
+		return RawMessagePage{}, err
+	}
+	leafID := opts.LeafID
+	if leafID == "" {
+		leaf, ok, err := s.opts.Store.Leaf(ctx)
+		if err != nil {
+			return RawMessagePage{}, err
+		}
+		if !ok || leaf == "" {
+			return RawMessagePage{}, nil
+		}
+		leafID = leaf
+	}
+	entries, err := s.opts.Store.Entries(ctx, "")
+	if err != nil {
+		return RawMessagePage{}, err
+	}
+	byID := make(map[store.EntryID]store.Entry, len(entries))
+	for _, e := range entries {
+		if e != nil {
+			byID[e.Base().ID] = e
+		}
+	}
+	if _, ok := byID[leafID]; !ok {
+		return RawMessagePage{}, store.ErrNoEntry
+	}
+
+	var collected []*store.MessageEntry
+	collecting := opts.BeforeID == ""
+	hasMore := false
+	seen := make(map[store.EntryID]struct{}, len(byID))
+
+	for cur := leafID; cur != ""; {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		e, ok := byID[cur]
+		if !ok {
+			return RawMessagePage{}, store.ErrNoEntry
+		}
+		base := e.Base()
+		if !collecting {
+			if base.ID == opts.BeforeID {
+				collecting = true
+			}
+			cur = base.ParentID
+			continue
+		}
+		if msg, ok := e.(*store.MessageEntry); ok {
+			if opts.Limit > 0 && len(collected) >= opts.Limit {
+				hasMore = true
+				break
+			}
+			collected = append(collected, store.CloneEntry(msg).(*store.MessageEntry))
+		}
+		cur = base.ParentID
+	}
+
+	if !collecting && opts.BeforeID != "" {
+		return RawMessagePage{}, store.ErrNoEntry
+	}
+	slices.Reverse(collected)
+	var nextBefore store.EntryID
+	if hasMore && len(collected) > 0 {
+		nextBefore = collected[0].ID
+	}
+	return RawMessagePage{
+		Items:      collected,
+		NextBefore: nextBefore,
+		HasMore:    hasMore,
+	}, nil
 }

@@ -148,18 +148,11 @@ func (e *toolExecutor) executeBatchSequential(ctx context.Context, calls []ai.To
 	return toolBatchResult{Items: items, AllTerminated: allTerminate}, nil
 }
 
-// executeBatchParallel 通过三阶段并发调度执行批内工具，同时守住并发度上限、兄弟取消与严格原序收尾。
+// executeBatchParallel 将单工具的准备（含审批挂起）、发射 ToolExecutionStart、获取并发信号量与执行收口到同一并发协程内，避免单个审批阻塞同批次其他安全工具，并守住严格原序收尾。
 func (e *toolExecutor) executeBatchParallel(ctx context.Context, calls []ai.ToolCall) (toolBatchResult, error) {
-	prepared := make([]preparedToolCall, len(calls))
-	for i, raw := range calls {
-		err := e.emit(ToolExecutionStart{ToolCallID: raw.ID, ToolName: raw.Name, Arguments: raw.Arguments})
-		if err != nil {
-			return toolBatchResult{}, err
-		}
-		prepared[i] = e.prepareToolCall(ctx, raw)
-	}
 	batchCtx, cancelBatch := context.WithCancel(ctx)
 	defer cancelBatch()
+	prepared := make([]preparedToolCall, len(calls))
 	execResults := make([]ToolResult, len(calls))
 	execDurations := make([]time.Duration, len(calls))
 	var sem chan struct{}
@@ -167,19 +160,40 @@ func (e *toolExecutor) executeBatchParallel(ctx context.Context, calls []ai.Tool
 		sem = make(chan struct{}, e.maxParallel)
 	}
 	wg := sync.WaitGroup{}
-	wg.Add(len(prepared))
+	wg.Add(len(calls))
 	once := sync.Once{}
 	var emitErr error
-	for i := range prepared {
-		go func(i int) {
+	for i, raw := range calls {
+		go func(i int, raw ai.ToolCall) {
 			defer wg.Done()
-			if sem != nil {
-				sem <- struct{}{}
-				defer func() {
-					<-sem
-				}()
+			p := e.prepareToolCall(batchCtx, raw)
+			prepared[i] = p
+			if p.blocked {
+				execResults[i] = *p.errResult
+				return
 			}
-			res, duration, err := e.executePrepared(batchCtx, prepared[i])
+			if err := e.emit(ToolExecutionStart{ToolCallID: raw.ID, ToolName: raw.Name, Arguments: raw.Arguments}); err != nil {
+				once.Do(func() {
+					emitErr = err
+					cancelBatch()
+				})
+				return
+			}
+			if p.errResult != nil {
+				execResults[i] = *p.errResult
+				return
+			}
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() {
+						<-sem
+					}()
+				case <-batchCtx.Done():
+					return
+				}
+			}
+			res, duration, err := e.executePrepared(batchCtx, p)
 			if err != nil {
 				once.Do(func() {
 					emitErr = err
@@ -189,7 +203,7 @@ func (e *toolExecutor) executeBatchParallel(ctx context.Context, calls []ai.Tool
 				execResults[i] = res
 				execDurations[i] = duration
 			}
-		}(i)
+		}(i, raw)
 	}
 	wg.Wait()
 	if emitErr != nil {
@@ -199,9 +213,11 @@ func (e *toolExecutor) executeBatchParallel(ctx context.Context, calls []ai.Tool
 	allTerminate := len(calls) > 0
 	for i := range calls {
 		res, msg := e.finalizeToolCall(ctx, prepared[i], execResults[i], execDurations[i])
-		err := e.emit(ToolExecutionEnd{ToolCallID: calls[i].ID, ToolName: calls[i].Name, Result: res})
-		if err != nil {
-			return toolBatchResult{}, err
+		if !prepared[i].blocked {
+			err := e.emit(ToolExecutionEnd{ToolCallID: calls[i].ID, ToolName: calls[i].Name, Result: res})
+			if err != nil {
+				return toolBatchResult{}, err
+			}
 		}
 		items[i] = toolOutcome{Result: res, Message: msg}
 		allTerminate = allTerminate && res.Terminate

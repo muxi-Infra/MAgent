@@ -14,7 +14,11 @@ import (
 	"testing"
 )
 
-const modulePrefix = "github.com/muxi-Infra/MAgent/pkg/"
+const (
+	modulePrefix   = "github.com/muxi-Infra/MAgent/pkg/"
+	internalPrefix = "github.com/muxi-Infra/MAgent/internal/"
+	cmdPrefix      = "github.com/muxi-Infra/MAgent/cmd/"
+)
 
 type goPackage struct {
 	ImportPath string   `json:"ImportPath"`
@@ -80,6 +84,93 @@ func TestPackageDependencyBoundaries(t *testing.T) {
 		},
 	}
 
+	checkPackageBoundaries(t, pkgs, rules, "依赖越界")
+}
+
+// TestInternalDependencyBoundaries 守护中台 internal/* 各并行包之间的无环单向依赖边界。
+func TestInternalDependencyBoundaries(t *testing.T) {
+	pkgs := listPackages(t, internalPrefix+"...")
+	if len(pkgs) == 0 {
+		t.Fatal("未发现任何 internal/* 包")
+	}
+
+	rules := []dependencyRule{
+		{
+			sourcePrefix: internalPrefix + "config",
+			forbiddenPrefix: []string{
+				internalPrefix + "storage",
+				internalPrefix + "auth",
+				internalPrefix + "sandbox",
+				internalPrefix + "registry",
+				internalPrefix + "service",
+				internalPrefix + "httpapi",
+				modulePrefix,
+				cmdPrefix,
+			},
+		},
+		{
+			sourcePrefix: internalPrefix + "storage",
+			forbiddenPrefix: []string{
+				internalPrefix + "auth",
+				internalPrefix + "sandbox",
+				internalPrefix + "registry",
+				internalPrefix + "service",
+				internalPrefix + "httpapi",
+				cmdPrefix,
+			},
+		},
+		{
+			sourcePrefix: internalPrefix + "auth",
+			forbiddenPrefix: []string{
+				internalPrefix + "storage",
+				internalPrefix + "sandbox",
+				internalPrefix + "registry",
+				internalPrefix + "service",
+				internalPrefix + "httpapi",
+				modulePrefix,
+				cmdPrefix,
+			},
+		},
+		{
+			sourcePrefix: internalPrefix + "sandbox",
+			forbiddenPrefix: []string{
+				internalPrefix + "auth",
+				internalPrefix + "registry",
+				internalPrefix + "service",
+				internalPrefix + "httpapi",
+				cmdPrefix,
+			},
+		},
+		{
+			sourcePrefix: internalPrefix + "registry",
+			forbiddenPrefix: []string{
+				internalPrefix + "service",
+				internalPrefix + "httpapi",
+				cmdPrefix,
+			},
+		},
+		{
+			sourcePrefix: internalPrefix + "service",
+			forbiddenPrefix: []string{
+				internalPrefix + "registry",
+				internalPrefix + "sandbox",
+				internalPrefix + "httpapi",
+				cmdPrefix,
+			},
+		},
+		{
+			sourcePrefix: internalPrefix + "httpapi",
+			forbiddenPrefix: []string{
+				cmdPrefix,
+			},
+		},
+	}
+
+	checkPackageBoundaries(t, pkgs, rules, "中台依赖越界")
+}
+
+func checkPackageBoundaries(t *testing.T, pkgs []goPackage, rules []dependencyRule, label string) {
+	t.Helper()
 	for _, pkg := range pkgs {
 		for _, rule := range rules {
 			if !matchPrefix(pkg.ImportPath, rule.sourcePrefix) {
@@ -88,7 +179,7 @@ func TestPackageDependencyBoundaries(t *testing.T) {
 			for _, imp := range pkg.Imports {
 				for _, forbidden := range rule.forbiddenPrefix {
 					if matchPrefix(imp, forbidden) {
-						t.Errorf("依赖越界: %s 不允许导入 %s（命中禁止前缀 %s）", pkg.ImportPath, imp, forbidden)
+						t.Errorf("%s: %s 不允许导入 %s（命中禁止前缀 %s）", label, pkg.ImportPath, imp, forbidden)
 					}
 				}
 			}

@@ -89,15 +89,22 @@ func newAuthHTTPClient(cfg ServerConfig) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{
-		Transport: &authRoundTripper{
-			base:             http.DefaultTransport,
-			headers:          maps.Clone(cfg.Headers),
-			token:            token,
-			provider:         cfg.HeaderProvider,
-			maxResponseBytes: cfg.MaxResponseBytes,
-		},
-	}, nil
+	var client http.Client
+	if cfg.HTTPClient != nil {
+		client = *cfg.HTTPClient
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	client.Transport = &authRoundTripper{
+		base:             base,
+		headers:          maps.Clone(cfg.Headers),
+		token:            token,
+		provider:         cfg.HeaderProvider,
+		maxResponseBytes: cfg.MaxResponseBytes,
+	}
+	return &client, nil
 }
 
 type authRoundTripper struct {

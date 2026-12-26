@@ -182,6 +182,7 @@ func TestAgentIntegration_BeforeToolCallBlock(t *testing.T) {
 			weatherTool := &integrationWeatherTool{}
 			var blocked bool
 			var sawBlockedResult bool
+			var sawToolExecEvent bool
 
 			res, err := agent.Run(ctx, agent.RunRequest{
 				System: ai.SystemState{
@@ -210,8 +211,16 @@ func TestAgentIntegration_BeforeToolCallBlock(t *testing.T) {
 				},
 				OnEvent: func(_ context.Context, ev agent.AgentEvent) error {
 					logAgentEvent(t, ev)
-					if endEv, ok := ev.(agent.ToolExecutionEnd); ok && endEv.Result.IsError {
-						sawBlockedResult = true
+					switch e := ev.(type) {
+					case agent.ToolExecutionStart, agent.ToolExecutionEnd:
+						sawToolExecEvent = true
+					case agent.MessageEnd:
+						if sm, ok := e.Message.(agent.StandardMessage); ok && sm.Message != nil {
+							if tm, ok := sm.Message.(*ai.ToolResultMessage); ok && tm.IsError &&
+								strings.Contains(extractContentsText(tm.Content), "当前测试环境禁止访问外部天气服务") {
+								sawBlockedResult = true
+							}
+						}
 					}
 					return nil
 				},
@@ -225,8 +234,11 @@ func TestAgentIntegration_BeforeToolCallBlock(t *testing.T) {
 			if weatherTool.execCount.Load() != 0 {
 				t.Fatalf("工具被拦截后不应执行 Execute，实际执行次数=%d", weatherTool.execCount.Load())
 			}
+			if sawToolExecEvent {
+				t.Fatalf("BeforeToolCall 拦截后不应触发 ToolExecutionStart/ToolExecutionEnd 事件")
+			}
 			if !sawBlockedResult {
-				t.Fatalf("未观察到带 IsError=true 的 ToolExecutionEnd 事件")
+				t.Fatalf("未观察到包含拦截原因且 IsError=true 的 toolResult MessageEnd 事件")
 			}
 			if res.FinalAssistant == nil || res.FinalAssistant.StopReason != ai.StopReasonStop {
 				t.Fatalf("期望模型根据拦截原因正常收尾, final=%+v", res.FinalAssistant)

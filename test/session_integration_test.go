@@ -332,7 +332,7 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 				t.Fatalf("WaitForIdle 失败: %v", err)
 			}
 
-			_, finalReply, sawToolErr, settled, settledErr := rec.snapshot()
+			events, finalReply, _, settled, settledErr := rec.snapshot()
 			if !settled || settledErr != nil {
 				t.Fatalf("结算异常: settled=%v err=%v", settled, settledErr)
 			}
@@ -342,8 +342,22 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 			if weatherTool.execCount.Load() != 0 {
 				t.Fatalf("审批拒绝后不应执行工具，实际执行次数=%d", weatherTool.execCount.Load())
 			}
-			if !sawToolErr {
-				t.Fatalf("未观察到带 IsError=true 的 ToolExecutionEnd 事件")
+			var sawBlockedMsg bool
+			for _, ev := range events {
+				switch e := ev.(type) {
+				case session.ToolExecutionStart, session.ToolExecutionEnd:
+					t.Fatalf("审批拒绝后不应触发工具执行生命周期事件: %T", e)
+				case session.MessageEnd:
+					if sm, ok := e.Message.(agent.StandardMessage); ok && sm.Message != nil {
+						if tm, ok := sm.Message.(*ai.ToolResultMessage); ok && tm.IsError &&
+							strings.Contains(extractContentsText(tm.Content), approver.reason) {
+							sawBlockedMsg = true
+						}
+					}
+				}
+			}
+			if !sawBlockedMsg {
+				t.Fatalf("未观察到包含拒绝原因且 IsError=true 的 toolResult MessageEnd 事件")
 			}
 			if strings.TrimSpace(finalReply) == "" {
 				t.Fatalf("期望工具被拒绝后模型仍返回非空说明")

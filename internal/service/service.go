@@ -7,14 +7,21 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
-	"github.com/muxi-Infra/MAgent/pkg/session"
+	"github.com/muxi-Infra/MAgent/pkg/session/store"
 )
 
 var (
@@ -255,6 +262,18 @@ type AbortResult struct {
 // SessionService 管理多业务活跃 Run 池、事件广播器、配额限流与审批桥接。
 type SessionService struct {
 	deps ServiceDependencies
+
+	tz      *time.Location
+	nowFn   func() time.Time
+	idSeq   atomic.Uint64
+	limiter *runLimiter
+
+	mu         sync.RWMutex
+	draining   bool
+	activeRuns map[string]*activeRun // key: session_id（仅存放已完成 OpenSession 与 Prompt 的活跃 Run）
+	starting   map[string]struct{}   // key: session_id（正在 OpenSession/CreateRun 装配中的会话占位）
+	archiving  map[string]struct{}   // key: session_id（正在清理 OSS 与归档落库的会话占位）
+	runWG      sync.WaitGroup
 }
 
 // NewSessionService 创建会话编排服务。
@@ -262,78 +281,255 @@ func NewSessionService(deps ServiceDependencies) *SessionService {
 	if deps.RootCtx == nil {
 		deps.RootCtx = context.Background()
 	}
-	return &SessionService{deps: deps}
+	deps.Config.ApplyDefaults()
+	loc, err := time.LoadLocation(deps.Config.Server.Timezone)
+	if err != nil {
+		loc = time.UTC
+	}
+	return &SessionService{
+		deps:       deps,
+		tz:         loc,
+		nowFn:      time.Now,
+		limiter:    newRunLimiter(),
+		activeRuns: make(map[string]*activeRun),
+		starting:   make(map[string]struct{}),
+		archiving:  make(map[string]struct{}),
+	}
 }
 
-// PromptHandler 返回供 runtime.Config 注册的统一在线审批回调。
-func (s *SessionService) PromptHandler() runtime.ApprovalPromptHandler {
-	return func(_ context.Context, _ session.ApprovalRequest) (session.Approval, error) {
-		return session.Approval{Allow: false, Reason: "not implemented"}, ErrNotImplemented
+func (s *SessionService) isDraining() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.draining
+}
+
+func (s *SessionService) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *SessionService) newID(prefix string) string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return prefix + "_" + hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%s_%016x", prefix, s.idSeq.Add(1))
+}
+
+func mapStorageError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, storage.ErrNotFound):
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	case errors.Is(err, storage.ErrForbidden):
+		return fmt.Errorf("%w: %w", ErrForbidden, err)
+	case errors.Is(err, storage.ErrInvalidInput):
+		return fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+	default:
+		return err
 	}
 }
 
 // CreateSession 校验 Profile 存在并原子创建持久化会话（不提前打开沙箱）。
-func (s *SessionService) CreateSession(_ context.Context, _, _, _, _ string) (storage.SessionView, error) {
-	return storage.SessionView{}, ErrNotImplemented
+func (s *SessionService) CreateSession(ctx context.Context, appID, userID, agentID, title string) (storage.SessionView, error) {
+	appID = strings.TrimSpace(appID)
+	userID = strings.TrimSpace(userID)
+	agentID = strings.TrimSpace(agentID)
+	if appID == "" || userID == "" || agentID == "" {
+		return storage.SessionView{}, fmt.Errorf("%w: app_id, user_id and agent_id are required", ErrInvalidArgument)
+	}
+	if utf8.RuneCountInString(title) > 255 {
+		return storage.SessionView{}, fmt.Errorf("%w: title exceeds 255 characters", ErrInvalidArgument)
+	}
+	if s.deps.Store == nil || s.deps.GetRuntime == nil {
+		return storage.SessionView{}, ErrNotImplemented
+	}
+	rt, err := s.deps.GetRuntime(appID)
+	if err != nil {
+		return storage.SessionView{}, err
+	}
+	if _, ok := rt.Profile(agentID); !ok {
+		return storage.SessionView{}, fmt.Errorf("%w: agent %q", ErrNotFound, agentID)
+	}
+
+	now := s.now().UTC()
+	sessionID := s.newID("sess")
+	rec := storage.SessionRecord{
+		SessionID: sessionID,
+		AppID:     appID,
+		UserID:    userID,
+		AgentID:   agentID,
+		Title:     title,
+		Status:    storage.SessionStatusActive,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	header := store.SessionHeader{
+		Version:   store.CurrentVersion,
+		ID:        sessionID,
+		CreatedAt: now,
+		Profile:   agentID,
+	}
+	view, err := s.deps.Store.CreatePersistentSession(ctx, rec, header)
+	if err != nil {
+		return storage.SessionView{}, mapStorageError(err)
+	}
+	return view, nil
 }
 
 // ListSessions 分页查询当前用户的持久化会话列表。
-func (s *SessionService) ListSessions(_ context.Context, _, _ string, _ storage.SessionStatus, _, _ int) ([]storage.SessionView, int, error) {
-	return nil, 0, ErrNotImplemented
-}
-
-// GetSessionSnapshot 查询单会话实时运行态与待决审批快照。
-func (s *SessionService) GetSessionSnapshot(_ context.Context, _, _, _ string) (SessionSnapshot, error) {
-	return SessionSnapshot{}, ErrNotImplemented
-}
-
-// ListMessages 分页读取主分支原始消息并对齐活跃 Run 游标。
-func (s *SessionService) ListMessages(_ context.Context, _, _, _, _ string, _ int) (MessagePage, error) {
-	return MessagePage{}, ErrNotImplemented
+func (s *SessionService) ListSessions(ctx context.Context, appID, userID string, status storage.SessionStatus, page, pageSize int) ([]storage.SessionView, int, error) {
+	appID = strings.TrimSpace(appID)
+	userID = strings.TrimSpace(userID)
+	if appID == "" || userID == "" {
+		return nil, 0, fmt.Errorf("%w: app_id and user_id are required", ErrInvalidArgument)
+	}
+	if status == "" {
+		status = storage.SessionStatusActive
+	}
+	if status != storage.SessionStatusActive && status != storage.SessionStatusArchived {
+		return nil, 0, fmt.Errorf("%w: invalid session status %q", ErrInvalidArgument, status)
+	}
+	if page == 0 {
+		page = 1
+	}
+	if pageSize == 0 {
+		pageSize = 20
+	}
+	if page < 1 || pageSize < 1 || pageSize > 100 {
+		return nil, 0, fmt.Errorf("%w: invalid pagination page=%d page_size=%d", ErrInvalidArgument, page, pageSize)
+	}
+	if s.deps.Store == nil {
+		return nil, 0, ErrNotImplemented
+	}
+	items, total, err := s.deps.Store.ListSessions(ctx, appID, userID, status, page, pageSize)
+	if err != nil {
+		return nil, 0, mapStorageError(err)
+	}
+	if items == nil {
+		items = []storage.SessionView{}
+	}
+	return items, total, nil
 }
 
 // ArchiveSession 归档会话并清理对应的 OSS 上下文卸载对象。
-func (s *SessionService) ArchiveSession(_ context.Context, _, _, _ string) (storage.SessionView, error) {
-	return storage.SessionView{}, ErrNotImplemented
+func (s *SessionService) ArchiveSession(ctx context.Context, appID, userID, sessionID string) (storage.SessionView, error) {
+	appID = strings.TrimSpace(appID)
+	userID = strings.TrimSpace(userID)
+	sessionID = strings.TrimSpace(sessionID)
+	if appID == "" || userID == "" || sessionID == "" {
+		return storage.SessionView{}, fmt.Errorf("%w: app_id, user_id and session_id are required", ErrInvalidArgument)
+	}
+	if s.deps.Store == nil {
+		return storage.SessionView{}, ErrNotImplemented
+	}
+	if _, err := s.deps.Store.GetSession(ctx, appID, userID, sessionID); err != nil {
+		return storage.SessionView{}, mapStorageError(err)
+	}
+
+	// 原子占位 archiving，阻止归档清理 OSS 期间同会话并发启动新 Run。
+	s.mu.Lock()
+	if _, busy := s.activeRuns[sessionID]; busy {
+		s.mu.Unlock()
+		return storage.SessionView{}, fmt.Errorf("%w: session %q has an active run", ErrSessionBusy, sessionID)
+	}
+	if _, starting := s.starting[sessionID]; starting {
+		s.mu.Unlock()
+		return storage.SessionView{}, fmt.Errorf("%w: session %q is starting a run", ErrSessionBusy, sessionID)
+	}
+	if _, archiving := s.archiving[sessionID]; archiving {
+		s.mu.Unlock()
+		return storage.SessionView{}, fmt.Errorf("%w: session %q is already archiving", ErrSessionBusy, sessionID)
+	}
+	s.archiving[sessionID] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.archiving, sessionID)
+		s.mu.Unlock()
+	}()
+
+	if s.deps.Offload != nil {
+		if err := s.deps.Offload.DeleteSession(ctx, appID, sessionID); err != nil {
+			return storage.SessionView{}, err
+		}
+	}
+	view, err := s.deps.Store.ArchiveSession(ctx, appID, userID, sessionID, s.now().UTC())
+	if err != nil {
+		return storage.SessionView{}, mapStorageError(err)
+	}
+	return view, nil
 }
 
-// StartRun 一步创建会话并启动首轮流式推理。
-func (s *SessionService) StartRun(_ context.Context, _, _ string, _ StartRunRequest) (*RunStream, error) {
-	return nil, ErrNotImplemented
-}
-
-// StartSessionRun 在已有会话上装载并启动新一轮流式推理。
-func (s *SessionService) StartSessionRun(_ context.Context, _, _, _ string, _ UserInput) (*RunStream, error) {
-	return nil, ErrNotImplemented
-}
-
-// SubscribeEvents 按游标断线续接订阅正在运行的事件流。
-func (s *SessionService) SubscribeEvents(_ context.Context, _, _, _, _ string, _ int64) (*RunStream, error) {
-	return nil, ErrNotImplemented
-}
-
-// Steer 向当前活跃 Run 注入高优先级纠偏输入。
-func (s *SessionService) Steer(_ context.Context, _, _, _ string, _ UserInput) (SteerResult, error) {
-	return SteerResult{}, ErrNotImplemented
-}
-
-// Abort 中止当前活跃 Run 及任何挂起中的审批等待。
-func (s *SessionService) Abort(_ context.Context, _, _, _ string) (AbortResult, error) {
-	return AbortResult{}, ErrNotImplemented
-}
-
-// SubmitApproval 提交高风险工具审批决定并落库审计。
-func (s *SessionService) SubmitApproval(_ context.Context, _, _, _, _, _ string, _ ApprovalInput) (ApprovalResult, error) {
-	return ApprovalResult{}, ErrNotImplemented
-}
-
-// Drain 停机排空：停接新流量，立即 Abort 审批挂起会话，并等待在途 Run 在超时窗口内完成收尾。
+// Drain 停机排空：停接新流量，立即 Abort 审批挂起会话，在 ctx 宽限窗口后强停剩余在途 Run 并等待落账与沙箱清场。
 func (s *SessionService) Drain(ctx context.Context) error {
-	return ctx.Err()
+	s.mu.Lock()
+	s.draining = true
+	approvalRuns := make([]*activeRun, 0, len(s.activeRuns))
+	for _, run := range s.activeRuns {
+		if run.hasPendingApprovals() {
+			approvalRuns = append(approvalRuns, run)
+		}
+	}
+	s.mu.Unlock()
+
+	// 阶段 1：立即中止所有挂起在在线审批上的会话，避免 120s 审批拖死停机窗口。
+	s.abortRunsAsync(approvalRuns)
+
+	allDone := make(chan struct{})
+	go func() {
+		s.runWG.Wait()
+		close(allDone)
+	}()
+
+	// 阶段 2：在宽限窗口内等待正常在途 Run 自然收尾。
+	select {
+	case <-allDone:
+		return nil
+	case <-ctx.Done():
+	}
+
+	// 阶段 3：宽限窗口到期，强停全部仍在途的 Run 并等待其完成落账、Session.Close 与 /workspace 清场。
+	s.mu.RLock()
+	remaining := make([]*activeRun, 0, len(s.activeRuns))
+	for _, run := range s.activeRuns {
+		remaining = append(remaining, run)
+	}
+	s.mu.RUnlock()
+	s.abortRunsAsync(remaining)
+
+	// 预留短兜底等待，让被强停的 Run 完成落账与沙箱清场。
+	cleanupTimer := time.NewTimer(4 * time.Second)
+	defer cleanupTimer.Stop()
+	select {
+	case <-allDone:
+		return nil
+	case <-cleanupTimer.C:
+		return ctx.Err()
+	}
 }
 
-// Ready 检查核心依赖就绪状态。
+func (s *SessionService) abortRunsAsync(runs []*activeRun) {
+	for _, run := range runs {
+		if run == nil || run.sess == nil {
+			continue
+		}
+		go func(r *activeRun) {
+			abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = r.sess.Abort(abortCtx)
+		}(run)
+	}
+}
+
+// Ready 检查核心依赖就绪状态（停机排空期返回 ErrServiceDraining，使 /readyz 立即返回 503 摘除流量）。
 func (s *SessionService) Ready(ctx context.Context) error {
+	if s.isDraining() {
+		return ErrServiceDraining
+	}
 	if s.deps.Store != nil {
 		return s.deps.Store.Ping(ctx)
 	}

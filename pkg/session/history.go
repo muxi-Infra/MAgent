@@ -711,21 +711,33 @@ type RawMessagePage struct {
 
 // RawMessages 从指定叶节点沿 parent_id 倒序回溯原始 MessageEntry，绕开压缩裁剪且不受运行期 ErrBusy 限制。
 func (s *Session) RawMessages(ctx context.Context, opts RawMessagePageOptions) (RawMessagePage, error) {
+	return ReadRawMessages(ctx, s.opts.Store, opts)
+}
+
+// ReadRawMessages 直接从 store.Store 沿主分支 parent_id 倒序分页读取原始 MessageEntry，
+// 供 Session.RawMessages 与无驻留只读查询共用，避免跨层复制条目树遍历逻辑。
+func ReadRawMessages(ctx context.Context, st store.Store, opts RawMessagePageOptions) (RawMessagePage, error) {
 	if err := ctx.Err(); err != nil {
 		return RawMessagePage{}, err
 	}
+	if st == nil {
+		return RawMessagePage{}, ErrInvalidOptions
+	}
 	leafID := opts.LeafID
 	if leafID == "" {
-		leaf, ok, err := s.opts.Store.Leaf(ctx)
+		leaf, ok, err := st.Leaf(ctx)
 		if err != nil {
 			return RawMessagePage{}, err
 		}
 		if !ok || leaf == "" {
+			if opts.BeforeID != "" {
+				return RawMessagePage{}, store.ErrNoEntry
+			}
 			return RawMessagePage{}, nil
 		}
 		leafID = leaf
 	}
-	entries, err := s.opts.Store.Entries(ctx, "")
+	entries, err := st.Entries(ctx, "")
 	if err != nil {
 		return RawMessagePage{}, err
 	}

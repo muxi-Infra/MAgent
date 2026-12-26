@@ -17,6 +17,7 @@ var PlatformSchemaSQL string
 var (
 	ErrNotImplemented = errors.New("storage: not implemented")
 	ErrNotFound       = errors.New("storage: not found")
+	ErrForbidden      = errors.New("storage: forbidden")
 	ErrAlreadyExists  = errors.New("storage: already exists")
 	ErrInvalidInput   = errors.New("storage: invalid input")
 )

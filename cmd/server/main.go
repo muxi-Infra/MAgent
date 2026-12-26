@@ -10,11 +10,15 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/muxi-Infra/MAgent/internal/auth"
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/httpapi"
 	"github.com/muxi-Infra/MAgent/internal/registry"
+	"github.com/muxi-Infra/MAgent/internal/sandbox"
 	"github.com/muxi-Infra/MAgent/internal/service"
+	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
 )
 
@@ -33,34 +37,125 @@ func main() {
 		}
 		cfg = loaded
 	}
+	if err := cfg.Validate(); err != nil {
+		logger.Error("validate config failed", "error", err)
+		os.Exit(1)
+	}
+
+	validator, err := auth.NewEndpointValidator(cfg.SSRF)
+	if err != nil {
+		logger.Error("init endpoint validator failed", "error", err)
+		os.Exit(1)
+	}
+	// 出站 SSRF 防护客户端仅用于外部大模型网关与业务 MCP；内部 ShellBerth 使用独立内网客户端。
+	protectedClient, err := auth.NewProtectedHTTPClient(cfg.SSRF, cfg.Limits.MCPToolTimeout)
+	if err != nil {
+		logger.Error("init protected http client failed", "error", err)
+		os.Exit(1)
+	}
+
+	var st storage.PlatformStore
+	var sessionStores storage.SessionStoreProvider
+	var offload storage.OffloadService
+
+	sandboxClient := &http.Client{Timeout: cfg.ShellBerth.Timeout}
+	wsProvider, err := sandbox.NewShellBerthProvider(cfg.ShellBerth, st, sandboxClient)
+	if err != nil {
+		logger.Error("init sandbox provider failed", "error", err)
+		os.Exit(1)
+	}
 
 	rootCtx, cancelRoot := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancelRoot()
 
-	var reg *registry.AppRegistry
-	svc := service.NewSessionService(rootCtx, nil, func(appID string) (*runtime.Runtime, error) {
-		return reg.GetRuntime(appID)
-	})
-	reg = registry.NewAppRegistry(cfg, nil, svc.PromptHandler())
-
-	srv := &http.Server{
-		Addr:    cfg.Server.Addr,
-		Handler: httpapi.NewHandler(svc),
+	if st != nil {
+		if _, err := st.ConvergeStaleRuns(rootCtx, "server restarted", time.Now()); err != nil {
+			logger.Error("converge stale runs failed", "error", err)
+			os.Exit(1)
+		}
 	}
 
+	var reg *registry.AppRegistry
+	svc := service.NewSessionService(service.ServiceDependencies{
+		RootCtx:      rootCtx,
+		Config:       cfg,
+		Store:        st,
+		SessionStore: sessionStores,
+		Offload:      offload,
+		GetRuntime: func(appID string) (*runtime.Runtime, error) {
+			return reg.GetRuntime(appID)
+		},
+		CheckAgentReady: func(ctx context.Context, appID, agentID string) error {
+			return reg.CheckAgentReady(ctx, appID, agentID)
+		},
+	})
+	reg = registry.NewAppRegistry(registry.RegistryDependencies{
+		Config:            cfg,
+		Store:             st,
+		PromptHandler:     svc.PromptHandler(),
+		EndpointValidator: validator,
+		HTTPClient:        protectedClient,
+		WorkspaceProvider: wsProvider,
+		Offload:           offload,
+	})
+	if err := reg.Start(rootCtx); err != nil {
+		logger.Error("start app registry failed", "error", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Addr: cfg.Server.Addr,
+		Handler: httpapi.NewHandler(httpapi.Dependencies{
+			Control:              reg,
+			Sessions:             svc,
+			AdminToken:           cfg.Server.AdminToken,
+			AppLookup:            reg.LookupAppByTokenHash,
+			SSEHeartbeatInterval: cfg.Limits.SSEHeartbeatInterval,
+		}),
+	}
+
+	listenErr := make(chan error, 1)
 	go func() {
 		logger.Info("magent server listening", "addr", cfg.Server.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("server exited unexpectedly", "error", err)
-			os.Exit(1)
+			listenErr <- err
 		}
+		close(listenErr)
 	}()
 
-	<-rootCtx.Done()
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
-	defer cancelShutdown()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	exitCode := 0
+	select {
+	case <-rootCtx.Done():
+	case err, ok := <-listenErr:
+		if ok && err != nil {
+			logger.Error("server exited unexpectedly", "error", err)
+			exitCode = 1
+		}
+	}
+
+	// Drain 与资源关闭使用独立超时预算，避免 Drain 用尽总超时后导致 Shutdown / Close 收到过期 context。
+	drainBudget := cfg.Server.ShutdownTimeout - 5*time.Second
+	if drainBudget < time.Second {
+		drainBudget = time.Second
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainBudget)
+	defer cancelDrain()
+	if err := svc.Drain(drainCtx); err != nil {
+		logger.Error("session service drain failed", "error", err)
+	}
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelClose()
+	if err := srv.Shutdown(closeCtx); err != nil {
 		logger.Error("http server shutdown failed", "error", err)
 	}
-	reg.CloseAll(shutdownCtx)
+	reg.CloseAll(closeCtx)
+	if st != nil {
+		if err := st.Close(); err != nil {
+			logger.Error("platform store close failed", "error", err)
+		}
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }

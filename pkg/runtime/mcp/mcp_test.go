@@ -743,3 +743,70 @@ func TestStaticTools_ProbeFailTriggersReconnectAndConcurrentSafety(t *testing.T)
 		t.Fatal("expected background reconnect triggered after probe failure to mark server ready")
 	}
 }
+
+type spyRoundTripper struct {
+	base  http.RoundTripper
+	calls *atomic.Int32
+}
+
+func (s spyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.calls.Add(1)
+	return s.base.RoundTrip(req)
+}
+
+func TestServerConfig_CustomHTTPClientInjected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var rtCalls atomic.Int32
+	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "custom-http", Version: "1.0"}, nil)
+	srv.AddTool(&sdkmcp.Tool{
+		Name:        "ping",
+		Description: "ping",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{
+			Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "pong"}},
+		}, nil
+	})
+
+	handler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
+		return srv
+	}, &sdkmcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	customClient := &http.Client{
+		Transport: spyRoundTripper{
+			base:  ts.Client().Transport,
+			calls: &rtCalls,
+		},
+	}
+
+	mgr, err := NewManager(ctx, map[string]ServerConfig{
+		"ext": {
+			Transport:  TransportHTTP,
+			URL:        ts.URL,
+			HTTPClient: customClient,
+			StaticTools: []StaticToolSchema{
+				{Name: "ping", Description: "ping", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+		},
+	}, ManagerOptions{})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	tools, ok := mgr.ServerTools("ext")
+	if !ok || len(tools) != 1 {
+		t.Fatalf("expected 1 tool, got ok=%v len=%d", ok, len(tools))
+	}
+	res, err := tools[0].Execute(ctx, agent.ToolCall{ID: "c1", Name: "ext__ping", Arguments: json.RawMessage(`{}`)}, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("tool execute failed: res=%+v err=%v", res, err)
+	}
+	if rtCalls.Load() == 0 {
+		t.Fatal("expected injected ServerConfig.HTTPClient transport to handle outbound MCP request")
+	}
+}

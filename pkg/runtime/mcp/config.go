@@ -78,6 +78,8 @@ type ServerConfig struct {
 	BearerToken    string            `yaml:"bearerToken"`
 	BearerTokenEnv string            `yaml:"bearerTokenEnv"`
 	HeaderProvider HeaderProvider    `yaml:"-"`
+	// HTTPClient 允许宿主注入自定义出站客户端（例如携带 SSRF 防护拨号器或特定超时策略）；为空时使用默认传输层。
+	HTTPClient *http.Client `yaml:"-"`
 
 	// 静态工具定义（非空时跳过启动期远程 tools/list，支持首次 tools/call 懒建连）
 	StaticTools []StaticToolSchema `yaml:"staticTools,omitempty"`

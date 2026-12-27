@@ -1,0 +1,269 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
+)
+
+// EnsureSchema 幂等创建九张治理表并校验租户列排序规则，不要求 DSN 开启 multiStatements。
+// SDK 的 sessions 和 entries 另由 mysqlstore.EnsureSchema 创建。
+func EnsureSchema(ctx context.Context, db *sql.DB) error {
+	if db == nil {
+		return ErrInvalidInput
+	}
+	var ddl strings.Builder
+	for line := range strings.Lines(PlatformSchemaSQL) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+			ddl.WriteString(line)
+		}
+	}
+	for stmt := range strings.SplitSeq(ddl.String(), ";") {
+		if q := strings.TrimSpace(stmt); q != "" {
+			if _, err := db.ExecContext(ctx, q); err != nil {
+				return fmt.Errorf("storage: create platform schema: %w", err)
+			}
+		}
+	}
+	return checkTenantCollations(ctx, db)
+}
+
+// IF NOT EXISTS 不会修正旧表。只检查参与租户隔离和凭据查找的列，不能用表默认值代替。
+func checkTenantCollations(ctx context.Context, db *sql.DB) error {
+	columns := [][2]string{
+		{"platform_apps", "app_id"}, {"platform_apps", "token_hash"},
+		{"platform_app_configs", "app_id"}, {"platform_app_snapshots", "app_id"},
+		{"platform_sandbox_accounts", "account_id"}, {"platform_sandbox_accounts", "app_id"}, {"platform_sandbox_accounts", "user_id"},
+		{"platform_sessions", "app_id"}, {"platform_sessions", "user_id"},
+		{"platform_runs", "app_id"}, {"platform_runs", "user_id"},
+		{"platform_daily_usage", "app_id"},
+		{"platform_usage_logs", "app_id"}, {"platform_usage_logs", "user_id"},
+		{"platform_approval_logs", "app_id"}, {"platform_approval_logs", "user_id"},
+	}
+	args := make([]any, 0, 2*len(columns))
+	pairs := make([]string, len(columns))
+	for i, col := range columns {
+		pairs[i] = "(?, ?)"
+		args = append(args, col[0], col[1])
+	}
+	rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME
+		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+		AND (TABLE_NAME, COLUMN_NAME) IN (`+strings.Join(pairs, ", ")+")", args...)
+	if err != nil {
+		return fmt.Errorf("storage: check tenant collations: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	actual := make(map[[2]string]string, len(columns))
+	for rows.Next() {
+		var col [2]string
+		var collation sql.NullString
+		if err := rows.Scan(&col[0], &col[1], &collation); err != nil {
+			return fmt.Errorf("storage: read tenant collation: %w", err)
+		}
+		actual[col] = collation.String
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: check tenant collations: %w", err)
+	}
+	for _, col := range columns {
+		got, ok := actual[col]
+		if !ok {
+			return fmt.Errorf("storage: missing %s.%s (expected utf8mb4_bin), migrate or rebuild the table", col[0], col[1])
+		}
+		if got != "utf8mb4_bin" {
+			return fmt.Errorf("storage: incompatible collation for %s.%s (got %q, want utf8mb4_bin), migrate or rebuild the table", col[0], col[1], got)
+		}
+	}
+	return nil
+}
+
+// MySQLPlatformStore 通过同一个连接池管理 SDK 会话头、治理数据与审计流水。
+type MySQLPlatformStore struct {
+	db        *sql.DB
+	cipher    *Cipher
+	closeDB   bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+var _ PlatformStore = (*MySQLPlatformStore)(nil)
+
+type MySQLOption func(*MySQLPlatformStore)
+
+// WithCloseDB 指定 Close 是否一并关闭连接池。
+func WithCloseDB(owned bool) MySQLOption {
+	return func(s *MySQLPlatformStore) { s.closeDB = owned }
+}
+
+// NewMySQLPlatformStore 默认借用外部连接池。共享池应使用 parseTime=true、loc=UTC。
+func NewMySQLPlatformStore(db *sql.DB, cipher *Cipher, opts ...MySQLOption) (*MySQLPlatformStore, error) {
+	if db == nil || cipher == nil || cipher.keys[cipher.active] == nil {
+		return nil, ErrInvalidInput
+	}
+	s := &MySQLPlatformStore{db: db, cipher: cipher}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s, nil
+}
+
+// OpenMySQLPlatformStore 创建、验证并默认持有新连接池。建表由部署方显式调用。
+func OpenMySQLPlatformStore(ctx context.Context, dsn string, cipher *Cipher, opts ...MySQLOption) (*MySQLPlatformStore, error) {
+	if strings.TrimSpace(dsn) == "" || cipher == nil {
+		return nil, ErrInvalidInput
+	}
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid MySQL DSN", ErrInvalidInput)
+	}
+	cfg.ParseTime, cfg.ClientFoundRows, cfg.Loc = true, true, time.UTC
+	connector, err := mysqldriver.NewConnector(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid MySQL connector configuration", ErrInvalidInput)
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(32)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(3 * time.Minute)
+	db.SetConnMaxIdleTime(time.Minute)
+	s, err := NewMySQLPlatformStore(db, cipher, append([]MySQLOption{WithCloseDB(true)}, opts...)...)
+	if err == nil {
+		err = s.Ping(ctx)
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// DB 返回共享连接池，用于执行建表和构造 SessionStoreProvider。关闭责任由 WithCloseDB 决定。
+func (s *MySQLPlatformStore) DB() *sql.DB { return s.db }
+
+func (s *MySQLPlatformStore) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
+func (s *MySQLPlatformStore) Close() error {
+	s.closeOnce.Do(func() {
+		if s.closeDB {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
+}
+
+func (s *MySQLPlatformStore) transact(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return dbError(err)
+	}
+	return dbError(tx.Commit())
+}
+
+func dbError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var me *mysqldriver.MySQLError
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrNotFound
+	case errors.As(err, &me) && me.Number == 1062:
+		return ErrAlreadyExists
+	default:
+		return err
+	}
+}
+
+func affectedRows(result sql.Result, err error) (int64, error) {
+	if err != nil {
+		return 0, dbError(err)
+	}
+	return result.RowsAffected()
+}
+
+// 未启用 clientFoundRows 时，重复写入相同值也返回零行。只在此时按主键确认存在性。
+func (s *MySQLPlatformStore) checkUpdated(ctx context.Context, result sql.Result, err error, lookup, id string) error {
+	if n, err := affectedRows(result, err); err != nil || n != 0 {
+		return err
+	}
+	var found string
+	return dbError(s.db.QueryRowContext(ctx, lookup, id).Scan(&found))
+}
+
+// 按 VARCHAR 字符数校验，拒绝 PAD SPACE 排序规则下与原标识等值的尾空格。
+func validField(value string, limit int) bool {
+	return utf8.ValidString(value) && value == strings.TrimSpace(value) && utf8.RuneCountInString(value) <= limit
+}
+
+func validIDs(limit int, fields ...string) bool {
+	for _, value := range fields {
+		if value == "" || !validField(value, limit) {
+			return false
+		}
+	}
+	return true
+}
+
+// platform_* 的 DATETIME(3) 统一存 UTC，确保写入返回值与重读结果一致。
+func platformTime(at time.Time) time.Time {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return at.UTC().Truncate(time.Millisecond)
+}
+
+type scanner interface {
+	Scan(...any) error
+}
+
+func collectRows[T any](rows *sql.Rows, scan func(scanner) (T, error)) ([]T, error) {
+	defer func() { _ = rows.Close() }()
+	items := []T{}
+	for rows.Next() {
+		item, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// columns、from、order 均为内部 SQL 片段，用户输入只能通过 args 绑定。
+func listPage[T any](ctx context.Context, db *sql.DB, page, size int, columns, from, order string, args []any, scan func(scanner) (T, error)) ([]T, int, error) {
+	page = max(1, page)
+	if size <= 0 {
+		size = 20
+	}
+	size = min(size, 100)
+	var total int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+from, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if (page - 1) > math.MaxInt/size {
+		return []T{}, total, nil
+	}
+	query := "SELECT " + columns + " FROM " + from + " ORDER BY " + order + " LIMIT ? OFFSET ?"
+	rows, err := db.QueryContext(ctx, query, append(args, size, (page-1)*size)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	items, err := collectRows(rows, scan)
+	return items, total, err
+}

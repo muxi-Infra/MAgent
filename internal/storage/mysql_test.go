@@ -65,6 +65,9 @@ func TestMySQLSchemaAndPool(t *testing.T) {
 	_, err = OpenMySQLPlatformStore(ctx, "secret-bad-dsn", c)
 	checkError(t, err, ErrInvalidInput)
 	noSecrets(t, err.Error(), "secret-bad-dsn")
+	_, err = OpenMySQLPlatformStore(ctx, "root:secret-pwd@tcp(127.0.0.1:3306)/", c)
+	checkError(t, err, ErrInvalidInput)
+	noSecrets(t, err.Error(), "secret-pwd")
 	for i := 1; i <= 2; i++ {
 		checkError(t, EnsureSchema(ctx, db), nil)
 		if d.creates != 9*i || len(d.tables) != 9 {
@@ -1199,4 +1202,56 @@ func TestMySQLCanceledOperations(t *testing.T) {
 	checkError(t, err, context.Canceled)
 	_, _, err = s.ListApps(ctx, AppFilter{})
 	checkError(t, err, context.Canceled)
+}
+
+func TestMySQLListActiveAppsAndDeadlockRetryAndTenantAAD(t *testing.T) {
+	ctx := t.Context()
+	s, db := testStore(t)
+
+	// 1. ListActiveApps 仅返回 active 业务并解密凭据，忽略 disabled 业务。
+	activeApp := exampleApp("app-active")
+	disabledApp := exampleApp("app-disabled")
+	disabledApp.Status = AppStatusDisabled
+	_, err := s.CreateApp(ctx, activeApp)
+	checkError(t, err, nil)
+	_, err = s.CreateApp(ctx, disabledApp)
+	checkError(t, err, nil)
+
+	activeList, err := s.ListActiveApps(ctx)
+	checkError(t, err, nil)
+	if len(activeList) != 1 || activeList[0].AppID != "app-active" || activeList[0].ProviderConfigs["p"].APIKey != "private-api" {
+		t.Fatalf("unexpected ListActiveApps: %+v", activeList)
+	}
+
+	// 2. AddDailyUsage 遇 InnoDB 1213 死锁自动退避重试成功。
+	db.mu.Lock()
+	db.deadlocksLeft = 2
+	db.mu.Unlock()
+	total, err := s.AddDailyUsage(ctx, "app-active", "2026-12-27", 500, testTime)
+	checkError(t, err, nil)
+	if total != 500 {
+		t.Fatalf("AddDailyUsage after deadlock retry = %d, want 500", total)
+	}
+
+	// 3. ListStaleSandboxAccounts 零值截止时间必须被拒绝。
+	_, err = s.ListStaleSandboxAccounts(ctx, time.Time{})
+	checkError(t, err, ErrInvalidInput)
+
+	// 4. 数据库层跨租户复制密文必须被租户 AAD 拦截。
+	db.mu.Lock()
+	var activeProvEnc any
+	for _, row := range db.tables["platform_apps"].rows {
+		if row["app_id"] == "app-active" {
+			activeProvEnc = row["provider_configs"]
+		}
+	}
+	for _, row := range db.tables["platform_apps"].rows {
+		if row["app_id"] == "app-disabled" {
+			row["provider_configs"] = activeProvEnc
+		}
+	}
+	db.mu.Unlock()
+	if _, err := s.GetApp(ctx, "app-disabled"); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("cross-tenant ciphertext swap = %v, want ErrInvalidCiphertext", err)
+	}
 }

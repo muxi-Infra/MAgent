@@ -36,26 +36,42 @@ func (s *MySQLPlatformStore) GetDailyUsage(ctx context.Context, appID, statDate 
 	return total, err
 }
 
+const dailyUsageDeadlockRetries = 5
+
 func (s *MySQLPlatformStore) AddDailyUsage(ctx context.Context, appID, statDate string, deltaTokens int64, at time.Time) (int64, error) {
 	if !validDay(appID, statDate) || deltaTokens < 0 {
 		return 0, ErrInvalidInput
 	}
 	var total int64
 	at = platformTime(at)
-	err := s.transact(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO platform_daily_usage (app_id, stat_date, tokens_used, updated_at)
+	var lastErr error
+	// 跨日首次并发写同一 (app_id, stat_date) 主键时 InnoDB 可能触发 1213 死锁，做有限指数退避重试。
+	for attempt := range dailyUsageDeadlockRetries {
+		lastErr = s.transact(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO platform_daily_usage (app_id, stat_date, tokens_used, updated_at)
             VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE tokens_used = tokens_used + ?, updated_at = ?`,
-			appID, statDate, deltaTokens, at, deltaTokens, at)
-		if err != nil {
-			return err
+				appID, statDate, deltaTokens, at, deltaTokens, at)
+			if err != nil {
+				return err
+			}
+			// 写锁保持到事务提交，返回本次增量对应的累计值。
+			return tx.QueryRowContext(ctx, selectDaily, appID, statDate).Scan(&total)
+		})
+		if lastErr == nil {
+			return total, nil
 		}
-		// 写锁保持到事务提交，返回本次增量对应的累计值。
-		return tx.QueryRowContext(ctx, selectDaily, appID, statDate).Scan(&total)
-	})
-	if err != nil {
-		return 0, err
+		if !isDeadlock(lastErr) || attempt == dailyUsageDeadlockRetries-1 {
+			return 0, lastErr
+		}
+		timer := time.NewTimer(time.Duration(5<<attempt) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return total, nil
+	return 0, lastErr
 }
 
 func (s *MySQLPlatformStore) AppendUsageLog(ctx context.Context, log UsageLog) error {

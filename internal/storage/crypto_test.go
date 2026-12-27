@@ -191,12 +191,33 @@ func TestBuildAppView(t *testing.T) {
 		t.Fatal("incorrect credential metadata")
 	}
 	v.AllowedModels[0], v.AllowedNacosGroups[0], *v.ActiveConfigID = "changed", "changed", 99
-	if app.AllowedModels[0] != "p/m" || app.AllowedNacosGroups[0] != "a" || id != 12 || v.AppPolicy.AllowedModels[0] != "p/m" {
-		t.Fatal("view aliases original app or its embedded policy")
+	if app.AllowedModels[0] != "p/m" || app.AllowedNacosGroups[0] != "a" || id != 12 {
+		t.Fatal("view aliases original app")
 	}
 	empty := BuildAppView(App{})
-	if empty.AllowedModels == nil || empty.AppPolicy.AllowedModels == nil || empty.AllowedNacosGroups == nil ||
+	if empty.AllowedModels == nil || empty.AllowedNacosGroups == nil ||
 		empty.ProviderConfigs == nil || empty.MCPConfigs == nil {
 		t.Fatal("empty view should have non-nil collections")
+	}
+}
+
+func TestCipherAADPreventsCrossTenantSubstitution(t *testing.T) {
+	c := testCipher(t)
+	aadA := aadProviderConfigs("app-a")
+	aadB := aadProviderConfigs("app-b")
+	ct, err := c.EncryptStringWithAAD(aadA, "sk-tenant-a")
+	checkError(t, err, nil)
+
+	got, err := c.DecryptStringWithAAD(aadA, ct)
+	checkError(t, err, nil)
+	if got != "sk-tenant-a" {
+		t.Fatalf("got %q, want sk-tenant-a", got)
+	}
+	// 跨租户或缺少 AAD 均必须认证失败。
+	if _, err := c.DecryptStringWithAAD(aadB, ct); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("cross-tenant AAD = %v, want ErrInvalidCiphertext", err)
+	}
+	if _, err := c.DecryptString(ct); !errors.Is(err, ErrInvalidCiphertext) {
+		t.Fatalf("missing AAD = %v, want ErrInvalidCiphertext", err)
 	}
 }

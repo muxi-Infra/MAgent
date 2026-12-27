@@ -84,19 +84,38 @@ func newAEAD(encoded string) (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
+func buildCipherAAD(version string, aad []byte) []byte {
+	out := make([]byte, 0, len(version)+1+len(aad))
+	out = append(out, version...)
+	out = append(out, ':')
+	out = append(out, aad...)
+	return out
+}
+
 // Encrypt 输出 version:base64(nonce || ciphertext || tag)。标准库自动使用
 // crypto/rand 生成并前置 12 字节 nonce，版本前缀同时作为附加认证数据。
 func (c *Cipher) Encrypt(plaintext []byte) (string, error) {
+	return c.EncryptWithAAD(nil, plaintext)
+}
+
+// EncryptWithAAD 使用活跃密钥加密并同时将版本前缀与调用方 aad 绑定为 GCM 附加认证数据，
+// 防止跨租户或跨字段密文替换。
+func (c *Cipher) EncryptWithAAD(aad, plaintext []byte) (string, error) {
 	if c == nil || c.keys[c.active] == nil {
 		return "", ErrInvalidMasterKey
 	}
 	prefix := c.active + ":"
-	sealed := c.keys[c.active].Seal(nil, nil, plaintext, []byte(prefix))
+	sealed := c.keys[c.active].Seal(nil, nil, plaintext, buildCipherAAD(c.active, aad))
 	return prefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
 // Decrypt 只返回认证成功的明文，所有失败均不回显输入。
 func (c *Cipher) Decrypt(encoded string) ([]byte, error) {
+	return c.DecryptWithAAD(nil, encoded)
+}
+
+// DecryptWithAAD 按版本前缀选择密钥并用相同 aad 校验密文真实性，所有失败均不回显输入。
+func (c *Cipher) DecryptWithAAD(aad []byte, encoded string) ([]byte, error) {
 	version, payload, ok := strings.Cut(encoded, ":")
 	if !ok || !config.ValidKeyVersion(version) || payload == "" || strings.ContainsAny(payload, ":\r\n") {
 		return nil, ErrInvalidCiphertext
@@ -109,7 +128,7 @@ func (c *Cipher) Decrypt(encoded string) ([]byte, error) {
 	if err != nil || len(sealed) < aead.Overhead() {
 		return nil, ErrInvalidCiphertext
 	}
-	plaintext, err := aead.Open(nil, nil, sealed, []byte(version+":"))
+	plaintext, err := aead.Open(nil, nil, sealed, buildCipherAAD(version, aad))
 	if err != nil {
 		return nil, ErrInvalidCiphertext
 	}
@@ -117,26 +136,42 @@ func (c *Cipher) Decrypt(encoded string) ([]byte, error) {
 }
 
 func (c *Cipher) EncryptString(plaintext string) (string, error) {
-	return c.Encrypt([]byte(plaintext))
+	return c.EncryptWithAAD(nil, []byte(plaintext))
+}
+
+func (c *Cipher) EncryptStringWithAAD(aad []byte, plaintext string) (string, error) {
+	return c.EncryptWithAAD(aad, []byte(plaintext))
 }
 
 func (c *Cipher) DecryptString(encoded string) (string, error) {
-	plaintext, err := c.Decrypt(encoded)
+	return c.DecryptStringWithAAD(nil, encoded)
+}
+
+func (c *Cipher) DecryptStringWithAAD(aad []byte, encoded string) (string, error) {
+	plaintext, err := c.DecryptWithAAD(aad, encoded)
 	return string(plaintext), err
 }
 
 func (c *Cipher) EncryptJSON(value any) (string, error) {
+	return c.EncryptJSONWithAAD(nil, value)
+}
+
+func (c *Cipher) EncryptJSONWithAAD(aad []byte, value any) (string, error) {
 	plaintext, err := json.Marshal(value)
 	if err != nil {
 		return "", errSecretJSON
 	}
 	defer clear(plaintext)
-	return c.Encrypt(plaintext)
+	return c.EncryptWithAAD(aad, plaintext)
 }
 
 // DecryptJSON 在独立对象中解码，避免类型错误将部分明文写入调用方对象。
 func (c *Cipher) DecryptJSON(encoded string, dst any) error {
-	plaintext, err := c.Decrypt(encoded)
+	return c.DecryptJSONWithAAD(nil, encoded, dst)
+}
+
+func (c *Cipher) DecryptJSONWithAAD(aad []byte, encoded string, dst any) error {
+	plaintext, err := c.DecryptWithAAD(aad, encoded)
 	if err != nil {
 		return err
 	}

@@ -53,7 +53,7 @@ func (s *MySQLPlatformStore) scanAccount(row scanner) (SandboxAccount, error) {
 	if err := row.Scan(&account.AccountID, &account.AppID, &account.UserID, &encrypted, &account.UpdatedAt); err != nil {
 		return SandboxAccount{}, dbError(err)
 	}
-	key, err := s.cipher.DecryptString(encrypted)
+	key, err := s.cipher.DecryptStringWithAAD(aadSandboxAPIKey(account.AppID, account.UserID, account.AccountID), encrypted)
 	if err != nil {
 		return SandboxAccount{}, err
 	}
@@ -97,7 +97,7 @@ func (s *MySQLPlatformStore) GetOrCreateSandboxAccount(ctx context.Context, appI
 	}
 	account.AppID, account.UserID = appID, userID
 	account.UpdatedAt = platformTime(account.UpdatedAt)
-	encrypted, err := s.cipher.EncryptString(account.APIKey)
+	encrypted, err := s.cipher.EncryptStringWithAAD(aadSandboxAPIKey(appID, userID, account.AccountID), account.APIKey)
 	if err != nil {
 		return SandboxAccount{}, err
 	}
@@ -127,6 +127,9 @@ func (s *MySQLPlatformStore) TouchSandboxAccount(ctx context.Context, accountID 
 }
 
 func (s *MySQLPlatformStore) ListStaleSandboxAccounts(ctx context.Context, inactiveBefore time.Time) ([]SandboxAccount, error) {
+	if inactiveBefore.IsZero() {
+		return nil, ErrInvalidInput
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+accountColumns+` FROM platform_sandbox_accounts
         WHERE updated_at < ? ORDER BY updated_at ASC, account_id ASC`, inactiveBefore.UTC())
 	if err != nil {

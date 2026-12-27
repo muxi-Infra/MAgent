@@ -171,8 +171,18 @@ func LoadModelCatalog(path string) (*ModelCatalog, error) {
 			return nil, fmt.Errorf("config: duplicate provider and id at models[%d]", i)
 		}
 		seen[key] = true
-		if model.ContextWindow <= 0 || model.MaxTokens <= 0 {
-			return nil, fmt.Errorf("config: models[%d] requires positive contextWindow and maxTokens", i)
+		if model.ContextWindow <= 0 || model.MaxTokens <= 0 || model.MaxTokens > model.ContextWindow {
+			return nil, fmt.Errorf("config: models[%d] requires positive contextWindow and maxTokens <= contextWindow", i)
+		}
+		for level, mapped := range model.ThinkingLevelMap {
+			switch level {
+			case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return nil, fmt.Errorf("config: invalid models[%d].thinkingLevelMap key %q", i, level)
+			}
+			if mapped != nil && (!utf8.ValidString(*mapped) || strings.TrimSpace(*mapped) != *mapped || strings.IndexFunc(*mapped, unicode.IsControl) >= 0) {
+				return nil, fmt.Errorf("config: invalid models[%d].thinkingLevelMap value", i)
+			}
 		}
 		cost := model.Cost
 		if !validRates(cost.Input, cost.Output, cost.CacheRead, cost.CacheWrite) {

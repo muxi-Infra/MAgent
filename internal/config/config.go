@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"maps"
@@ -14,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -322,9 +325,76 @@ func ValidKeyVersion(version string) bool {
 		strings.IndexFunc(version, unicode.IsSpace) < 0 && strings.IndexFunc(version, unicode.IsControl) < 0
 }
 
+// ValidMasterKeyEncoding 校验主密钥是否为非全零的 32 字节标准 Base64（可省填充）或 64 位十六进制编码。
+func ValidMasterKeyEncoding(encoded string) bool {
+	var key []byte
+	var err error
+	switch len(encoded) {
+	case 64:
+		key, err = hex.DecodeString(encoded)
+	case 44:
+		key, err = base64.StdEncoding.Strict().DecodeString(encoded)
+	case 43:
+		key, err = base64.RawStdEncoding.Strict().DecodeString(encoded)
+	default:
+		return false
+	}
+	defer clear(key)
+	return err == nil && len(key) == 32 && [32]byte(key) != [32]byte{}
+}
+
+// ValidateForServe 在 Validate 基础上强校验生产启动必填项、主密钥编码、MySQL DSN 库名及可选子系统字段成对完整性。
+// 所有涉及凭据与连接串的校验错误均脱敏返回，绝不回显明文。
+func (c *Config) ValidateForServe() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.Server.AdminToken) == "" {
+		return fmt.Errorf("config: server.adminToken is required")
+	}
+	_, keys, err := c.Server.ResolveMasterKeys()
+	if err != nil {
+		return err
+	}
+	for version, encoded := range keys {
+		if !ValidMasterKeyEncoding(encoded) {
+			return fmt.Errorf("config: master key %q must be a valid non-zero 32-byte base64 or hex key", version)
+		}
+	}
+	dsn := strings.TrimSpace(c.MySQL.DSN)
+	if dsn == "" {
+		return fmt.Errorf("config: mysql.dsn is required")
+	}
+	parsedDSN, err := mysqldriver.ParseDSN(dsn)
+	if err != nil || strings.TrimSpace(parsedDSN.DBName) == "" {
+		return fmt.Errorf("config: invalid mysql.dsn format (database name is required)")
+	}
+	ossAny := strings.TrimSpace(c.OSS.Endpoint) != "" || strings.TrimSpace(c.OSS.Bucket) != "" ||
+		strings.TrimSpace(c.OSS.AccessKeyID) != "" || strings.TrimSpace(c.OSS.AccessKeySecret) != ""
+	if ossAny {
+		if strings.TrimSpace(c.OSS.Endpoint) == "" || strings.TrimSpace(c.OSS.Bucket) == "" ||
+			strings.TrimSpace(c.OSS.AccessKeyID) == "" || strings.TrimSpace(c.OSS.AccessKeySecret) == "" {
+			return fmt.Errorf("config: oss requires endpoint, bucket, accessKeyId and accessKeySecret when enabled")
+		}
+		if !validHTTPURL(c.OSS.Endpoint) {
+			return fmt.Errorf("config: invalid oss.endpoint")
+		}
+	}
+	if (strings.TrimSpace(c.ShellBerth.BaseURL) != "") != (strings.TrimSpace(c.ShellBerth.AdminKey) != "") {
+		return fmt.Errorf("config: shellBerth requires both baseUrl and adminKey when enabled")
+	}
+	if strings.TrimSpace(c.Nacos.ServerAddr) != "" && strings.TrimSpace(c.Nacos.CacheDir) == "" {
+		return fmt.Errorf("config: nacos.cacheDir is required when nacos.serverAddr is set")
+	}
+	return nil
+}
+
 func (s ServerConfig) validateKeyVersions() error {
 	if !ValidKeyVersion(s.ActiveKeyVersion) {
 		return fmt.Errorf("config: invalid server.activeKeyVersion")
+	}
+	if strings.TrimSpace(s.MasterKey) != "" && len(s.MasterKeys) > 0 {
+		return fmt.Errorf("config: server.masterKey and server.masterKeys cannot both be set")
 	}
 	if len(s.MasterKeys) == 0 {
 		if s.ActiveKeyVersion != "v1" {
@@ -377,15 +447,23 @@ func (s SSRFConfig) validate() error {
 	return nil
 }
 
-// 仅接受 DNS 主机名，IP 地址使用 CIDR 规则。
+// 仅接受 DNS 主机名（支持 "*.example.com" 单段前缀通配符），IP 地址使用 CIDR 规则。
 func validDomain(domain string) bool {
 	if len(domain) > 253 || domain == "" {
 		return false
 	}
-	if _, err := netip.ParseAddr(domain); err == nil {
+	host := domain
+	if strings.HasPrefix(host, "*.") {
+		host = strings.TrimPrefix(host, "*.")
+		// 通配符后必须至少包含两段有效域名标签（拒绝 "*"、"*."、"*.com"）。
+		if host == "" || !strings.Contains(host, ".") {
+			return false
+		}
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
 		return false
 	}
-	for label := range strings.SplitSeq(domain, ".") {
+	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}

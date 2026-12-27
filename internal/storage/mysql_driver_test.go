@@ -28,6 +28,7 @@ type testDatabase struct {
 	commits         int
 	rollbacks       int
 	duplicates      int
+	deadlocksLeft   int
 	changedRowsOnly bool
 	waiting         chan rowID
 }
@@ -254,6 +255,10 @@ func (c *testConn) ExecContext(ctx context.Context, q string, args []driver.Name
 		return nil, fmt.Errorf("wrong placeholder count: %s", q)
 	}
 	if m := insertSQL.FindStringSubmatch(q); m != nil {
+		if m[1] == "platform_daily_usage" && c.db.deadlocksLeft > 0 {
+			c.db.deadlocksLeft--
+			return nil, &mysqldriver.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}
+		}
 		return c.insert(ctx, c.db.tables[m[1]], splitNames(m[2]), args, m[4])
 	}
 	if m := updateSQL.FindStringSubmatch(q); m != nil {

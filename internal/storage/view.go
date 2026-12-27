@@ -40,11 +40,10 @@ func BuildAppView(app App) AppView {
 	view := AppView{
 		AppID: app.AppID, Name: app.Name, Status: app.Status, UpdatedAt: app.UpdatedAt,
 		AppPolicy:       app.AppPolicy,
-		AllowedModels:   cloneStrings(app.AllowedModels),
 		ProviderConfigs: make(map[string]ProviderCredentialView, len(app.ProviderConfigs)),
 		MCPConfigs:      make(map[string]MCPCredentialView, len(app.MCPConfigs)),
 	}
-	view.AppPolicy.AllowedModels = cloneStrings(app.AllowedModels)
+	view.AllowedModels = cloneStrings(app.AllowedModels)
 	view.AllowedNacosGroups = cloneStrings(app.AllowedNacosGroups)
 	if app.ActiveConfigID != nil {
 		id := *app.ActiveConfigID

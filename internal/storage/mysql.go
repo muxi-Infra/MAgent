@@ -127,7 +127,7 @@ func OpenMySQLPlatformStore(ctx context.Context, dsn string, cipher *Cipher, opt
 		return nil, ErrInvalidInput
 	}
 	cfg, err := mysqldriver.ParseDSN(dsn)
-	if err != nil {
+	if err != nil || strings.TrimSpace(cfg.DBName) == "" {
 		return nil, fmt.Errorf("%w: invalid MySQL DSN", ErrInvalidInput)
 	}
 	cfg.ParseTime, cfg.ClientFoundRows, cfg.Loc = true, true, time.UTC
@@ -177,6 +177,23 @@ func (s *MySQLPlatformStore) transact(ctx context.Context, fn func(*sql.Tx) erro
 		return dbError(err)
 	}
 	return dbError(tx.Commit())
+}
+
+func isDeadlock(err error) bool {
+	var me *mysqldriver.MySQLError
+	return errors.As(err, &me) && me.Number == 1213
+}
+
+func aadProviderConfigs(appID string) []byte {
+	return []byte("platform_apps:" + appID + ":provider_configs")
+}
+
+func aadMCPConfigs(appID string) []byte {
+	return []byte("platform_apps:" + appID + ":mcp_configs")
+}
+
+func aadSandboxAPIKey(appID, userID, accountID string) []byte {
+	return []byte(fmt.Sprintf("platform_sandbox_accounts:%d:%s:%d:%s:%s:api_key", len(appID), appID, len(userID), userID, accountID))
 }
 
 func dbError(err error) error {

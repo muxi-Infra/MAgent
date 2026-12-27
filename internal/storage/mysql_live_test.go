@@ -64,6 +64,13 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 	if got.TokenHash != id+"-new" || got.AppID != id {
 		t.Fatal("app lookup failed")
 	}
+	activeApps, err := s.ListActiveApps(ctx)
+	checkError(t, err, nil)
+	if !slices.ContainsFunc(activeApps, func(a App) bool {
+		return a.AppID == id && a.ProviderConfigs["p"].APIKey == "private-api"
+	}) {
+		t.Fatal("app missing from ListActiveApps")
+	}
 	for page := 1; ; page++ {
 		apps, total, err := s.ListApps(ctx, AppFilter{Page: page, PageSize: 100})
 		checkError(t, err, nil)

@@ -80,6 +80,9 @@ func (f *fakePlatformStore) GetApp(_ context.Context, appID string) (storage.App
 func (f *fakePlatformStore) GetAppByTokenHash(context.Context, string) (storage.App, error) {
 	return storage.App{}, storage.ErrNotImplemented
 }
+func (f *fakePlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
+	return nil, storage.ErrNotImplemented
+}
 func (f *fakePlatformStore) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
 	return nil, 0, storage.ErrNotImplemented
 }

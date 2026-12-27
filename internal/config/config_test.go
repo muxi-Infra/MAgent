@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -202,11 +203,18 @@ func TestValidatePlatformLimits(t *testing.T) {
 			}
 		})
 	}
-	for _, bad := range []string{"", "a..b", "-abc.org", "x-.org", "/path", "a:443", "https://host", " a.com", "127.0.0.1", strings.Repeat("x", 64)} {
+	for _, bad := range []string{"", "*", "*.", "*.com", "*.127.0.0.1", "a.*.b.com", "a..b", "-abc.org", "x-.org", "/path", "a:443", "https://host", " a.com", "127.0.0.1", strings.Repeat("x", 64)} {
 		cfg := Default()
 		cfg.SSRF.AllowedDomains = []string{bad}
 		if cfg.Validate() == nil {
 			t.Errorf("domain %q accepted", bad)
+		}
+	}
+	for _, good := range []string{"api.openai.com", "*.openai.com", "order-mcp.internal"} {
+		cfg := Default()
+		cfg.SSRF.AllowedDomains = []string{good}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("valid domain %q rejected: %v", good, err)
 		}
 	}
 	for _, bad := range []string{"nacos: {skillTTL: -5s}", "shellBerth: {timeout: 0s}", "shellBerth: {idleAccountDays: -1}", "limits: {maxMcpToolTimeout: 61s}"} {
@@ -227,9 +235,17 @@ func TestResolveMasterKeysAndRedaction(t *testing.T) {
 		t.Fatal("legacy resolution failed")
 	}
 	t.Setenv("TEST_NEXT_KEY", "secret: #next\nline2")
+	// 同时配置 masterKey 与 masterKeys 必须报错，避免轮换时静默忽略旧配置。
+	if _, err := Load(configFile(t, `server:
+  activeKeyVersion: v2
+  masterKey: secret-conflict
+  masterKeys:
+    v1: secret-first
+    v2: ${TEST_NEXT_KEY}`)); err == nil {
+		t.Fatal("masterKey + masterKeys conflict accepted")
+	}
 	cfg, err = Load(configFile(t, `server:
   activeKeyVersion: v2
-  masterKey: secret-ignored
   masterKeys:
     v1: secret-first
     v2: ${TEST_NEXT_KEY}
@@ -392,6 +408,55 @@ func TestModelIdentifierBounds(t *testing.T) {
 	for _, pair := range invalid {
 		if _, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, pair[0], pair[1]))); err == nil {
 			t.Errorf("accepted invalid model identifiers %q", pair)
+		}
+	}
+}
+
+func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
+	validKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	cfg := Default()
+	if err := cfg.ValidateForServe(); err == nil {
+		t.Fatal("default config without secrets should fail ValidateForServe")
+	}
+
+	cfg.Server.AdminToken = "adm-token"
+	cfg.Server.MasterKey = validKey
+	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+	if err := cfg.ValidateForServe(); err != nil {
+		t.Fatalf("valid serve config failed: %v", err)
+	}
+
+	badKey := cfg
+	badKey.Server.MasterKey = "SECRET_WEAK_KEY"
+	if err := badKey.ValidateForServe(); err == nil || strings.Contains(err.Error(), "SECRET_WEAK_KEY") {
+		t.Fatalf("expected redacted bad master key error, got: %v", err)
+	}
+
+	emptyDB := cfg
+	emptyDB.MySQL.DSN = "root:SECRET_DB_PASS@tcp(127.0.0.1:3306)/"
+	if err := emptyDB.ValidateForServe(); err == nil || strings.Contains(err.Error(), "SECRET_DB_PASS") {
+		t.Fatalf("expected redacted empty DBName error, got: %v", err)
+	}
+
+	halfOSS := cfg
+	halfOSS.OSS.Endpoint = "https://oss.example.com"
+	if err := halfOSS.ValidateForServe(); err == nil {
+		t.Fatal("incomplete OSS config should fail ValidateForServe")
+	}
+
+	halfSB := cfg
+	halfSB.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	if err := halfSB.ValidateForServe(); err == nil {
+		t.Fatal("incomplete ShellBerth config should fail ValidateForServe")
+	}
+
+	// 模型目录：maxTokens > contextWindow 与非法 thinkingLevelMap key 必须拒绝。
+	for _, raw := range []string{
+		"models: [{provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 20}]",
+		"models: [{provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 5, thinkingLevelMap: {superhigh: high}}]",
+	} {
+		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil {
+			t.Errorf("expected rejection of %s", raw)
 		}
 	}
 }

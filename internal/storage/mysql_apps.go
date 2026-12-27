@@ -65,15 +65,15 @@ func (s *MySQLPlatformStore) encodeApp(app App, data appData) (appData, error) {
 		return appData{}, err
 	}
 	data.models, data.groups = string(models), string(groups)
-	// PATCH 未涉及的凭据保留原密文。
+	// PATCH 未涉及且版本仍为当前活跃密钥的凭据保留原密文；若密钥已轮换则自动按新版本重加密。
 	if data.providers == "" {
-		data.providers, err = s.cipher.EncryptJSON(app.ProviderConfigs)
+		data.providers, err = s.cipher.EncryptJSONWithAAD(aadProviderConfigs(app.AppID), app.ProviderConfigs)
 		if err != nil {
 			return appData{}, err
 		}
 	}
 	if data.mcp == "" {
-		data.mcp, err = s.cipher.EncryptJSON(app.MCPConfigs)
+		data.mcp, err = s.cipher.EncryptJSONWithAAD(aadMCPConfigs(app.AppID), app.MCPConfigs)
 		if err != nil {
 			return appData{}, err
 		}
@@ -128,10 +128,10 @@ func (s *MySQLPlatformStore) scanApp(row scanner, data *appData) (App, error) {
 	if err := json.Unmarshal([]byte(data.groups), &a.AllowedNacosGroups); err != nil {
 		return App{}, err
 	}
-	if err := s.cipher.DecryptJSON(data.providers, &a.ProviderConfigs); err != nil {
+	if err := s.cipher.DecryptJSONWithAAD(aadProviderConfigs(a.AppID), data.providers, &a.ProviderConfigs); err != nil {
 		return App{}, err
 	}
-	if err := s.cipher.DecryptJSON(data.mcp, &a.MCPConfigs); err != nil {
+	if err := s.cipher.DecryptJSONWithAAD(aadMCPConfigs(a.AppID), data.mcp, &a.MCPConfigs); err != nil {
 		return App{}, err
 	}
 	return a, nil
@@ -151,6 +151,20 @@ func (s *MySQLPlatformStore) GetAppByTokenHash(ctx context.Context, tokenHash st
 		return App{}, ErrInvalidInput
 	}
 	return s.scanApp(s.db.QueryRowContext(ctx, selectApp+"token_hash = ?", tokenHash), &appData{})
+}
+
+// ListActiveApps 返回全部处于 active 状态的完整业务档案（含解密凭据），供冷启动单次装配 Runtime。
+func (s *MySQLPlatformStore) ListActiveApps(ctx context.Context) ([]App, error) {
+	rows, err := s.db.QueryContext(ctx,
+		selectApp+"status = ? ORDER BY created_at DESC, app_id DESC",
+		AppStatusActive,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return collectRows(rows, func(row scanner) (App, error) {
+		return s.scanApp(row, &appData{})
+	})
 }
 
 func (s *MySQLPlatformStore) ListApps(ctx context.Context, filter AppFilter) ([]AppView, int, error) {
@@ -197,12 +211,17 @@ func (s *MySQLPlatformStore) PatchApp(ctx context.Context, appID string, patch A
 		applyField(&app.MaxUserConcurrentRuns, patch.MaxUserConcurrentRuns)
 		applyField(&app.DailyTokenLimit, patch.DailyTokenLimit)
 		applyField(&app.Status, patch.Status)
-		if patch.ProviderConfigs != nil {
-			app.ProviderConfigs = *patch.ProviderConfigs
+		activePrefix := s.cipher.active + ":"
+		if patch.ProviderConfigs != nil || !strings.HasPrefix(data.providers, activePrefix) {
+			if patch.ProviderConfigs != nil {
+				app.ProviderConfigs = *patch.ProviderConfigs
+			}
 			data.providers = ""
 		}
-		if patch.MCPConfigs != nil {
-			app.MCPConfigs = *patch.MCPConfigs
+		if patch.MCPConfigs != nil || !strings.HasPrefix(data.mcp, activePrefix) {
+			if patch.MCPConfigs != nil {
+				app.MCPConfigs = *patch.MCPConfigs
+			}
 			data.mcp = ""
 		}
 		app.UpdatedAt = platformTime(patch.UpdatedAt)

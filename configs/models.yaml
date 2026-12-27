@@ -31,3 +31,26 @@ models:
     contextWindow: 128000
     maxTokens: 16384
     reasoning: false
+
+  - provider: anthropic
+    id: claude-sonnet-4-5
+    name: Claude Sonnet 4.5
+    api: anthropic-messages
+    baseUrl: https://api.anthropic.com
+    input: [text, image]
+    contextWindow: 200000
+    maxTokens: 16384
+    reasoning: true
+    promptCache:
+      short: 5m
+      long: 1h
+
+  - provider: google
+    id: gemini-2.5-flash
+    name: Gemini 2.5 Flash
+    api: google-generative-ai
+    baseUrl: https://generativelanguage.googleapis.com
+    input: [text, image]
+    contextWindow: 1048576
+    maxTokens: 65536
+    reasoning: true

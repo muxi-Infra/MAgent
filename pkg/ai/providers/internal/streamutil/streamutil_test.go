@@ -2,7 +2,10 @@ package streamutil_test
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"testing"
@@ -93,5 +96,58 @@ func checkBlockIndices(t *testing.T, s *ai.AssistantMessageEventStream, want []a
 	msg, err := s.Result()
 	if err != nil || msg == nil || !reflect.DeepEqual(msg.Content, blocks) {
 		t.Fatalf("Result() = (%+v, %v), want content %#v", msg, err, blocks)
+	}
+}
+
+func TestWrapHTTPClientPreservesCheckRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sentinel := errors.New("redirect blocked")
+	base := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return sentinel
+		},
+	}
+
+	wrapped := streamutil.WrapHTTPClient(base, ai.StreamOptions{}, nil)
+	resp, err := wrapped.Get(srv.URL + "/redirect")
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("WrapHTTPClient dropped CheckRedirect: err=%v, want %v", err, sentinel)
+	}
+}
+
+type nonRetryableErr struct{}
+
+func (nonRetryableErr) Error() string   { return "blocked by policy" }
+func (nonRetryableErr) Retryable() bool { return false }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWrapHTTPClientSkipsRetryForNonRetryableError(t *testing.T) {
+	calls := 0
+	base := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			return nil, nonRetryableErr{}
+		}),
+	}
+	wrapped := streamutil.WrapHTTPClient(base, ai.StreamOptions{}, nil)
+	if _, err := wrapped.Get("http://example.com"); err == nil {
+		t.Fatal("expected error")
+	}
+	if calls != 1 {
+		t.Fatalf("calls=%d, want 1 (non-retryable error must not be retried)", calls)
 	}
 }

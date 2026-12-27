@@ -42,13 +42,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	validator, err := auth.NewEndpointValidator(cfg.SSRF)
+	effectiveSSRF := cfg.EffectiveSSRF()
+	validator, err := auth.NewEndpointValidator(effectiveSSRF)
 	if err != nil {
 		logger.Error("init endpoint validator failed", "error", err)
 		os.Exit(1)
 	}
 	// 出站 SSRF 防护客户端仅用于外部大模型网关与业务 MCP；内部 ShellBerth 使用独立内网客户端。
-	protectedClient, err := auth.NewProtectedHTTPClient(cfg.SSRF, cfg.Limits.MCPToolTimeout)
+	// timeout 设为 0 以免切断大模型长 SSE 流，单次请求超时交由上层 context 与 MCP ToolTimeout 控制。
+	protectedClient, err := auth.NewProtectedHTTPClient(effectiveSSRF, 0)
 	if err != nil {
 		logger.Error("init protected http client failed", "error", err)
 		os.Exit(1)

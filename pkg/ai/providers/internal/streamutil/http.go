@@ -39,11 +39,13 @@ func (s *StatusTracker) Code() int {
 func WrapHTTPClient(base *http.Client, opts ai.StreamOptions, tracker *StatusTracker) *http.Client {
 	transport := http.DefaultTransport
 	var timeout time.Duration
+	var checkRedirect func(req *http.Request, via []*http.Request) error
 	if base != nil {
 		if base.Transport != nil {
 			transport = base.Transport
 		}
 		timeout = base.Timeout
+		checkRedirect = base.CheckRedirect
 	}
 
 	maxRetries := 2
@@ -56,7 +58,8 @@ func WrapHTTPClient(base *http.Client, opts ai.StreamOptions, tracker *StatusTra
 	}
 
 	return &http.Client{
-		Timeout: timeout,
+		Timeout:       timeout,
+		CheckRedirect: checkRedirect,
 		Transport: &observedTransport{
 			next:       transport,
 			opts:       opts,
@@ -109,7 +112,7 @@ func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			t.tracker.Set(resp.StatusCode)
 		}
 
-		done := (err == nil && !isRetryableStatus(resp.StatusCode)) || attempt >= t.maxRetries || req.Context().Err() != nil
+		done := (err == nil && !isRetryableStatus(resp.StatusCode)) || isNonRetryableError(err) || attempt >= t.maxRetries || req.Context().Err() != nil
 		if done {
 			if err == nil && resp != nil {
 				if obsErr := t.attachResponseObservers(resp); obsErr != nil {
@@ -133,6 +136,14 @@ func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		case <-timer.C:
 		}
 	}
+}
+
+func isNonRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var marker interface{ Retryable() bool }
+	return errors.As(err, &marker) && !marker.Retryable()
 }
 
 func (t *observedTransport) attachResponseObservers(resp *http.Response) error {

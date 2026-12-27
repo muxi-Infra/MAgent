@@ -187,6 +187,7 @@ func TestValidatePlatformLimits(t *testing.T) {
 		"ttl":          func(c *Config) { c.Nacos.SkillTTL = 0 },
 		"allowed":      func(c *Config) { c.SSRF.AllowedCIDRs = []string{"10.0.0.0/8", "bad"} },
 		"blocked":      func(c *Config) { c.SSRF.BlockedCIDRs = []string{"::/129"} },
+		"4in6-short":   func(c *Config) { c.SSRF.AllowedCIDRs = []string{"::ffff:10.20.0.0/16"} },
 		"active":       func(c *Config) { c.Server.ActiveKeyVersion = "v2" },
 		"empty":        func(c *Config) { c.Server.ActiveKeyVersion = "" },
 		"unknown":      func(c *Config) { c.Server.MasterKeys = map[string]string{"v2": "key"} },
@@ -221,6 +222,39 @@ func TestValidatePlatformLimits(t *testing.T) {
 		if _, err := Load(configFile(t, bad)); err == nil {
 			t.Errorf("invalid YAML accepted: %s", bad)
 		}
+	}
+}
+
+func TestEffectiveSSRFMergesInfraIPs(t *testing.T) {
+	cfg := Default()
+	cfg.SSRF.AllowedDomains = []string{"api.openai.com"}
+	cfg.SSRF.AllowedCIDRs = []string{"10.0.0.0/8"}
+	cfg.SSRF.BlockedCIDRs = []string{"10.0.0.1/32"}
+	cfg.MySQL.DSN = "user:pass@tcp(10.0.0.10:3306)/magent?parseTime=true"
+	cfg.Nacos.ServerAddr = "10.0.0.20:8848, http://[fd12::34]:8848, nacos.internal:8848, 10.0.0.1:8848"
+	cfg.ShellBerth.BaseURL = "http://10.0.0.30:8090"
+	cfg.OSS.Endpoint = "https://10.0.0.40:9000"
+
+	eff := cfg.EffectiveSSRF()
+	wantBlocked := map[string]bool{
+		"10.0.0.1/32":  true,
+		"10.0.0.10/32": true,
+		"10.0.0.20/32": true,
+		"fd12::34/128": true,
+		"10.0.0.30/32": true,
+		"10.0.0.40/32": true,
+	}
+	if len(eff.BlockedCIDRs) != len(wantBlocked) {
+		t.Fatalf("BlockedCIDRs=%v, want %d unique entries", eff.BlockedCIDRs, len(wantBlocked))
+	}
+	for _, cidr := range eff.BlockedCIDRs {
+		if !wantBlocked[cidr] {
+			t.Fatalf("unexpected blocked CIDR %q in %v", cidr, eff.BlockedCIDRs)
+		}
+	}
+	// 不得修改原配置切片。
+	if len(cfg.SSRF.BlockedCIDRs) != 1 {
+		t.Fatalf("original BlockedCIDRs mutated: %v", cfg.SSRF.BlockedCIDRs)
 	}
 }
 

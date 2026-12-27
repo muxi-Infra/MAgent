@@ -173,12 +173,18 @@ func TestEventDispatch(t *testing.T) {
 		}
 		time.Sleep(34 * time.Millisecond)
 		synctest.Wait()
+		// 处于 30Hz 节流窗口内的多条 update 应合并，遇到非 update 事件时立即 flush 最后一条。
+		beforeFlush := time.Now()
 		s.emit(ctx, MessageUpdate{Partial: reply("abcd")})
+		s.emit(ctx, MessageUpdate{Partial: reply("abcde")})
 		s.emit(ctx, ToolExecutionStart{ToolCallID: "tool"})
+		if time.Since(beforeFlush) != 0 {
+			t.Fatal("非 update 事件未立即 flush pending update")
+		}
 		s.emit(ctx, ToolExecutionEnd{ToolCallID: "tool"})
 		off()
 		s.emit(ctx, ToolExecutionStart{ToolCallID: "other"})
-		if !slices.Equal(got, []string{"a", "abc", "abcd", "tool", "end"}) {
+		if !slices.Equal(got, []string{"a", "abc", "abcde", "tool", "end"}) {
 			t.Fatal(got)
 		}
 	})

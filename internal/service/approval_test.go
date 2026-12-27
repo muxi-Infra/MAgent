@@ -318,6 +318,11 @@ func TestApprovalTimeoutAndAbortRace(t *testing.T) {
 				})
 			},
 		}
+		// 若 SubmitApproval(false) 抢先于 Abort 生效并进入 Turn 1，让 Turn 1 阻塞等待取消，
+		// 确保无论哪一侧先赢，Run 都确定性以 aborted 结算且审批日志仅落库 1 条。
+		env.provider.fallback = func(sctx context.Context, _ int, _ *ai.Model, _ ai.RequestContext, _ *ai.AssistantMessageEventSink) {
+			<-sctx.Done()
+		}
 		env.mountRuntime("app1", []runtime.AgentProfile{
 			{
 				Name:     "after-sales",

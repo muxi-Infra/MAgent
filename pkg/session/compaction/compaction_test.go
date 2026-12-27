@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,15 +33,32 @@ func TestShouldCompact(t *testing.T) {
 }
 
 func TestEstimateContextTokens(t *testing.T) {
-	msgs := []agent.AgentMessage{
-		agent.WrapMessage(ai.NewUserText("hello")),
-		transcript.CompactionSummaryMessage{Summary: "prev"},
-		transcript.BranchSummaryMessage{Summary: "branch"},
-		transcript.CustomAgentMessage{Content: []ai.Content{ai.TextContent{Text: "custom"}}},
+	if got := compaction.EstimateContextTokens(nil); got != 0 {
+		t.Fatalf("EstimateContextTokens(nil) = %d, want 0", got)
 	}
-	// 当前 ai.EstimateTokens 为占位实现返回 0，验证不 panic 且返回 >= 0
-	if got := compaction.EstimateContextTokens(msgs); got < 0 {
-		t.Fatalf("unexpected negative tokens: %d", got)
+	if got := compaction.EstimateContextTokens([]agent.AgentMessage{}); got != 0 {
+		t.Fatalf("EstimateContextTokens(empty) = %d, want 0", got)
+	}
+
+	steps := []struct {
+		name string
+		msg  agent.AgentMessage
+	}{
+		{name: "standard user message", msg: agent.WrapMessage(ai.NewUserText("hello world from user"))},
+		{name: "compaction summary", msg: transcript.CompactionSummaryMessage{Summary: "previous compaction summary"}},
+		{name: "branch summary", msg: transcript.BranchSummaryMessage{Summary: "abandoned branch summary"}},
+		{name: "custom agent message", msg: transcript.CustomAgentMessage{Content: []ai.Content{ai.TextContent{Text: "custom agent payload"}}}},
+	}
+
+	var msgs []agent.AgentMessage
+	prev := 0
+	for _, step := range steps {
+		msgs = append(msgs, step.msg)
+		got := compaction.EstimateContextTokens(msgs)
+		if got <= prev {
+			t.Fatalf("after adding %s: EstimateContextTokens = %d, want strictly greater than %d", step.name, got, prev)
+		}
+		prev = got
 	}
 }
 
@@ -101,22 +120,45 @@ func TestLowestCommonAncestor(t *testing.T) {
 	}
 }
 
+func firstUserText(msgs []ai.Message) string {
+	for _, m := range msgs {
+		um, ok := m.(*ai.UserMessage)
+		if !ok || um == nil {
+			continue
+		}
+		for _, c := range um.Content {
+			if tc, ok := c.(ai.TextContent); ok {
+				return tc.Text
+			}
+		}
+	}
+	return ""
+}
+
 func TestDefaultSummarizerModesAndCompactWithSplit(t *testing.T) {
 	ctx := context.Background()
 	model := &ai.Model{BaseModel: ai.BaseModel{ID: "mock-model", Provider: "mock"}}
 
+	var mu sync.Mutex
+	systemPrompts := make(map[string]string)
+
 	s, err := compaction.NewSummarizer(nil, model, compaction.WithStreamFunc(
 		func(_ context.Context, _ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) (*ai.AssistantMessage, error) {
-			sys := req.System.Text
+			marker := firstUserText(req.Messages)
 			var reply string
-			switch {
-			case strings.Contains(sys, "5 sections"):
+			switch marker {
+			case "branch-input":
 				reply = "## Goal\nTest\n## Constraints & Preferences\nNone\n## Progress\nDone\n## Key Decisions & Context\nOK\n## Next Steps\nContinue"
-			case strings.Contains(sys, "early prefix"):
+			case "prefix-input":
 				reply = "turn prefix summary"
-			default:
+			case "main-input":
 				reply = "main compaction summary"
+			default:
+				return nil, fmt.Errorf("unexpected summary input marker: %q", marker)
 			}
+			mu.Lock()
+			systemPrompts[marker] = req.System.Text
+			mu.Unlock()
 			return &ai.AssistantMessage{
 				Content: []ai.Content{ai.TextContent{Text: reply}},
 				Usage:   ai.Usage{Input: 10, Output: 5, Total: 15},
@@ -129,7 +171,7 @@ func TestDefaultSummarizerModesAndCompactWithSplit(t *testing.T) {
 
 	branchSum, err := s.Summarize(ctx, compaction.SummaryInput{
 		Mode:     compaction.SummaryModeBranch,
-		Messages: []ai.Message{ai.NewUserText("branch msg")},
+		Messages: []ai.Message{ai.NewUserText("branch-input")},
 	})
 	if err != nil {
 		t.Fatalf("branch Summarize failed: %v", err)
@@ -137,21 +179,39 @@ func TestDefaultSummarizerModesAndCompactWithSplit(t *testing.T) {
 	if !strings.Contains(branchSum.Text, "## Goal") || !strings.Contains(branchSum.Text, "## Next Steps") {
 		t.Fatalf("unexpected branch summary: %q", branchSum.Text)
 	}
+	if branchSum.Provider != "mock" || branchSum.ModelID != "mock-model" {
+		t.Fatalf("branch provider/model mismatch: (%q, %q)", branchSum.Provider, branchSum.ModelID)
+	}
 
 	merged, err := compaction.CompactWithSplit(
 		ctx,
 		s,
-		compaction.SummaryInput{Messages: []ai.Message{ai.NewUserText("old")}},
-		compaction.SummaryInput{Messages: []ai.Message{ai.NewUserText("prefix")}},
+		compaction.SummaryInput{Messages: []ai.Message{ai.NewUserText("main-input")}},
+		compaction.SummaryInput{Messages: []ai.Message{ai.NewUserText("prefix-input")}},
 	)
 	if err != nil {
 		t.Fatalf("CompactWithSplit failed: %v", err)
 	}
-	if !strings.Contains(merged.Text, "main compaction summary") || !strings.Contains(merged.Text, "turn prefix summary") {
-		t.Fatalf("unexpected merged summary: %q", merged.Text)
+	wantMerged := "main compaction summary\n\n### Current Turn Prefix\nturn prefix summary"
+	if merged.Text != wantMerged {
+		t.Fatalf("merged summary = %q, want %q", merged.Text, wantMerged)
 	}
-	if merged.Usage == nil || merged.Usage.Total != 30 {
-		t.Fatalf("expected merged Total=30, got %+v", merged.Usage)
+	if merged.Provider != "mock" || merged.ModelID != "mock-model" {
+		t.Fatalf("merged provider/model mismatch: (%q, %q)", merged.Provider, merged.ModelID)
+	}
+	if merged.Usage == nil || merged.Usage.Input != 20 || merged.Usage.Output != 10 || merged.Usage.Total != 30 {
+		t.Fatalf("expected merged Usage(Input=20, Output=10, Total=30), got %+v", merged.Usage)
+	}
+
+	// 验证三种模式均下发了非空且互不相同的系统提示词，避免与具体文案强耦合。
+	branchSys := strings.TrimSpace(systemPrompts["branch-input"])
+	mainSys := strings.TrimSpace(systemPrompts["main-input"])
+	prefixSys := strings.TrimSpace(systemPrompts["prefix-input"])
+	if branchSys == "" || mainSys == "" || prefixSys == "" {
+		t.Fatalf("expected non-empty system prompts for all modes, got branch=%q main=%q prefix=%q", branchSys, mainSys, prefixSys)
+	}
+	if branchSys == mainSys || branchSys == prefixSys || mainSys == prefixSys {
+		t.Fatalf("expected distinct system prompts across modes, got branch=%q main=%q prefix=%q", branchSys, mainSys, prefixSys)
 	}
 }
 
@@ -204,7 +264,7 @@ func TestDefaultSummarizerWithModelsAndErrors(t *testing.T) {
 	wantErr := errors.New("boom")
 	failing, err := compaction.NewSummarizer(nil, model, compaction.WithStreamFunc(
 		func(_ context.Context, _ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) (*ai.AssistantMessage, error) {
-			if strings.Contains(req.System.Text, "early prefix") {
+			if firstUserText(req.Messages) == "failing-prefix-input" {
 				return nil, wantErr
 			}
 			return &ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
@@ -213,7 +273,13 @@ func TestDefaultSummarizerWithModelsAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSummarizer(failing) failed: %v", err)
 	}
-	if _, err := compaction.CompactWithSplit(ctx, failing, compaction.SummaryInput{}, compaction.SummaryInput{}); !errors.Is(err, wantErr) {
+	_, err = compaction.CompactWithSplit(
+		ctx,
+		failing,
+		compaction.SummaryInput{Messages: []ai.Message{ai.NewUserText("main-ok-input")}},
+		compaction.SummaryInput{Messages: []ai.Message{ai.NewUserText("failing-prefix-input")}},
+	)
+	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected error %v, got %v", wantErr, err)
 	}
 }

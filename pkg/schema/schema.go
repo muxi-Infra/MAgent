@@ -10,7 +10,9 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-const rootSchemaResourceURL = "urn:magent:schema:root.json"
+// 使用层次化虚拟 URI 作为根资源地址，确保未声明 $id 时的相对路径外部 $ref
+// 也能解析为独立外部资源并统一由 rejectExternalLoader 拦截，而非静默回退到根文档。
+const rootSchemaResourceURL = "magent://schema/root.json"
 
 // ErrEmptySchema 表示传入的 JSON Schema 为空。
 var ErrEmptySchema = errors.New("schema: empty json schema")

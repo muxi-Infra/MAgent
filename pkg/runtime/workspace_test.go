@@ -1,13 +1,17 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,33 +22,89 @@ import (
 )
 
 type stubWorkspace struct {
-	mu     sync.Mutex
-	files  map[string][]byte
-	cmds   []string
-	closed bool
+	mu            sync.Mutex
+	rootDir       string
+	files         map[string][]byte
+	cmds          []string
+	maxWriteBytes int
+	writeCount    int
+	cleaned       bool
+	closed        bool
 }
 
-func (w *stubWorkspace) Exec(_ context.Context, req ExecRequest) (ExecResult, error) {
+func (w *stubWorkspace) hostPath(path string) string {
+	rel := strings.TrimPrefix(path, "/workspace")
+	rel = strings.TrimPrefix(rel, "/")
+	return filepath.Join(w.rootDir, filepath.FromSlash(rel))
+}
+
+func (w *stubWorkspace) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
 	w.mu.Lock()
 	w.cmds = append(w.cmds, req.Command)
+	rootDir := w.rootDir
 	w.mu.Unlock()
+
+	if rootDir != "" {
+		// 将沙箱内 /workspace 路径映射到宿主临时目录并在真实 shell 中执行合并/清理命令。
+		mapped := strings.ReplaceAll(req.Command, "/workspace/", rootDir+"/")
+		cmd := exec.CommandContext(ctx, "sh", "-c", mapped)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		exitCode := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+				err = nil
+			}
+		}
+		return ExecResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, err
+	}
 	return ExecResult{Stdout: "ran:" + req.Command, ExitCode: 0}, nil
 }
 
 func (w *stubWorkspace) ReadFile(_ context.Context, path string) ([]byte, error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	data, ok := w.files[path]
-	if !ok {
-		return nil, errors.New("missing")
+	rootDir := w.rootDir
+	if rootDir == "" {
+		defer w.mu.Unlock()
+		data, ok := w.files[path]
+		if !ok {
+			return nil, errors.New("missing")
+		}
+		return slices.Clone(data), nil
 	}
-	return data, nil
+	w.mu.Unlock()
+	return os.ReadFile(w.hostPath(path))
 }
 
 func (w *stubWorkspace) WriteFile(_ context.Context, path string, data []byte) error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.files[path] = slices.Clone(data)
+	w.writeCount++
+	if len(data) > w.maxWriteBytes {
+		w.maxWriteBytes = len(data)
+	}
+	rootDir := w.rootDir
+	if rootDir == "" {
+		w.files[path] = slices.Clone(data)
+		w.mu.Unlock()
+		return nil
+	}
+	w.mu.Unlock()
+
+	target := w.hostPath(path)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, data, 0o644)
+}
+
+func (w *stubWorkspace) Clean(_ context.Context) error {
+	w.mu.Lock()
+	w.cleaned = true
+	w.mu.Unlock()
 	return nil
 }
 
@@ -57,13 +117,20 @@ func (w *stubWorkspace) Close() error {
 
 type stubWorkspaceProvider struct {
 	mu        sync.Mutex
+	rootDir   string
 	opened    []*stubWorkspace
 	reqs      []WorkspaceOpenRequest
 	err       error
 	openDelay time.Duration
+	onOpen    func(context.Context, WorkspaceOpenRequest) error
 }
 
-func (p *stubWorkspaceProvider) Open(_ context.Context, req WorkspaceOpenRequest) (Workspace, error) {
+func (p *stubWorkspaceProvider) Open(ctx context.Context, req WorkspaceOpenRequest) (Workspace, error) {
+	if p.onOpen != nil {
+		if err := p.onOpen(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	if p.openDelay > 0 {
 		time.Sleep(p.openDelay)
 	}
@@ -73,7 +140,7 @@ func (p *stubWorkspaceProvider) Open(_ context.Context, req WorkspaceOpenRequest
 	if p.err != nil {
 		return nil, p.err
 	}
-	ws := &stubWorkspace{files: make(map[string][]byte)}
+	ws := &stubWorkspace{rootDir: p.rootDir, files: make(map[string][]byte)}
 	p.opened = append(p.opened, ws)
 	return ws, nil
 }
@@ -211,7 +278,8 @@ func TestCompositeSkillRegistry(t *testing.T) {
 
 func TestRuntimeLazyWorkspaceIdentityStageAndIntrospection(t *testing.T) {
 	ctx := WithWorkspaceUser(context.Background(), "user-42")
-	provider := &stubWorkspaceProvider{}
+	wsDir := t.TempDir()
+	provider := &stubWorkspaceProvider{rootDir: wsDir}
 	offload := session.NewFileOffloadStore(t.TempDir())
 	smallRef, err := offload.Save(ctx, "sess-lazy", "call-1", "raw-offload-payload")
 	if err != nil {
@@ -344,20 +412,53 @@ func TestRuntimeLazyWorkspaceIdentityStageAndIntrospection(t *testing.T) {
 	if len(provider.opened) != 1 || provider.reqs[0].AppID != "app-1" || provider.reqs[0].UserID != "user-42" {
 		t.Fatalf("lazy open request mismatch: opened=%d reqs=%+v", len(provider.opened), provider.reqs)
 	}
-	if string(provider.opened[0].files["/workspace/small.txt"]) != "raw-offload-payload" {
-		t.Fatalf("staged small file mismatch: %q", string(provider.opened[0].files["/workspace/small.txt"]))
+	smallData, err := lazyWS.ReadFile(ctx, "/workspace/small.txt")
+	if err != nil || string(smallData) != "raw-offload-payload" {
+		t.Fatalf("staged small file mismatch: (%q, %v)", string(smallData), err)
 	}
+
+	ws := provider.opened[0]
+	ws.mu.Lock()
+	writesBeforeLarge := ws.writeCount
+	ws.maxWriteBytes = 0
+	ws.mu.Unlock()
 
 	largeArgs, _ := json.Marshal(map[string]string{"ref": largeRef, "dest_path": "/workspace/large.txt"})
 	largeRes, err := stageTool.Execute(ctx, agent.ToolCall{ID: "t2", Name: tools.StageOffloadToolName, Arguments: largeArgs}, nil)
 	if err != nil || largeRes.IsError {
 		t.Fatalf("chunked stage_offload failed: (%+v, %v)", largeRes, err)
 	}
-	if len(provider.opened[0].files["/workspace/large.txt.part.0"]) != stageOffloadChunkBytes || len(provider.opened[0].files["/workspace/large.txt.part.1"]) != 128 {
-		t.Fatalf("expected two staged chunks of %d and 128 bytes", stageOffloadChunkBytes)
+
+	ws.mu.Lock()
+	largeWrites := ws.writeCount - writesBeforeLarge
+	maxChunk := ws.maxWriteBytes
+	ws.mu.Unlock()
+	if largeWrites < 2 {
+		t.Fatalf("expected large payload to be written in multiple chunks, got %d writes", largeWrites)
 	}
-	if len(provider.opened[0].cmds) == 0 || !strings.Contains(provider.opened[0].cmds[0], "cat '/workspace/large.txt.part.0' '/workspace/large.txt.part.1' > '/workspace/large.txt'") {
-		t.Fatalf("expected cat merge command, got %v", provider.opened[0].cmds)
+	if maxChunk > stageOffloadChunkBytes {
+		t.Fatalf("max WriteFile chunk = %d, exceeds limit %d", maxChunk, stageOffloadChunkBytes)
+	}
+
+	gotLarge, err := lazyWS.ReadFile(ctx, "/workspace/large.txt")
+	if err != nil {
+		t.Fatalf("ReadFile(/workspace/large.txt) failed: %v", err)
+	}
+	if string(gotLarge) != largeContent {
+		t.Fatalf("staged large file content mismatch: got %d bytes, want %d bytes", len(gotLarge), len(largeContent))
+	}
+
+	dirEntries, err := os.ReadDir(wsDir)
+	if err != nil {
+		t.Fatalf("ReadDir(wsDir) failed: %v", err)
+	}
+	var fileNames []string
+	for _, entry := range dirEntries {
+		fileNames = append(fileNames, entry.Name())
+	}
+	slices.Sort(fileNames)
+	if !slices.Equal(fileNames, []string{"large.txt", "small.txt"}) {
+		t.Fatalf("unexpected files remaining in workspace (temp chunks leaked?): %v", fileNames)
 	}
 }
 
@@ -366,44 +467,161 @@ func TestLazyWorkspace_ConcurrentOpenCleanCloseNoRace(t *testing.T) {
 		t.Fatalf("expected errWorkspaceProviderNil, got %v", err)
 	}
 
-	for iter := 0; iter < 15; iter++ {
-		provider := &stubWorkspaceProvider{openDelay: 5 * time.Millisecond}
-		ws := NewLazyWorkspace(provider, WorkspaceOpenRequest{SessionID: "race-sess"})
+	// 1. 确定性屏障测试：Open 尚未返回时调用 Close，返回的底层工作区必须被立即清理且不泄漏。
+	t.Run("CloseDuringOpenCleansInFlightWorkspace", func(t *testing.T) {
+		openStarted := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		provider := &stubWorkspaceProvider{
+			onOpen: func(_ context.Context, _ WorkspaceOpenRequest) error {
+				close(openStarted)
+				<-releaseOpen
+				return nil
+			},
+		}
+		ws := NewLazyWorkspace(provider, WorkspaceOpenRequest{SessionID: "close-during-open"})
+		lw := ws.(*lazyWorkspace)
+
+		execErrCh := make(chan error, 1)
+		go func() {
+			_, err := ws.Exec(context.Background(), ExecRequest{Command: "echo hi"})
+			execErrCh <- err
+		}()
+		<-openStarted
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- ws.Close()
+		}()
+		// 等待 Close 完成置位 w.closed 并阻塞在 opening 通道上，确保 100% 命中 closedDuringOpen 分支。
+		for {
+			lw.mu.Lock()
+			isClosed := lw.closed
+			lw.mu.Unlock()
+			if isClosed {
+				break
+			}
+			goruntime.Gosched()
+		}
+
+		close(releaseOpen)
+
+		if err := <-execErrCh; !errors.Is(err, errWorkspaceClosed) {
+			t.Fatalf("Exec during Close = %v, want errWorkspaceClosed", err)
+		}
+		if err := <-closeErrCh; err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+		provider.mu.Lock()
+		defer provider.mu.Unlock()
+		if len(provider.opened) != 1 || !provider.opened[0].closed {
+			t.Fatalf("expected in-flight opened workspace to be closed immediately, opened=%d", len(provider.opened))
+		}
+	})
+
+	// 2. 确定性屏障测试：Clean 在 Open 进行期间必须等待其完成，并对刚打开的底层工作区执行清理。
+	t.Run("CleanWaitsForInFlightOpen", func(t *testing.T) {
+		openStarted := make(chan struct{})
+		releaseOpen := make(chan struct{})
+		provider := &stubWorkspaceProvider{
+			onOpen: func(_ context.Context, _ WorkspaceOpenRequest) error {
+				close(openStarted)
+				<-releaseOpen
+				return nil
+			},
+		}
+		ws := NewLazyWorkspace(provider, WorkspaceOpenRequest{SessionID: "clean-waits-open"})
+		defer func() { _ = ws.Close() }()
 		cleaner := ws.(WorkspaceCleaner)
 
-		var wg sync.WaitGroup
-		var openCalls atomic.Int32
-		for i := 0; i < 6; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				openCalls.Add(1)
-				_, _ = ws.Exec(context.Background(), ExecRequest{Command: "echo hi"})
-			}()
+		execErrCh := make(chan error, 1)
+		go func() {
+			_, err := ws.Exec(context.Background(), ExecRequest{Command: "echo hi"})
+			execErrCh <- err
+		}()
+		<-openStarted
+
+		// 取消 Clean 的 ctx 应立即解除对在途 Open 的等待。
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := cleaner.Clean(cancelCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Clean with canceled ctx = %v, want context.Canceled", err)
 		}
-		wg.Add(2)
+
+		cleanStarted := make(chan struct{})
+		cleanErrCh := make(chan error, 1)
 		go func() {
-			defer wg.Done()
-			_ = cleaner.Clean(context.Background())
+			close(cleanStarted)
+			cleanErrCh <- cleaner.Clean(context.Background())
 		}()
-		go func() {
-			defer wg.Done()
-			time.Sleep(2 * time.Millisecond)
-			_ = ws.Close()
-		}()
-		wg.Wait()
-		_ = ws.Close()
+		<-cleanStarted
+		// 确认在 releaseOpen 放行前 Clean 保持阻塞等待在途 Open，而非直接跳过返回。
+		select {
+		case err := <-cleanErrCh:
+			t.Fatalf("Clean returned before in-flight Open finished: %v", err)
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		close(releaseOpen)
+
+		if err := <-execErrCh; err != nil {
+			t.Fatalf("Exec failed: %v", err)
+		}
+		if err := <-cleanErrCh; err != nil {
+			t.Fatalf("Clean failed: %v", err)
+		}
 
 		provider.mu.Lock()
-		for idx, opened := range provider.opened {
-			opened.mu.Lock()
-			closed := opened.closed
-			opened.mu.Unlock()
-			if !closed {
-				provider.mu.Unlock()
-				t.Fatalf("iter %d: leaked opened workspace[%d]", iter, idx)
-			}
+		defer provider.mu.Unlock()
+		if len(provider.opened) != 1 {
+			t.Fatalf("expected 1 opened workspace, got %d", len(provider.opened))
 		}
-		provider.mu.Unlock()
-	}
+		provider.opened[0].mu.Lock()
+		cleaned := provider.opened[0].cleaned
+		provider.opened[0].mu.Unlock()
+		if !cleaned {
+			t.Fatal("expected Clean to wait for in-flight Open and clean the opened workspace")
+		}
+	})
+
+	// 3. 轻量并发压测，确保高并发 Open/Clean/Close 组合在 -race 下无竞态且无工作区泄漏。
+	t.Run("ConcurrentRaceStress", func(t *testing.T) {
+		for iter := 0; iter < 8; iter++ {
+			provider := &stubWorkspaceProvider{openDelay: time.Millisecond}
+			ws := NewLazyWorkspace(provider, WorkspaceOpenRequest{SessionID: "race-sess"})
+			cleaner := ws.(WorkspaceCleaner)
+
+			var wg sync.WaitGroup
+			for i := 0; i < 6; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_, _ = ws.Exec(context.Background(), ExecRequest{Command: "echo hi"})
+				}()
+			}
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = cleaner.Clean(context.Background())
+			}()
+			go func() {
+				defer wg.Done()
+				goruntime.Gosched()
+				_ = ws.Close()
+			}()
+			wg.Wait()
+			_ = ws.Close()
+
+			provider.mu.Lock()
+			for idx, opened := range provider.opened {
+				opened.mu.Lock()
+				closed := opened.closed
+				opened.mu.Unlock()
+				if !closed {
+					provider.mu.Unlock()
+					t.Fatalf("iter %d: leaked opened workspace[%d]", iter, idx)
+				}
+			}
+			provider.mu.Unlock()
+		}
+	})
 }

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,8 +37,8 @@ func TestToolBatch_EmptyCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("executeBatch(nil) err = %v", err)
 	}
-	if len(got.Items) != 0 || got.AllTerminated {
-		t.Fatalf("got = %+v, want empty and AllTerminated=false", got)
+	if len(got.Items) != 0 {
+		t.Fatalf("got.Items = %+v, want empty", got.Items)
 	}
 	if len(events) != 0 {
 		t.Fatalf("events = %d, want 0", len(events))
@@ -107,9 +110,6 @@ func TestToolBatch_ParallelExecutesConcurrentlyAndPreservesOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("executeBatch err = %v", err)
 	}
-	if got.AllTerminated {
-		t.Fatalf("AllTerminated = true, want false")
-	}
 	if len(got.Items) != 2 {
 		t.Fatalf("len(Items) = %d, want 2", len(got.Items))
 	}
@@ -153,8 +153,18 @@ func TestToolBatch_ParallelExecutesConcurrentlyAndPreservesOrder(t *testing.T) {
 func TestToolBatch_MaxParallelLimit(t *testing.T) {
 	t.Parallel()
 
+	calls := []ai.ToolCall{
+		{ID: "c1", Name: "work", Arguments: json.RawMessage(`{}`)},
+		{ID: "c2", Name: "work", Arguments: json.RawMessage(`{}`)},
+		{ID: "c3", Name: "work", Arguments: json.RawMessage(`{}`)},
+		{ID: "c4", Name: "work", Arguments: json.RawMessage(`{}`)},
+		{ID: "c5", Name: "work", Arguments: json.RawMessage(`{}`)},
+	}
+
 	var current atomic.Int32
 	var maxObserved atomic.Int32
+	entered := make(chan string, len(calls))
+	release := make(chan struct{})
 
 	worker := &stubTool{
 		decl: ai.Tool{Name: "work"},
@@ -166,7 +176,13 @@ func TestToolBatch_MaxParallelLimit(t *testing.T) {
 					break
 				}
 			}
-			time.Sleep(20 * time.Millisecond)
+			entered <- call.ID
+			select {
+			case <-release:
+			case <-ctx.Done():
+				current.Add(-1)
+				return ToolResult{}, ctx.Err()
+			}
 			current.Add(-1)
 			return ToolResult{Content: []ai.Content{ai.TextContent{Text: call.ID}}}, nil
 		},
@@ -178,23 +194,67 @@ func TestToolBatch_MaxParallelLimit(t *testing.T) {
 		MaxParallel: 2,
 	})
 
-	calls := []ai.ToolCall{
-		{ID: "c1", Name: "work", Arguments: json.RawMessage(`{}`)},
-		{ID: "c2", Name: "work", Arguments: json.RawMessage(`{}`)},
-		{ID: "c3", Name: "work", Arguments: json.RawMessage(`{}`)},
-		{ID: "c4", Name: "work", Arguments: json.RawMessage(`{}`)},
-		{ID: "c5", Name: "work", Arguments: json.RawMessage(`{}`)},
+	ctx, cancel := context.WithCancel(context.Background())
+	var (
+		got      toolBatchResult
+		batchErr error
+	)
+	batchDone := make(chan struct{})
+	go func() {
+		defer close(batchDone)
+		got, batchErr = exec.executeBatch(ctx, calls)
+	}()
+	defer func() {
+		cancel()
+		<-batchDone
+	}()
+
+	waitEnter := func(step string) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-batchDone:
+			t.Fatalf("executeBatch exited before worker entered (%s)", step)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for worker to enter (%s)", step)
+		}
 	}
 
-	got, err := exec.executeBatch(context.Background(), calls)
-	if err != nil {
-		t.Fatalf("executeBatch err = %v", err)
+	// 先等待前 2 个槽位同时进入，确认并发度真实达到 2 且第 3 个调用被信号量挡住。
+	waitEnter("slot 1")
+	waitEnter("slot 2")
+	if cur := current.Load(); cur != 2 {
+		t.Fatalf("active executions = %d, want 2", cur)
+	}
+	select {
+	case extra := <-entered:
+		t.Fatalf("call %q entered while 2 maxParallel slots were occupied", extra)
+	default:
+	}
+
+	// 逐个放行，确保后续 3 个调用依次顶替槽位进入并维持并发度上限。
+	for i := 2; i < len(calls); i++ {
+		select {
+		case release <- struct{}{}:
+		case <-batchDone:
+			t.Fatalf("executeBatch exited before releasing slot %d", i+1)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out releasing slot %d", i+1)
+		}
+		waitEnter(fmt.Sprintf("slot replacement %d", i+1))
+	}
+	// 放行最后 2 个驻留槽位。
+	close(release)
+
+	<-batchDone
+	if batchErr != nil {
+		t.Fatalf("executeBatch err = %v", batchErr)
 	}
 	if len(got.Items) != len(calls) {
 		t.Fatalf("len(Items) = %d, want %d", len(got.Items), len(calls))
 	}
-	if maxObserved.Load() > 2 {
-		t.Fatalf("max concurrent executions = %d, want <= 2", maxObserved.Load())
+	if maxObserved.Load() != 2 {
+		t.Fatalf("max concurrent executions = %d, want 2", maxObserved.Load())
 	}
 	for i, c := range calls {
 		if got.Items[i].Message.ToolCallID != c.ID {
@@ -215,7 +275,6 @@ func TestToolBatch_SequentialMode(t *testing.T) {
 			if current.Add(1) > 1 {
 				overlap.Store(true)
 			}
-			time.Sleep(15 * time.Millisecond)
 			current.Add(-1)
 			return ToolResult{Content: []ai.Content{ai.TextContent{Text: call.ID}}}, nil
 		},
@@ -277,7 +336,6 @@ func TestToolBatch_SequentialToolDegradesWholeBatch(t *testing.T) {
 				if current.Add(1) > 1 {
 					overlap.Store(true)
 				}
-				time.Sleep(15 * time.Millisecond)
 				current.Add(-1)
 				return ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
 			},
@@ -290,7 +348,6 @@ func TestToolBatch_SequentialToolDegradesWholeBatch(t *testing.T) {
 					if current.Add(1) > 1 {
 						overlap.Store(true)
 					}
-					time.Sleep(15 * time.Millisecond)
 					current.Add(-1)
 					return ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
 				},
@@ -377,66 +434,23 @@ func TestToolBatch_SequentialToolDegradesWholeBatch(t *testing.T) {
 	})
 }
 
-func TestToolBatch_AllTerminatedSemantics(t *testing.T) {
-	t.Parallel()
-
-	termTool := &stubTool{
-		decl: ai.Tool{Name: "term"},
-		exec: func(ctx context.Context, call ToolCall, onUpdate func(PartialResult)) (ToolResult, error) {
-			return ToolResult{Content: []ai.Content{ai.TextContent{Text: "done"}}, Terminate: true}, nil
-		},
-	}
-	contTool := &stubTool{
-		decl: ai.Tool{Name: "cont"},
-		exec: func(ctx context.Context, call ToolCall, onUpdate func(PartialResult)) (ToolResult, error) {
-			return ToolResult{Content: []ai.Content{ai.TextContent{Text: "more"}}, Terminate: false}, nil
-		},
-	}
-
-	for _, mode := range []ToolExecutionMode{ExecParallel, ExecSequential} {
-		mode := mode
-		t.Run(string(mode)+"/all_true", func(t *testing.T) {
-			t.Parallel()
-			exec := newToolExecutor(toolExecutorConfig{Tools: []Tool{termTool, contTool}, Mode: mode})
-			got, err := exec.executeBatch(context.Background(), []ai.ToolCall{
-				{ID: "c1", Name: "term", Arguments: json.RawMessage(`{}`)},
-				{ID: "c2", Name: "term", Arguments: json.RawMessage(`{}`)},
-			})
-			if err != nil {
-				t.Fatalf("err = %v", err)
-			}
-			if !got.AllTerminated {
-				t.Fatalf("AllTerminated = false, want true")
-			}
-		})
-
-		t.Run(string(mode)+"/mixed", func(t *testing.T) {
-			t.Parallel()
-			exec := newToolExecutor(toolExecutorConfig{Tools: []Tool{termTool, contTool}, Mode: mode})
-			got, err := exec.executeBatch(context.Background(), []ai.ToolCall{
-				{ID: "c1", Name: "term", Arguments: json.RawMessage(`{}`)},
-				{ID: "c2", Name: "cont", Arguments: json.RawMessage(`{}`)},
-			})
-			if err != nil {
-				t.Fatalf("err = %v", err)
-			}
-			if got.AllTerminated {
-				t.Fatalf("AllTerminated = true, want false")
-			}
-		})
-	}
-}
-
 func TestToolBatch_ParallelEmitErrorCancelsSiblings(t *testing.T) {
 	t.Parallel()
 
 	emitErr := errors.New("listener closed")
+	siblingStarted := make(chan struct{})
 	siblingCanceled := make(chan struct{})
 	var cancelOnce sync.Once
 
 	emitFailTool := &stubTool{
 		decl: ai.Tool{Name: "emitter"},
 		exec: func(ctx context.Context, call ToolCall, onUpdate func(PartialResult)) (ToolResult, error) {
+			// 等待兄弟工具真正进入执行后再触发 emit 错误，避免 c1 过早失败导致 c2 尚未启动。
+			select {
+			case <-siblingStarted:
+			case <-ctx.Done():
+				return ToolResult{}, ctx.Err()
+			}
 			onUpdate(PartialResult{Content: []ai.Content{ai.TextContent{Text: "trigger"}}})
 			<-ctx.Done()
 			return ToolResult{}, ctx.Err()
@@ -445,6 +459,7 @@ func TestToolBatch_ParallelEmitErrorCancelsSiblings(t *testing.T) {
 	siblingTool := &stubTool{
 		decl: ai.Tool{Name: "sibling"},
 		exec: func(ctx context.Context, call ToolCall, onUpdate func(PartialResult)) (ToolResult, error) {
+			close(siblingStarted)
 			<-ctx.Done()
 			cancelOnce.Do(func() { close(siblingCanceled) })
 			return ToolResult{}, ctx.Err()
@@ -518,5 +533,411 @@ func TestToolBatch_MixedPreparedFailureAndValidTools(t *testing.T) {
 	}
 	if len(endIDs) != 2 || endIDs[0] != "c-missing" || endIDs[1] != "c-ok" {
 		t.Fatalf("endIDs = %v, want [c-missing c-ok]", endIDs)
+	}
+}
+
+func TestToolBatchContinuation(t *testing.T) {
+	for _, mode := range []ToolExecutionMode{ExecSequential, ExecParallel} {
+		for _, allTerminate := range []bool{true, false} {
+			name := fmt.Sprintf("%s/allTerminate=%v", mode, allTerminate)
+			t.Run(name, func(t *testing.T) {
+				first := assistant(ai.StopReasonStop, calls()...)
+				last := assistant(ai.StopReasonToolUse)
+				req := requestFor(t, first, last)
+				req.ToolExecution = mode
+				req.Tools = []Tool{&testTool{name: "test", execute: func(_ context.Context, call ToolCall, update func(PartialResult)) (ToolResult, error) {
+					update(PartialResult{Details: call.ID})
+					return ToolResult{StructuredContent: call.ID, Details: call.ID, Terminate: allTerminate || call.ID == "B"}, nil
+				}}}
+				stream := req.StreamFn
+				requests := 0
+				follow := 0
+				req.StreamFn = func(m *ai.Model, c ai.RequestContext, o ai.StreamOptions) *ai.AssistantMessageEventStream {
+					if requests == 1 {
+						equal(t, follow, 0)
+						equal(t, len(c.Messages), 3)
+						equal(t, c.Messages[0], ai.Message(first))
+						for i, id := range []string{"B", "A"} {
+							tr := c.Messages[i+1].(*ai.ToolResultMessage)
+							equal(t, tr.ToolCallID, id)
+							equal(t, string(tr.Details), fmt.Sprintf("%q", id))
+						}
+					}
+					requests++
+					return stream(m, c, o)
+				}
+				req.PollFollowUp = func() []AgentMessage { follow++; return nil }
+				req.FinishTurn = func(_ context.Context, s TurnSnapshot) (TurnDecision, error) {
+					if s.TurnIndex == 0 {
+						equal(t, len(s.ToolResults), 2)
+						equal(t, s.ToolResults[0].StructuredContent, "B")
+						equal(t, s.ToolResults[1].StructuredContent, "A")
+					}
+					return TurnDecision{}, nil
+				}
+				r, events, err := recordedRun(t, t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if allTerminate {
+					equal(t, requests, 1)
+					equal(t, follow, 1)
+					equal(t, r.FinalAssistant, first)
+				} else {
+					equal(t, requests, 2)
+					equal(t, follow, 1)
+					equal(t, r.FinalAssistant, last)
+				}
+
+				var order []string
+				var endIDs, msgIDs []string
+				for _, event := range events {
+					switch e := event.(type) {
+					case ToolExecutionStart:
+						order = append(order, "start"+e.ToolCallID)
+					case ToolExecutionUpdate:
+						order = append(order, "update"+e.ToolCallID)
+					case ToolExecutionEnd:
+						order = append(order, "end"+e.ToolCallID)
+						endIDs = append(endIDs, e.ToolCallID)
+					case MessageStart:
+						if m, ok := standardMessage(e.Message).(*ai.ToolResultMessage); ok {
+							order = append(order, "msg"+m.ToolCallID)
+							msgIDs = append(msgIDs, m.ToolCallID)
+						}
+					case TurnEnd:
+						if e.TurnIndex == 0 {
+							equal(t, len(e.ToolResults), 2)
+							equal(t, e.ToolResults[0].ToolCallID, "B")
+							equal(t, e.ToolResults[1].ToolCallID, "A")
+						}
+					}
+				}
+				if mode == ExecSequential {
+					equal(t, order, []string{"startB", "updateB", "endB", "startA", "updateA", "endA", "msgB", "msgA"})
+				} else {
+					// 并发模式下不对 Start/Update 的跨工具交错序做脆弱断言，仅校验各工具内部顺序与原序收尾。
+					equal(t, endIDs, []string{"B", "A"})
+					equal(t, msgIDs, []string{"B", "A"})
+					for _, id := range []string{"B", "A"} {
+						sIdx := slices.Index(order, "start"+id)
+						uIdx := slices.Index(order, "update"+id)
+						eIdx := slices.Index(order, "end"+id)
+						mIdx := slices.Index(order, "msg"+id)
+						if sIdx < 0 || uIdx <= sIdx || eIdx <= uIdx || mIdx <= eIdx {
+							t.Fatalf("unexpected event ordering for %s: %v", id, order)
+						}
+					}
+					equal(t, order[len(order)-4:], []string{"endB", "endA", "msgB", "msgA"})
+				}
+			})
+		}
+	}
+}
+
+func TestLengthToolCalls(t *testing.T) {
+	first := assistant(ai.StopReasonLength, calls()...)
+	last := assistant(ai.StopReasonStop)
+	req := requestFor(t, first, last)
+	history := WrapMessage(ai.NewUserText("history"))
+	req.Messages = []AgentMessage{history}
+	req.Tools = []Tool{&testTool{name: "test", execute: func(context.Context, ToolCall, func(PartialResult)) (ToolResult, error) {
+		t.Error("truncated tool executed")
+		return ToolResult{}, nil
+	}}}
+	req.BeforeToolCall = func(context.Context, ToolCall) (ToolCallDecision, error) {
+		t.Fatal("unexpected before")
+		return ToolCallDecision{}, nil
+	}
+	req.AfterToolCall = func(context.Context, ToolCall, ToolResult) (ToolResult, error) {
+		t.Fatal("unexpected after")
+		return ToolResult{}, nil
+	}
+	stream := req.StreamFn
+	req.StreamFn = func(m *ai.Model, c ai.RequestContext, o ai.StreamOptions) *ai.AssistantMessageEventStream {
+		equal(t, c.Messages, []ai.Message{standardMessage(history)})
+		return stream(m, c, o)
+	}
+	req.FinishTurn = func(_ context.Context, s TurnSnapshot) (TurnDecision, error) {
+		if s.TurnIndex == 0 {
+			equal(t, len(s.ToolResults), 2)
+			for _, r := range s.ToolResults {
+				equal(t, r.IsError, true)
+			}
+			return TurnDecision{Action: TurnActionContinue}, nil
+		}
+		return TurnDecision{}, nil
+	}
+	r, evs, err := recordedRun(t, t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, len(r.AddedMessages), 4)
+	var labels []string
+	rawArgs := map[string]json.RawMessage{}
+	for _, c := range first.Content {
+		call := c.(ai.ToolCall)
+		rawArgs[call.ID] = call.Arguments
+	}
+	for _, event := range evs {
+		switch e := event.(type) {
+		case ToolExecutionStart:
+			labels = append(labels, "start"+e.ToolCallID)
+			equal(t, e.Arguments, rawArgs[e.ToolCallID])
+		case ToolExecutionEnd:
+			labels = append(labels, "end"+e.ToolCallID)
+			msg := e.Result.Content[0].(ai.TextContent).Text
+			if !e.Result.IsError || !strings.Contains(msg, "stopReason = length") || !strings.Contains(msg, "未执行") {
+				t.Fatal(e)
+			}
+		case ToolExecutionUpdate:
+			t.Fatal(e)
+		case MessageEnd:
+			if m, ok := standardMessage(e.Message).(*ai.ToolResultMessage); ok {
+				equal(t, m.IsError, true)
+				labels = append(labels, "msg"+m.ToolCallID)
+			}
+		case TurnEnd:
+			if e.TurnIndex == 0 {
+				equal(t, len(e.ToolResults), 2)
+				equal(t, e.ToolResults[0], standardMessage(r.AddedMessages[1]))
+				equal(t, e.ToolResults[1], standardMessage(r.AddedMessages[2]))
+			}
+		}
+	}
+	equal(t, labels, []string{"startB", "endB", "startA", "endA", "msgB", "msgA"})
+}
+
+func TestSequentialToolFailures(t *testing.T) {
+	call := ai.ToolCall{ID: "1", Name: "test", Arguments: json.RawMessage(`{"n":1}`)}
+	req := requestFor(t, assistant(ai.StopReasonStop, call))
+	req.ToolExecution = ExecSequential
+	req.Tools = []Tool{&testTool{
+		name:   "test",
+		params: json.RawMessage(`{"type":"object","required":["n"]}`),
+		execute: func(context.Context, ToolCall, func(PartialResult)) (ToolResult, error) {
+			return ToolResult{}, errors.New("tool execution failed")
+		},
+	}}
+	req.FinishTurn = func(context.Context, TurnSnapshot) (TurnDecision, error) {
+		return TurnDecision{Action: TurnActionEnd}, nil
+	}
+	r, _, err := recordedRun(t, t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := standardMessage(r.AddedMessages[1]).(*ai.ToolResultMessage)
+	equal(t, got.ToolCallID, "1")
+	equal(t, got.IsError, true)
+	if !strings.Contains(extractText(got.Content), "tool execution failed") {
+		t.Fatalf("unexpected tool failure message: %+v", got)
+	}
+}
+
+func TestToolProgressDelivery(t *testing.T) {
+	req := requestFor(t, assistant(ai.StopReasonStop, calls()...))
+	req.ToolExecution = ExecParallel
+
+	var (
+		lateMu  sync.Mutex
+		lateFns = make(map[string]func(PartialResult), 2)
+	)
+	bReady := make(chan struct{})
+	aReady := make(chan struct{})
+
+	req.Tools = []Tool{&testTool{name: "test", execute: func(ctx context.Context, call ToolCall, update func(PartialResult)) (ToolResult, error) {
+		lateMu.Lock()
+		lateFns[call.ID] = update
+		lateMu.Unlock()
+
+		// 让两路并发工具同时处于执行态并并发推送进度，以真实压测 OnEvent 防重入保护。
+		if call.ID == "B" {
+			close(bReady)
+			select {
+			case <-aReady:
+			case <-ctx.Done():
+				return ToolResult{}, ctx.Err()
+			}
+		} else {
+			close(aReady)
+			select {
+			case <-bReady:
+			case <-ctx.Done():
+				return ToolResult{}, ctx.Err()
+			}
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			update(PartialResult{Details: "during-" + call.ID})
+		}()
+		<-done
+		return ToolResult{Terminate: true}, nil
+	}}}
+
+	var (
+		activeOnEvent atomic.Int32
+		reentrant     atomic.Bool
+		updates       []string
+	)
+	req.OnEvent = func(_ context.Context, e AgentEvent) error {
+		if activeOnEvent.Add(1) > 1 {
+			reentrant.Store(true)
+		}
+		defer activeOnEvent.Add(-1)
+
+		switch ev := e.(type) {
+		case ToolExecutionUpdate:
+			updates = append(updates, ev.Partial.Details.(string))
+		case ToolExecutionEnd:
+			lateMu.Lock()
+			late := lateFns[ev.ToolCallID]
+			lateMu.Unlock()
+			late(PartialResult{Details: "after-" + ev.ToolCallID})
+		}
+		return nil
+	}
+
+	_, _, err := recordedRun(t, t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reentrant.Load() {
+		t.Fatal("OnEvent was called concurrently")
+	}
+	slices.Sort(updates)
+	equal(t, updates, []string{"during-A", "during-B"})
+}
+
+func TestParallelBatchApprovalNoBarrier(t *testing.T) {
+	callA := ai.ToolCall{ID: "A", Name: "test", Arguments: json.RawMessage(`{}`)}
+	callB := ai.ToolCall{ID: "B", Name: "test", Arguments: json.RawMessage(`{}`)}
+	first := assistant(ai.StopReasonStop, callA, callB)
+	req := requestFor(t, first)
+	req.ToolExecution = ExecParallel
+	req.MaxParallel = 1
+
+	var mu sync.Mutex
+	var timeline []string
+	record := func(item string) {
+		mu.Lock()
+		defer mu.Unlock()
+		timeline = append(timeline, item)
+	}
+
+	bExecuted := make(chan struct{})
+	releaseA := make(chan struct{})
+	aStarted := make(chan struct{})
+
+	req.Tools = []Tool{&testTool{name: "test", execute: func(_ context.Context, call ToolCall, _ func(PartialResult)) (ToolResult, error) {
+		if call.ID == "B" {
+			close(bExecuted)
+		}
+		return ToolResult{StructuredContent: call.ID, Terminate: true}, nil
+	}}}
+
+	req.BeforeToolCall = func(ctx context.Context, call ToolCall) (ToolCallDecision, error) {
+		if call.ID == "A" {
+			record("approval_required:" + call.ID)
+			close(aStarted)
+			select {
+			case <-releaseA:
+			case <-ctx.Done():
+				return ToolCallDecision{}, ctx.Err()
+			}
+		}
+		return ToolCallDecision{}, nil
+	}
+
+	req.OnEvent = func(_ context.Context, e AgentEvent) error {
+		switch ev := e.(type) {
+		case ToolExecutionStart:
+			record("tool_start:" + ev.ToolCallID)
+		case ToolExecutionEnd:
+			record("tool_end:" + ev.ToolCallID)
+		}
+		return nil
+	}
+
+	done := make(chan error, 1)
+	var res RunResult
+	go func() {
+		var err error
+		res, _, err = recordedRun(t, t.Context(), req)
+		done <- err
+	}()
+
+	<-aStarted
+	<-bExecuted
+
+	mu.Lock()
+	snapshot := slices.Clone(timeline)
+	mu.Unlock()
+	if slices.Contains(snapshot, "tool_start:A") {
+		t.Fatalf("tool_start:A emitted before approval released: %v", snapshot)
+	}
+
+	close(releaseA)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	idxApprovalA := slices.Index(timeline, "approval_required:A")
+	idxStartA := slices.Index(timeline, "tool_start:A")
+	if idxApprovalA < 0 || idxStartA < 0 || idxApprovalA >= idxStartA {
+		t.Fatalf("expected approval_required:A before tool_start:A, got %v", timeline)
+	}
+
+	msgA := standardMessage(res.AddedMessages[1]).(*ai.ToolResultMessage)
+	msgB := standardMessage(res.AddedMessages[2]).(*ai.ToolResultMessage)
+	equal(t, msgA.ToolCallID, "A")
+	equal(t, msgB.ToolCallID, "B")
+}
+
+func TestParallelBatchApprovalRejectedNoStartEvent(t *testing.T) {
+	for _, mode := range []ToolExecutionMode{ExecParallel, ExecSequential} {
+		t.Run(string(mode), func(t *testing.T) {
+			callA := ai.ToolCall{ID: "A", Name: "test", Arguments: json.RawMessage(`{}`)}
+			callB := ai.ToolCall{ID: "B", Name: "test", Arguments: json.RawMessage(`{}`)}
+			first := assistant(ai.StopReasonStop, callA, callB)
+			req := requestFor(t, first)
+			req.ToolExecution = mode
+
+			req.Tools = []Tool{&testTool{name: "test", execute: func(_ context.Context, call ToolCall, _ func(PartialResult)) (ToolResult, error) {
+				if call.ID == "A" {
+					t.Fatal("blocked tool A must not execute")
+				}
+				return ToolResult{StructuredContent: call.ID, Terminate: true}, nil
+			}}}
+
+			req.BeforeToolCall = func(_ context.Context, call ToolCall) (ToolCallDecision, error) {
+				if call.ID == "A" {
+					return ToolCallDecision{Block: true, Reason: "rejected by user", Terminate: true}, nil
+				}
+				return ToolCallDecision{}, nil
+			}
+
+			var startIDs, endIDs []string
+			req.OnEvent = func(_ context.Context, e AgentEvent) error {
+				switch ev := e.(type) {
+				case ToolExecutionStart:
+					startIDs = append(startIDs, ev.ToolCallID)
+				case ToolExecutionEnd:
+					endIDs = append(endIDs, ev.ToolCallID)
+				}
+				return nil
+			}
+
+			res, _, err := recordedRun(t, t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			equal(t, startIDs, []string{"B"})
+			equal(t, endIDs, []string{"B"})
+			msgA := standardMessage(res.AddedMessages[1]).(*ai.ToolResultMessage)
+			equal(t, msgA.ToolCallID, "A")
+			equal(t, msgA.IsError, true)
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func TestLifecycle_ValidTransitions(t *testing.T) {
@@ -233,90 +234,102 @@ func TestLifecycle_EnqueueVsSettleRace(t *testing.T) {
 }
 
 func TestLifecycle_BeginCloseAndWaitForIdle(t *testing.T) {
-	ctx := t.Context()
-	l := newLifecycle()
-	q := &inputQueue{}
-	r, err := l.TryStartRun(ctx, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, _ = l.EnqueueAtomically(ctx, q, false, Input{Text: "pending"})
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		l := newLifecycle()
+		q := &inputQueue{}
+		r, err := l.TryStartRun(ctx, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _ = l.EnqueueAtomically(ctx, q, false, Input{Text: "pending"})
 
-	var waitErr error
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		waitErr = l.WaitForIdle(ctx)
-	}()
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- l.WaitForIdle(ctx)
+		}()
+		// 等待 WaitForIdle 稳定阻塞在 <-r.done 上，消除与 BeginClose 之间的调度竞态。
+		synctest.Wait()
 
-	var closedCallback bool
-	wait, already, done := l.BeginClose(q.Clear, func() { closedCallback = true })
-	if already || wait != r.done || !closedCallback || !r.clearedQueue {
-		t.Fatalf("unexpected BeginClose state: already=%v closedCallback=%v cleared=%v", already, closedCallback, r.clearedQueue)
-	}
+		var closedCallback bool
+		wait, already, done := l.BeginClose(q.Clear, func() { closedCallback = true })
+		if already || wait != r.done || !closedCallback || !r.clearedQueue {
+			t.Fatalf("unexpected BeginClose state: already=%v closedCallback=%v cleared=%v", already, closedCallback, r.clearedQueue)
+		}
 
-	wantErr := &RunError{Kind: RunErrorAborted}
-	l.MarkFinishing(r, wantErr)
-	l.FinishRun(r, wantErr, nil)
-	l.CompleteClose(nil)
-	<-done
-	wg.Wait()
+		wantErr := &RunError{Kind: RunErrorAborted}
+		l.MarkFinishing(r, wantErr)
+		l.FinishRun(r, wantErr, nil)
+		l.CompleteClose(nil)
+		<-done
 
-	if !errors.Is(waitErr, ErrClosed) && (waitErr == nil || waitErr.(*RunError).Kind != RunErrorAborted) {
-		t.Fatalf("WaitForIdle = %v, want ErrClosed or RunErrorAborted", waitErr)
-	}
+		waitErr := <-waitErrCh
+		var runErr *RunError
+		if !errors.As(waitErr, &runErr) || runErr.Kind != RunErrorAborted {
+			t.Fatalf("WaitForIdle = %v, want RunErrorAborted", waitErr)
+		}
+	})
 }
 
 func TestSuspensionGate_SuspendWaitResumeAndCancel(t *testing.T) {
-	ctx := t.Context()
-	l := newLifecycle()
-	gate := newSuspensionGate(l)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		l := newLifecycle()
+		gate := newSuspensionGate(l)
 
-	r, err := l.TryStartRun(ctx, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+		r, err := l.TryStartRun(ctx, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	if err := gate.Suspend("approval-1"); err != nil {
-		t.Fatalf("Suspend: %v", err)
-	}
-	if l.Phase() != phaseSuspended {
-		t.Fatalf("phase = %v, want suspended", l.Phase())
-	}
+		if err := gate.Suspend("approval-1"); err != nil {
+			t.Fatalf("Suspend: %v", err)
+		}
+		if l.Phase() != phaseSuspended {
+			t.Fatalf("phase = %v, want suspended", l.Phase())
+		}
 
-	ready1 := make(chan struct{})
-	waitErrCh := make(chan error, 1)
-	go func() {
-		close(ready1)
-		waitErrCh <- gate.Wait(ctx, "approval-1")
-	}()
-	<-ready1
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- gate.Wait(ctx, "approval-1")
+		}()
+		// 确保 Wait 协程已真正阻塞在等待通道上再恢复。
+		synctest.Wait()
+		select {
+		case err := <-waitErrCh:
+			t.Fatalf("Wait returned early before Resume: %v", err)
+		default:
+		}
 
-	if err := gate.Resume("approval-1"); err != nil {
-		t.Fatalf("Resume: %v", err)
-	}
-	if err := <-waitErrCh; err != nil {
-		t.Fatalf("Wait after Resume: %v", err)
-	}
-	if l.Phase() != phaseRunning {
-		t.Fatalf("phase = %v, want running", l.Phase())
-	}
+		if err := gate.Resume("approval-1"); err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+		if err := <-waitErrCh; err != nil {
+			t.Fatalf("Wait after Resume: %v", err)
+		}
+		if l.Phase() != phaseRunning {
+			t.Fatalf("phase = %v, want running", l.Phase())
+		}
 
-	// 二次挂起后通过 CancelAll 唤醒等待者（模拟 Abort/Close 场景）。
-	if err := gate.Suspend("approval-2"); err != nil {
-		t.Fatalf("Suspend 2: %v", err)
-	}
-	ready2 := make(chan struct{})
-	waitErrCh2 := make(chan error, 1)
-	go func() {
-		close(ready2)
-		waitErrCh2 <- gate.Wait(context.Background(), "approval-2")
-	}()
-	<-ready2
-	gate.CancelAll()
-	if err := <-waitErrCh2; err != nil {
-		t.Fatalf("Wait after CancelAll: %v", err)
-	}
-	l.FinishRun(r, nil, nil)
+		// 二次挂起后通过 CancelAll 唤醒等待者（模拟 Abort/Close 场景）。
+		if err := gate.Suspend("approval-2"); err != nil {
+			t.Fatalf("Suspend 2: %v", err)
+		}
+		waitErrCh2 := make(chan error, 1)
+		go func() {
+			waitErrCh2 <- gate.Wait(context.Background(), "approval-2")
+		}()
+		synctest.Wait()
+		select {
+		case err := <-waitErrCh2:
+			t.Fatalf("Wait returned early before CancelAll: %v", err)
+		default:
+		}
+
+		gate.CancelAll()
+		if err := <-waitErrCh2; err != nil {
+			t.Fatalf("Wait after CancelAll: %v", err)
+		}
+		l.FinishRun(r, nil, nil)
+	})
 }

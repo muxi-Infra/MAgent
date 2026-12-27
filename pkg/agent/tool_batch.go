@@ -37,16 +37,6 @@ type batchConfig struct {
 	Emit           func(AgentEvent) error
 }
 
-// runToolBatch 保留原有签名，兼容包内测试与旧调用。
-func runToolBatch(ctx context.Context, tools []Tool, calls []ai.ToolCall, mode ToolExecutionMode,
-	before func(context.Context, ToolCall) (ToolCallDecision, error),
-	after func(context.Context, ToolCall, ToolResult) (ToolResult, error),
-	emit func(AgentEvent) error) ([]toolOutcome, error) {
-	return runToolBatchConfig(ctx, calls, batchConfig{
-		Tools: tools, Mode: mode, BeforeToolCall: before, AfterToolCall: after, Emit: emit,
-	})
-}
-
 // runToolBatchConfig 按执行模式调度批内工具调用，并在收尾阶段按原序派发 ToolResultMessage 生命周期事件。
 func runToolBatchConfig(ctx context.Context, calls []ai.ToolCall, cfg batchConfig) ([]toolOutcome, error) {
 	exec := newToolExecutor(toolExecutorConfig(cfg))

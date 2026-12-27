@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/session/store/mysql"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/storetest"
 )
+
+var testSessionSeq atomic.Int64
 
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
@@ -74,7 +77,7 @@ func newTestSession(t *testing.T, ctx context.Context, prefix string) (*sql.DB, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid := fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	sid := fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), testSessionSeq.Add(1))
 	s, err := f.Create(ctx, store.SessionHeader{
 		Version:   store.CurrentVersion,
 		ID:        sid,
@@ -83,6 +86,12 @@ func newTestSession(t *testing.T, ctx context.Context, prefix string) (*sql.DB, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = db.ExecContext(cleanCtx, `DELETE FROM entries WHERE session_id = ?`, sid)
+		_, _ = db.ExecContext(cleanCtx, `DELETE FROM sessions WHERE id = ?`, sid)
+	})
 	return db, f, sid, s
 }
 

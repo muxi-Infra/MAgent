@@ -4,6 +4,7 @@ package arch_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -367,7 +368,38 @@ func TestSessionIntegration_ApproverDeny(t *testing.T) {
 	}
 }
 
-// TestSessionIntegration_AbortAndContinue 验证在模型输出过程中调用 Abort 中断后，会话可正常结算并继续后续对话。
+// integrationBlockingTool 在执行期阻塞等待 ctx 取消，用于确定性触发并验证 Session.Abort。
+type integrationBlockingTool struct {
+	started     chan struct{}
+	startedOnce sync.Once
+}
+
+func newIntegrationBlockingTool() *integrationBlockingTool {
+	return &integrationBlockingTool{
+		started: make(chan struct{}),
+	}
+}
+
+func (b *integrationBlockingTool) Declaration() ai.Tool {
+	return ai.Tool{
+		Name:        "long_query",
+		Description: "执行耗时外部查询，会等待后台结果返回",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"topic":{"type":"string","description":"查询主题"}},"required":["topic"]}`),
+	}
+}
+
+func (b *integrationBlockingTool) Execute(ctx context.Context, _ agent.ToolCall, _ func(agent.PartialResult)) (agent.ToolResult, error) {
+	b.startedOnce.Do(func() {
+		close(b.started)
+	})
+	<-ctx.Done()
+	return agent.ToolResult{
+		Content: []ai.Content{ai.TextContent{Text: "查询已中止"}},
+		IsError: true,
+	}, ctx.Err()
+}
+
+// TestSessionIntegration_AbortAndContinue 验证在运行过程中调用 Abort 中断后，会话可正常结算并继续后续对话。
 func TestSessionIntegration_AbortAndContinue(t *testing.T) {
 	for _, tc := range integrationCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,29 +417,54 @@ func TestSessionIntegration_AbortAndContinue(t *testing.T) {
 				t.Fatalf("jsonl.Create 失败: %v", err)
 			}
 
-			s := openIntegrationSession(t, ctx, tc, st, "你是一个简洁的助手。", nil)
+			blockingTool := newIntegrationBlockingTool()
+			s := openIntegrationSession(t, ctx, tc, st, "当用户要求执行耗时查询时必须调用 long_query 工具；不需要查询时直接简洁回复。", func(o *session.Options) {
+				o.Tools = []session.Tool{blockingTool}
+			})
 
-			var abortOnce sync.Once
-			abortDone := make(chan error, 1)
+			settledCh := make(chan struct{}, 1)
 			rec1 := &sessionRecorder{}
 			unsub1 := rec1.subscribe(t, s, func(ev session.Event) {
-				if ev.Type() == session.EventMessageUpdate {
-					abortOnce.Do(func() {
-						go func() {
-							abortDone <- s.Abort(ctx)
-						}()
-					})
+				if ev.Type() == session.EventAgentSettled {
+					select {
+					case settledCh <- struct{}{}:
+					default:
+					}
 				}
 			})
 
-			if _, err := s.Prompt(ctx, session.Input{Text: "请从1数到100，每个数字占一行，不要省略。"}); err != nil {
+			if _, err := s.Prompt(ctx, session.Input{Text: "请调用 long_query 工具执行耗时查询，主题是“量子计算发展史”。"}); err != nil {
 				unsub1()
 				t.Fatalf("第一轮 Prompt 失败: %v", err)
 			}
-			if err := <-abortDone; err != nil {
+
+			// 等待工具真正进入阻塞执行阶段，确保 Abort 100% 落在运行窗口内而非晚于结算。
+			select {
+			case <-blockingTool.started:
+			case <-settledCh:
+				_, reply, _, _, sErr := rec1.snapshot()
 				unsub1()
-				t.Fatalf("Abort 失败: %v", err)
+				t.Fatalf("模型未调用 long_query 即已结算: reply=%q err=%v", reply, sErr)
+			case <-ctx.Done():
+				unsub1()
+				t.Fatalf("等待 long_query 工具启动超时: %v", ctx.Err())
 			}
+
+			abortDone := make(chan error, 1)
+			go func() {
+				abortDone <- s.Abort(ctx)
+			}()
+			select {
+			case err := <-abortDone:
+				if err != nil {
+					unsub1()
+					t.Fatalf("Abort 失败: %v", err)
+				}
+			case <-ctx.Done():
+				unsub1()
+				t.Fatalf("等待 Abort 返回超时: %v", ctx.Err())
+			}
+
 			waitErr := s.WaitForIdle(ctx)
 			unsub1()
 
@@ -425,7 +482,7 @@ func TestSessionIntegration_AbortAndContinue(t *testing.T) {
 			unsub2 := rec2.subscribe(t, s, nil)
 			defer unsub2()
 
-			if _, err := s.Prompt(ctx, session.Input{Text: "只回复：已恢复"}); err != nil {
+			if _, err := s.Prompt(ctx, session.Input{Text: "不要调用任何工具，只回复：已恢复"}); err != nil {
 				t.Fatalf("中断后继续 Prompt 失败: %v", err)
 			}
 			if err := s.WaitForIdle(ctx); err != nil {

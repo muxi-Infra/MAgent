@@ -213,29 +213,3 @@ func TestWriteDomainError(t *testing.T) {
 		t.Fatalf("WriteDomainError(nil) status=%d, want 204", rec.Code)
 	}
 }
-
-func TestRegisteredRouteGroupsHitAuthStubs(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	h := NewHandler(Dependencies{
-		Control:    &stubControl{},
-		Sessions:   &stubSessions{},
-		AdminToken: "admin-secret",
-	})
-	for _, tc := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodPost, "/admin/v1/apps"},
-		{http.MethodGet, "/v1/configs"},
-		{http.MethodGet, "/v1/agents"},
-		{http.MethodPost, "/v1/sessions"},
-		{http.MethodPost, "/v1/runs"},
-	} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("%s %s status=%d, want 501 stub", tc.method, tc.path, rec.Code)
-		}
-	}
-}

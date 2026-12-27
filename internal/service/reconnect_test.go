@@ -21,29 +21,63 @@ func TestReconnectCursorHit410EvictionAndUncommittedFirstTurn(t *testing.T) {
 		e.cfg.Limits.RunEventBufferSize = 4
 	})
 
+	startEmit := make(chan struct{})
+	deltaAck := make(chan StreamFrame, 32)
 	phase1Ready := make(chan struct{})
 	phase2Go := make(chan struct{})
 	phase2Ready := make(chan struct{})
 	finishGo := make(chan struct{})
+	testDone := make(chan struct{})
+	defer close(testDone)
 
 	env.provider.handlers = []func(context.Context, int, *ai.Model, ai.RequestContext, *ai.AssistantMessageEventSink){
-		func(_ context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
+		func(sctx context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
+			waitSignal := func(ch <-chan struct{}) bool {
+				select {
+				case <-ch:
+					return true
+				case <-sctx.Done():
+					return false
+				case <-testDone:
+					return false
+				}
+			}
+			// 每发送一个增量后等待观测订阅者确认广播器真正产出独立帧，避免依赖 30Hz 窗口的脆弱 sleep。
+			sendDeltaAndWait := func(delta string) bool {
+				_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: delta})
+				select {
+				case <-deltaAck:
+					return true
+				case <-sctx.Done():
+					return false
+				case <-testDone:
+					return false
+				}
+			}
+
+			if !waitSignal(startEmit) {
+				return
+			}
 			_ = sink.Send(ai.StreamStartEvent{Partial: &ai.AssistantMessage{Provider: model.Provider, Model: model.ID}})
 			_ = sink.Send(ai.TextStartEvent{Index: 0})
-			_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "你"})
-			time.Sleep(40 * time.Millisecond)
-			_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "好"})
+			if !sendDeltaAndWait("你") || !sendDeltaAndWait("好") {
+				return
+			}
 			close(phase1Ready)
 
-			<-phase2Go
+			if !waitSignal(phase2Go) {
+				return
+			}
 			for _, tok := range []string{"A", "B", "C", "D", "E", "F"} {
-				// 错开 pkg/session 30Hz updateCoalescer 合并窗口，产生独立增量帧以触发环形缓冲淘汰。
-				time.Sleep(40 * time.Millisecond)
-				_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: tok})
+				if !sendDeltaAndWait(tok) {
+					return
+				}
 			}
 			close(phase2Ready)
 
-			<-finishGo
+			if !waitSignal(finishGo) {
+				return
+			}
 			_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "!"})
 			_ = sink.Send(ai.TextEndEvent{Index: 0, Content: "你好ABCDEF!"})
 			sink.Done(&ai.AssistantMessage{
@@ -70,13 +104,37 @@ func TestReconnectCursorHit410EvictionAndUncommittedFirstTurn(t *testing.T) {
 	}
 	defer slowSub.Close()
 
+	// 挂载独立观测订阅者实时消费所有事件，确认每个 delta 已真正通过 runBroadcaster 发布。
+	obsSub, err := env.svc.SubscribeEvents(ctx, "app1", "u1", slowSub.SessionID, slowSub.RunID, 0)
+	if err != nil {
+		t.Fatalf("observer SubscribeEvents failed: %v", err)
+	}
+	var obsWG sync.WaitGroup
+	obsWG.Add(1)
+	go func() {
+		defer obsWG.Done()
+		for f := range obsSub.Events {
+			if f.Event == "message_delta" {
+				select {
+				case deltaAck <- f:
+				case <-testDone:
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		obsSub.Close()
+		obsWG.Wait()
+	}()
+
+	close(startEmit)
 	<-phase1Ready
 
-	// 等待广播器异步消化完前 2 帧 delta。
-	waitUntil(t, 2*time.Second, func() bool {
-		snap, err := env.svc.GetSessionSnapshot(ctx, "app1", "u1", slowSub.SessionID)
-		return err == nil && snap.LastEventID >= 2 && strings.Contains(string(snap.StreamingMessage), "你好")
-	})
+	snap1, err := env.svc.GetSessionSnapshot(ctx, "app1", "u1", slowSub.SessionID)
+	if err != nil || snap1.LastEventID < 2 || !strings.Contains(string(snap1.StreamingMessage), "你好") {
+		t.Fatalf("unexpected phase1 snapshot: snap=%+v err=%v", snap1, err)
+	}
 
 	// 1. 首轮未落盘期间：ListMessages 必须合并内存首轮用户消息，并附带 active_run_id 与 after_event_id。
 	page, err := env.svc.ListMessages(ctx, "app1", "u1", slowSub.SessionID, "", 50)
@@ -116,10 +174,11 @@ func TestReconnectCursorHit410EvictionAndUncommittedFirstTurn(t *testing.T) {
 	// 4. 触发环形缓冲溢出（容量 4，再发 6 帧），验证慢客户端被主动踢断且旧游标返回 410。
 	close(phase2Go)
 	<-phase2Ready
-	waitUntil(t, 2*time.Second, func() bool {
-		snap, err := env.svc.GetSessionSnapshot(ctx, "app1", "u1", slowSub.SessionID)
-		return err == nil && snap.LastEventID >= 8 && strings.Contains(string(snap.StreamingMessage), "你好ABCDEF")
-	})
+
+	snap2, err := env.svc.GetSessionSnapshot(ctx, "app1", "u1", slowSub.SessionID)
+	if err != nil || snap2.LastEventID < 8 || !strings.Contains(string(snap2.StreamingMessage), "你好ABCDEF") {
+		t.Fatalf("unexpected phase2 snapshot: snap=%+v err=%v", snap2, err)
+	}
 
 	// 排空 slowSub 缓冲区内残留帧后，通道应当已被关闭且最后一条不是 run_settled。
 	var slowFrames []StreamFrame

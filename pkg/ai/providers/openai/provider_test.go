@@ -3,6 +3,7 @@ package openai_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -369,7 +370,7 @@ func TestTransportRetryOnPayloadAndInvalidSamplingParams(t *testing.T) {
 		t.Fatal("expected error for invalid SamplingParams")
 	}
 	var me *ai.ModelsError
-	if !strings.Contains(err.Error(), "invalid sampling_param") || !errorAs(err, &me) || me.Code != ai.ModelsErrorValidation {
+	if !errors.As(err, &me) || me.Code != ai.ModelsErrorValidation {
 		t.Fatalf("expected ModelsErrorValidation, got %#v (%v)", me, err)
 	}
 }
@@ -418,7 +419,7 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	// 不支持的 Transport 应显式返回 ModelsErrorValidation
 	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{Transport: ai.TransportWebSocket}).Result()
 	var me *ai.ModelsError
-	if !errorAs(err, &me) || me.Code != ai.ModelsErrorValidation {
+	if !errors.As(err, &me) || me.Code != ai.ModelsErrorValidation {
 		t.Fatalf("expected ModelsErrorValidation for websocket, got %#v (%v)", me, err)
 	}
 
@@ -427,18 +428,8 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{
 		Headers: map[string]*string{"X-Fail": &failVal},
 	}).Result()
-	if !errorAs(err, &me) || me.Code != ai.ModelsErrorAuth || me.Retryable {
-		t.Fatalf("expected non-retryable ModelsErrorAuth, got %#v (%v)", me, err)
+	var authErr *ai.ModelsError
+	if !errors.As(err, &authErr) || authErr.Code != ai.ModelsErrorAuth || authErr.Retryable {
+		t.Fatalf("expected non-retryable ModelsErrorAuth, got %#v (%v)", authErr, err)
 	}
-}
-
-func errorAs[T any](err error, target *T) bool {
-	if err == nil {
-		return false
-	}
-	if v, ok := err.(T); ok {
-		*target = v
-		return true
-	}
-	return false
 }

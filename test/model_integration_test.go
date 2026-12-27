@@ -19,7 +19,12 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/openai"
 )
 
-var loadEnvOnce sync.Once
+var (
+	loadEnvOnce sync.Once
+	dotEnvCache map[string]string
+	dotEnvPath  string
+	dotEnvErr   error
+)
 
 type providerCase struct {
 	name     string
@@ -264,8 +269,8 @@ func firstToolCall(msg *ai.AssistantMessage) (ai.ToolCall, bool) {
 	return ai.ToolCall{}, false
 }
 
-// loadDotEnv 从当前目录或上级目录（如仓库根目录）加载 .env 文件；
-// 仅填充进程中尚未设置的环境变量，确保命令行显式传入的值优先级最高。
+// loadDotEnv 从当前目录到仓库根目录（go.mod 所在目录）加载 .env 文件；
+// 仅读盘解析一次并缓存为只读 map，随后通过 t.Setenv 仅填充当前进程未设置的环境变量，避免全局污染。
 func loadDotEnv(t *testing.T) {
 	t.Helper()
 	loadEnvOnce.Do(func() {
@@ -273,13 +278,15 @@ func loadDotEnv(t *testing.T) {
 		if envPath == "" {
 			return
 		}
+		dotEnvPath = envPath
 		f, err := os.Open(envPath)
 		if err != nil {
-			t.Logf("打开 %s 失败，忽略: %v", envPath, err)
+			dotEnvErr = err
 			return
 		}
 		defer f.Close()
 
+		parsed := make(map[string]string)
 		scanner := bufio.NewScanner(f)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
@@ -295,15 +302,21 @@ func loadDotEnv(t *testing.T) {
 			if key == "" {
 				continue
 			}
-			val = parseDotEnvValue(val)
-			if _, exists := os.LookupEnv(key); !exists {
-				_ = os.Setenv(key, val)
-			}
+			parsed[key] = parseDotEnvValue(val)
 		}
 		if err := scanner.Err(); err != nil {
-			t.Logf("读取 %s 出错: %v", envPath, err)
+			dotEnvErr = err
 		}
+		dotEnvCache = parsed
 	})
+	if dotEnvErr != nil {
+		t.Logf("读取 %s 失败，忽略: %v", dotEnvPath, dotEnvErr)
+	}
+	for k, v := range dotEnvCache {
+		if _, exists := os.LookupEnv(k); !exists {
+			t.Setenv(k, v)
+		}
+	}
 }
 
 func findDotEnv() string {
@@ -315,6 +328,10 @@ func findDotEnv() string {
 		candidate := filepath.Join(dir, ".env")
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate
+		}
+		// 遇到仓库根目录（go.mod）即停止向上扫描，防止越界读取宿主机上层目录的 .env。
+		if info, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && !info.IsDir() {
+			return ""
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

@@ -300,6 +300,57 @@ func TestToolPipeline_PrepareAndSchemaValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("prepare_arguments_panic", func(t *testing.T) {
+		beforeCalled := false
+		execCalled := false
+		tool := &preparerTool{
+			stubTool: stubTool{
+				decl: ai.Tool{Name: "edit", Parameters: json.RawMessage(`{"type":"object"}`)},
+				exec: func(_ context.Context, _ ToolCall, _ func(PartialResult)) (ToolResult, error) {
+					execCalled = true
+					return ToolResult{}, nil
+				},
+			},
+			prepare: func(_ json.RawMessage) (json.RawMessage, error) {
+				panic("prepare arguments panic")
+			},
+		}
+		var events []AgentEvent
+		exec := newToolExecutor(toolExecutorConfig{
+			Tools: []Tool{tool},
+			BeforeToolCall: func(_ context.Context, _ ToolCall) (ToolCallDecision, error) {
+				beforeCalled = true
+				return ToolCallDecision{}, nil
+			},
+			Emit: func(ev AgentEvent) error {
+				events = append(events, ev)
+				return nil
+			},
+		})
+		res, msg, err := exec.executeSingle(context.Background(), ai.ToolCall{
+			ID:        "tc_prep_panic",
+			Name:      "edit",
+			Arguments: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("PrepareArguments panic 应按工具失败编码，不应返回 Go error: %v", err)
+		}
+		if !res.IsError || msg == nil || !msg.IsError || beforeCalled || execCalled {
+			t.Fatalf("期望失败且跳过后续阶段: res=%+v msg=%+v before=%v exec=%v", res, msg, beforeCalled, execCalled)
+		}
+		if !strings.Contains(extractText(res.Content), "prepare arguments panic") {
+			t.Fatalf("错误信息应包含 PrepareArguments panic 原因: %q", extractText(res.Content))
+		}
+		if len(events) != 2 {
+			t.Fatalf("期望成对 Start/End 事件，实际 %d 个: %#v", len(events), events)
+		}
+		startEv, okStart := events[0].(ToolExecutionStart)
+		endEv, okEnd := events[1].(ToolExecutionEnd)
+		if !okStart || !okEnd || startEv.ToolCallID != "tc_prep_panic" || endEv.ToolCallID != "tc_prep_panic" || !endEv.Result.IsError {
+			t.Fatalf("事件配对不符: %#v", events)
+		}
+	})
+
 	t.Run("schema_validation_failed", func(t *testing.T) {
 		beforeCalled := false
 		execCalled := false
@@ -418,6 +469,51 @@ func TestToolPipeline_BeforeToolCallBlockAndError(t *testing.T) {
 		}
 		if !strings.Contains(extractText(res.Content), "approver timeout") {
 			t.Fatalf("应透传 BeforeToolCall 错误文本，实际: %q", extractText(res.Content))
+		}
+	})
+
+	t.Run("before_hook_panic", func(t *testing.T) {
+		execCalled := false
+		afterCalled := false
+		tool := &stubTool{
+			decl: ai.Tool{Name: "bash", Parameters: json.RawMessage(`{"type":"object"}`)},
+			exec: func(_ context.Context, _ ToolCall, _ func(PartialResult)) (ToolResult, error) {
+				execCalled = true
+				return ToolResult{}, nil
+			},
+		}
+		var events []AgentEvent
+		exec := newToolExecutor(toolExecutorConfig{
+			Tools: []Tool{tool},
+			BeforeToolCall: func(_ context.Context, _ ToolCall) (ToolCallDecision, error) {
+				panic("before hook panic")
+			},
+			AfterToolCall: func(_ context.Context, _ ToolCall, r ToolResult) (ToolResult, error) {
+				afterCalled = true
+				return r, nil
+			},
+			Emit: func(ev AgentEvent) error {
+				events = append(events, ev)
+				return nil
+			},
+		})
+
+		res, msg, err := exec.executeSingle(context.Background(), ai.ToolCall{
+			ID:        "tc_bpanic",
+			Name:      "bash",
+			Arguments: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("BeforeToolCall panic 应按工具失败编码，不应返回 Go error: %v", err)
+		}
+		if !res.IsError || msg == nil || !msg.IsError || execCalled || afterCalled {
+			t.Fatalf("状态不符: res=%+v msg=%+v exec=%v after=%v", res, msg, execCalled, afterCalled)
+		}
+		if !strings.Contains(extractText(res.Content), "before hook panic") {
+			t.Fatalf("应透传 BeforeToolCall panic 原因，实际: %q", extractText(res.Content))
+		}
+		if len(events) != 0 {
+			t.Fatalf("BeforeToolCall 拦截/panic 时不应发出工具生命周期事件，实际: %#v", events)
 		}
 	})
 }
@@ -606,33 +702,91 @@ func TestToolPipeline_DetailsMarshalErrorAndPanic(t *testing.T) {
 func TestToolPipeline_AfterToolCallError(t *testing.T) {
 	t.Parallel()
 
-	tool := &stubTool{
-		decl: ai.Tool{Name: "ok_tool", Parameters: json.RawMessage(`{"type":"object"}`)},
-		exec: func(_ context.Context, _ ToolCall, _ func(PartialResult)) (ToolResult, error) {
-			return ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
-		},
-	}
-	exec := newToolExecutor(toolExecutorConfig{
-		Tools: []Tool{tool},
-		AfterToolCall: func(_ context.Context, _ ToolCall, _ ToolResult) (ToolResult, error) {
-			return ToolResult{}, errors.New("post-process rejected output")
-		},
+	t.Run("after_hook_error", func(t *testing.T) {
+		tool := &stubTool{
+			decl: ai.Tool{Name: "ok_tool", Parameters: json.RawMessage(`{"type":"object"}`)},
+			exec: func(_ context.Context, _ ToolCall, _ func(PartialResult)) (ToolResult, error) {
+				return ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
+			},
+		}
+		var events []AgentEvent
+		exec := newToolExecutor(toolExecutorConfig{
+			Tools: []Tool{tool},
+			AfterToolCall: func(_ context.Context, _ ToolCall, _ ToolResult) (ToolResult, error) {
+				return ToolResult{}, errors.New("post-process rejected output")
+			},
+			Emit: func(ev AgentEvent) error {
+				events = append(events, ev)
+				return nil
+			},
+		})
+
+		res, msg, err := exec.executeSingle(context.Background(), ai.ToolCall{
+			ID:        "tc_aerr",
+			Name:      "ok_tool",
+			Arguments: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("AfterToolCall error 应按工具失败编码，不应返回 Go error: %v", err)
+		}
+		if !res.IsError || msg == nil || !msg.IsError {
+			t.Fatalf("期望 IsError=true，实际 res=%+v msg=%+v", res, msg)
+		}
+		if !strings.Contains(extractText(res.Content), "post-process rejected output") {
+			t.Fatalf("应透传 AfterToolCall 错误文本，实际: %q", extractText(res.Content))
+		}
+		if len(events) != 2 {
+			t.Fatalf("期望成对 Start/End 事件，实际 %d 个: %#v", len(events), events)
+		}
+		startEv, okStart := events[0].(ToolExecutionStart)
+		endEv, okEnd := events[1].(ToolExecutionEnd)
+		if !okStart || !okEnd || startEv.ToolCallID != "tc_aerr" || endEv.ToolCallID != "tc_aerr" || !endEv.Result.IsError {
+			t.Fatalf("事件配对不符: %#v", events)
+		}
 	})
 
-	res, msg, err := exec.executeSingle(context.Background(), ai.ToolCall{
-		ID:        "tc_aerr",
-		Name:      "ok_tool",
-		Arguments: json.RawMessage(`{}`),
+	t.Run("after_hook_panic", func(t *testing.T) {
+		tool := &stubTool{
+			decl: ai.Tool{Name: "ok_tool", Parameters: json.RawMessage(`{"type":"object"}`)},
+			exec: func(_ context.Context, _ ToolCall, _ func(PartialResult)) (ToolResult, error) {
+				return ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
+			},
+		}
+		var events []AgentEvent
+		exec := newToolExecutor(toolExecutorConfig{
+			Tools: []Tool{tool},
+			AfterToolCall: func(_ context.Context, _ ToolCall, _ ToolResult) (ToolResult, error) {
+				panic("after hook panic")
+			},
+			Emit: func(ev AgentEvent) error {
+				events = append(events, ev)
+				return nil
+			},
+		})
+
+		res, msg, err := exec.executeSingle(context.Background(), ai.ToolCall{
+			ID:        "tc_apanic",
+			Name:      "ok_tool",
+			Arguments: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("AfterToolCall panic 应按工具失败编码，不应返回 Go error: %v", err)
+		}
+		if !res.IsError || msg == nil || !msg.IsError {
+			t.Fatalf("期望 IsError=true，实际 res=%+v msg=%+v", res, msg)
+		}
+		if !strings.Contains(extractText(res.Content), "after hook panic") {
+			t.Fatalf("应透传 AfterToolCall panic 原因，实际: %q", extractText(res.Content))
+		}
+		if len(events) != 2 {
+			t.Fatalf("期望成对 Start/End 事件，实际 %d 个: %#v", len(events), events)
+		}
+		startEv, okStart := events[0].(ToolExecutionStart)
+		endEv, okEnd := events[1].(ToolExecutionEnd)
+		if !okStart || !okEnd || startEv.ToolCallID != "tc_apanic" || endEv.ToolCallID != "tc_apanic" || !endEv.Result.IsError {
+			t.Fatalf("事件配对不符: %#v", events)
+		}
 	})
-	if err != nil {
-		t.Fatalf("AfterToolCall error 应按工具失败编码，不应返回 Go error: %v", err)
-	}
-	if !res.IsError || !msg.IsError {
-		t.Fatalf("期望 IsError=true，实际 res=%+v msg=%+v", res, msg)
-	}
-	if !strings.Contains(extractText(res.Content), "post-process rejected output") {
-		t.Fatalf("应透传 AfterToolCall 错误文本，实际: %q", extractText(res.Content))
-	}
 }
 
 func TestToolPipeline_EmitError(t *testing.T) {

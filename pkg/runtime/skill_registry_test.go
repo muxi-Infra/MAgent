@@ -60,26 +60,62 @@ func TestMemorySkillRegistry(t *testing.T) {
 	}
 }
 
-// trackingFS 包装 fs.FS 以统计完整文件读取次数，验证 List 阶段不会提前读取全文。
+// trackingFS 包装 fs.FS 以统计 Open/Read 与 ReadFile 的真实读取字节数，验证 List 阶段不会提前读取大段正文。
 type trackingFS struct {
-	inner     fs.FS
-	readCalls atomic.Int32
+	inner         fs.FS
+	readFileCalls atomic.Int32
+	bytesRead     atomic.Int64
+}
+
+type trackingFile struct {
+	fs.File
+	bytesRead *atomic.Int64
+}
+
+func (f *trackingFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	if n > 0 {
+		f.bytesRead.Add(int64(n))
+	}
+	return n, err
+}
+
+type trackingReadDirFile struct {
+	*trackingFile
+	rdf fs.ReadDirFile
+}
+
+func (f *trackingReadDirFile) ReadDir(n int) ([]fs.DirEntry, error) {
+	return f.rdf.ReadDir(n)
 }
 
 func (t *trackingFS) Open(name string) (fs.File, error) {
-	return t.inner.Open(name)
+	f, err := t.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	tf := &trackingFile{File: f, bytesRead: &t.bytesRead}
+	if rdf, ok := f.(fs.ReadDirFile); ok {
+		return &trackingReadDirFile{trackingFile: tf, rdf: rdf}, nil
+	}
+	return tf, nil
 }
 
 func (t *trackingFS) ReadFile(name string) ([]byte, error) {
-	t.readCalls.Add(1)
-	return fs.ReadFile(t.inner, name)
+	t.readFileCalls.Add(1)
+	data, err := fs.ReadFile(t.inner, name)
+	if len(data) > 0 {
+		t.bytesRead.Add(int64(len(data)))
+	}
+	return data, err
 }
 
 func TestFSSkillRegistry_MapFSAndLazyLoad(t *testing.T) {
 	ctx := context.Background()
+	largeBody := "# Code Review\nCheck SOLID principles.\n" + strings.Repeat("x", 32*1024)
 	mapFS := fstest.MapFS{
 		"skills/code-review/SKILL.md": {
-			Data: []byte("---\nname: code-review\ndescription: Review code changes\n---\n\n# Code Review\nCheck SOLID principles.\n"),
+			Data: []byte("---\nname: code-review\ndescription: Review code changes\n---\n\n" + largeBody + "\n"),
 		},
 		"skills/code-review/references/guide.md": {
 			Data: []byte("helper doc that must not be indexed as a skill"),
@@ -102,9 +138,13 @@ func TestFSSkillRegistry_MapFSAndLazyLoad(t *testing.T) {
 	if len(metas) != 3 {
 		t.Fatalf("expected 3 skills, got %d: %+v", len(metas), metas)
 	}
-	// List 不应触发 fs.ReadFile 全文加载
-	if calls := tfs.readCalls.Load(); calls != 0 {
+	// List 仅流式读取 frontmatter，不应触发 ReadFile 且总读取字节数远小于 32KB 正文。
+	if calls := tfs.readFileCalls.Load(); calls != 0 {
 		t.Fatalf("expected 0 full ReadFile calls during List, got %d", calls)
+	}
+	listBytes := tfs.bytesRead.Load()
+	if listBytes == 0 || listBytes >= int64(len(largeBody))/2 {
+		t.Fatalf("List read %d bytes, expected partial frontmatter read much smaller than %d-byte body", listBytes, len(largeBody))
 	}
 
 	// 按字典序验证索引（code-review/SKILL.md, quick.md, tdd/SKILL.md）
@@ -118,16 +158,20 @@ func TestFSSkillRegistry_MapFSAndLazyLoad(t *testing.T) {
 		t.Fatalf("unexpected metas[2]: %+v", metas[2])
 	}
 
-	// Get 按需加载正文
+	// Get 按需加载完整正文
 	skill, err := reg.Get(ctx, "code-review")
 	if err != nil {
 		t.Fatalf("Get(code-review) failed: %v", err)
 	}
-	if tfs.readCalls.Load() != 1 {
-		t.Fatalf("expected 1 ReadFile call on Get, got %d", tfs.readCalls.Load())
+	if tfs.readFileCalls.Load() != 1 {
+		t.Fatalf("expected 1 ReadFile call on Get, got %d", tfs.readFileCalls.Load())
 	}
-	if skill.Content != "# Code Review\nCheck SOLID principles." {
-		t.Fatalf("unexpected skill content: %q", skill.Content)
+	getBytes := tfs.bytesRead.Load() - listBytes
+	if getBytes < int64(len(largeBody)) {
+		t.Fatalf("Get read %d bytes, expected at least full body size %d", getBytes, len(largeBody))
+	}
+	if skill.Content != largeBody {
+		t.Fatalf("unexpected skill content length: got %d, want %d", len(skill.Content), len(largeBody))
 	}
 
 	if _, err := reg.Get(ctx, "nonexistent"); !errors.Is(err, ErrUnknownSkill) {

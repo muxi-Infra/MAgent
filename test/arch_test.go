@@ -210,9 +210,35 @@ func listPackages(t *testing.T, pattern string) []goPackage {
 	return pkgs
 }
 
-// matchPrefix 按完整包路径段匹配，避免把 pkg/ai 误匹配成 pkg/ai_extra。
+// matchPrefix 按完整包路径段匹配，兼容末尾带或不带 "/" 的前缀，避免把 pkg/ai 误匹配成 pkg/ai_extra。
 func matchPrefix(path, prefix string) bool {
+	prefix = strings.TrimSuffix(prefix, "/")
+	if prefix == "" {
+		return false
+	}
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func TestMatchPrefix(t *testing.T) {
+	cases := []struct {
+		path   string
+		prefix string
+		want   bool
+	}{
+		{path: "github.com/muxi-Infra/MAgent/pkg/ai", prefix: modulePrefix, want: true},
+		{path: "github.com/muxi-Infra/MAgent/pkg/ai/providers/openai", prefix: modulePrefix + "ai", want: true},
+		{path: "github.com/muxi-Infra/MAgent/pkg/ai_extra", prefix: modulePrefix + "ai", want: false},
+		{path: "github.com/muxi-Infra/MAgent/cmd/magent", prefix: cmdPrefix, want: true},
+		{path: "github.com/muxi-Infra/MAgent/internal/service", prefix: internalPrefix + "service", want: true},
+		{path: "github.com/muxi-Infra/MAgent/internal/service_extra", prefix: internalPrefix + "service", want: false},
+		{path: "github.com/muxi-Infra/MAgent/pkg/ai", prefix: "", want: false},
+		{path: "github.com/muxi-Infra/MAgent/pkg/ai", prefix: "/", want: false},
+	}
+	for _, tc := range cases {
+		if got := matchPrefix(tc.path, tc.prefix); got != tc.want {
+			t.Errorf("matchPrefix(%q, %q) = %v, want %v", tc.path, tc.prefix, got, tc.want)
+		}
+	}
 }
 
 // TestNoScatteredEntryTypeSwitches 禁止在白名单之外的业务文件中散落对 store.*Entry 的类型 switch。

@@ -30,13 +30,23 @@ func TestBroadcasterTrimSpaceToolArgsNoDuplicateDelta(t *testing.T) {
 		},
 	}
 
+	releaseEnd := make(chan struct{})
+	testDone := make(chan struct{})
+	defer close(testDone)
+
 	env.provider.handlers = []func(context.Context, int, *ai.Model, ai.RequestContext, *ai.AssistantMessageEventSink){
-		// 模拟真实 Provider：流式参数含首尾空白/换行，ToolCallEndEvent 时经过 strings.TrimSpace。
-		func(_ context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
+		// 模拟真实 Provider：流式参数含首尾空白/换行，等待测试侧确认已收到含空白首帧后再发送经 TrimSpace 的 ToolCallEndEvent。
+		func(sctx context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
 			_ = sink.Send(ai.StreamStartEvent{Partial: &ai.AssistantMessage{Provider: model.Provider, Model: model.ID}})
 			_ = sink.Send(ai.ToolCallStartEvent{Index: 0, ID: "c1", Name: "query"})
 			_ = sink.Send(ai.ToolCallDeltaEvent{Index: 0, Delta: " {\"id\":\"1\"}\n"})
-			time.Sleep(40 * time.Millisecond)
+			select {
+			case <-releaseEnd:
+			case <-sctx.Done():
+				return
+			case <-testDone:
+				return
+			}
 			_ = sink.Send(ai.ToolCallEndEvent{
 				Index: 0,
 				ToolCall: ai.ToolCall{
@@ -75,7 +85,41 @@ func TestBroadcasterTrimSpaceToolArgsNoDuplicateDelta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartRun failed: %v", err)
 	}
-	frames := collectStream(t, stream, 5*time.Second)
+	defer stream.Close()
+
+	// 先确认读到含前导空白的首帧 tool_call message_delta，再放行 ToolCallEndEvent，100% 命中 TrimSpace 差分分支。
+	var (
+		frames             []StreamFrame
+		sawWhitespaceDelta bool
+		released           bool
+	)
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+readLoop:
+	for {
+		select {
+		case f, ok := <-stream.Events:
+			if !ok {
+				break readLoop
+			}
+			frames = append(frames, f)
+			if !released && f.Event == "message_delta" {
+				var d MessageDeltaEvent
+				if err := json.Unmarshal(f.Data, &d); err == nil && d.ContentType == "tool_call" && d.ToolCall != nil {
+					if strings.HasPrefix(d.ToolCall.ArgumentsDelta, " ") {
+						sawWhitespaceDelta = true
+						released = true
+						close(releaseEnd)
+					}
+				}
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for stream frames (released=%v, count=%d)", released, len(frames))
+		}
+	}
+	if !sawWhitespaceDelta {
+		t.Fatal("expected to observe initial tool_call message_delta with leading whitespace before ToolCallEndEvent")
+	}
 
 	var combined strings.Builder
 	for _, f := range frames {
@@ -224,17 +268,35 @@ func TestSnapshotAtomicityNoDuplicateOnReconnect(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
 
-	// 发射 25 个带延迟的增量字，同时并发高频抓取 GetSessionSnapshot，
+	const (
+		prefixChars = 4
+		totalChars  = 12
+	)
+	releaseRest := make(chan struct{})
+	testDone := make(chan struct{})
+	defer close(testDone)
+
+	// 发射 12 个增量字：先发前 4 个字后等待测试侧完成中段快照抓取与续流订阅，再放行剩余 8 个字，
 	// 断言快照中的 streaming_message 绝不会领先于同一次返回的 last_event_id（防止 410 重连后拼出重字）。
 	env.provider.handlers = []func(context.Context, int, *ai.Model, ai.RequestContext, *ai.AssistantMessageEventSink){
-		func(_ context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
+		func(sctx context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
 			_ = sink.Send(ai.StreamStartEvent{Partial: &ai.AssistantMessage{Provider: model.Provider, Model: model.ID}})
 			_ = sink.Send(ai.TextStartEvent{Index: 0})
 			var acc strings.Builder
-			for i := 0; i < 12; i++ {
+			for i := 0; i < prefixChars; i++ {
 				_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "字"})
 				acc.WriteString("字")
-				time.Sleep(35 * time.Millisecond)
+			}
+			select {
+			case <-releaseRest:
+			case <-sctx.Done():
+				return
+			case <-testDone:
+				return
+			}
+			for i := prefixChars; i < totalChars; i++ {
+				_ = sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "字"})
+				acc.WriteString("字")
 			}
 			_ = sink.Send(ai.TextEndEvent{Index: 0, Content: acc.String()})
 			sink.Done(&ai.AssistantMessage{
@@ -242,7 +304,7 @@ func TestSnapshotAtomicityNoDuplicateOnReconnect(t *testing.T) {
 				Model:      model.ID,
 				Content:    []ai.Content{ai.TextContent{Text: acc.String()}},
 				StopReason: ai.StopReasonStop,
-				Usage:      ai.Usage{Input: 10, Output: 12, Total: 22},
+				Usage:      ai.Usage{Input: 10, Output: totalChars, Total: 10 + totalChars},
 			})
 		},
 	}
@@ -259,8 +321,8 @@ func TestSnapshotAtomicityNoDuplicateOnReconnect(t *testing.T) {
 		t.Fatalf("StartRun failed: %v", err)
 	}
 
-	// 并发高频拉取快照并在拿到首个非空 streaming_message 时立刻从 snap.LastEventID 续流，
-	// 验证 "快照已有前缀 + 续流收到的后续 delta" 严格等于最终 12 个字，绝不重复、绝不漏字。
+	// 等待快照抓到中段非空 streaming_message（至少 3 个字）并完成从 snap.LastEventID 续流，
+	// 再放行剩余增量字，验证 "快照已有前缀 + 续流收到的后续 delta" 严格等于最终 12 个字，绝不重复、绝不漏字。
 	var recovered *RunStream
 	var snapPrefix string
 	deadline := time.Now().Add(3 * time.Second)
@@ -290,6 +352,7 @@ func TestSnapshotAtomicityNoDuplicateOnReconnect(t *testing.T) {
 	if recovered == nil {
 		t.Fatal("failed to capture mid-stream snapshot and resubscribe")
 	}
+	close(releaseRest)
 	recFrames := collectStream(t, recovered, 5*time.Second)
 	collectStream(t, stream, 5*time.Second)
 
@@ -304,10 +367,10 @@ func TestSnapshotAtomicityNoDuplicateOnReconnect(t *testing.T) {
 		}
 	}
 	reconstructed := snapPrefix + tail.String()
-	want := strings.Repeat("字", 12)
+	want := strings.Repeat("字", totalChars)
 	if reconstructed != want {
-		t.Fatalf("snapshot(%q) + tail(%q) = %q, want %q (len %d vs 12)",
-			snapPrefix, tail.String(), reconstructed, want, len([]rune(reconstructed)))
+		t.Fatalf("snapshot(%q) + tail(%q) = %q, want %q (len %d vs %d)",
+			snapPrefix, tail.String(), reconstructed, want, len([]rune(reconstructed)), totalChars)
 	}
 }
 

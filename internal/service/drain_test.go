@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -137,18 +136,53 @@ func TestDrainGracefulShutdown(t *testing.T) {
 	})
 	<-stuckTurn1Entered
 
-	// 并发收集三条流结果。
-	var wg sync.WaitGroup
-	var appSettled, fastSettled, stuckSettled RunSettledEvent
-	wg.Add(3)
-	go func() { defer wg.Done(); appSettled = decodeSettled(t, collectStream(t, appStream, 5*time.Second)) }()
-	go func() { defer wg.Done(); fastSettled = decodeSettled(t, collectStream(t, fastStream, 5*time.Second)) }()
-	go func() { defer wg.Done(); stuckSettled = decodeSettled(t, collectStream(t, stuckStream, 5*time.Second)) }()
+	// 并发收集三条流帧，主协程按三阶段显式推进并校验每阶段边界。
+	type streamCapture struct {
+		frames []StreamFrame
+		err    error
+	}
+	captureAsync := func(stream *RunStream) <-chan streamCapture {
+		ch := make(chan streamCapture, 1)
+		go func() {
+			defer stream.Close()
+			var frames []StreamFrame
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case f, ok := <-stream.Events:
+					if !ok {
+						ch <- streamCapture{frames: frames}
+						return
+					}
+					frames = append(frames, f)
+				case <-timer.C:
+					ch <- streamCapture{frames: frames, err: errors.New("stream timed out")}
+					return
+				}
+			}
+		}()
+		return ch
+	}
+	awaitSettled := func(name string, ch <-chan streamCapture) RunSettledEvent {
+		t.Helper()
+		select {
+		case res := <-ch:
+			if res.err != nil {
+				t.Fatalf("%s collect failed: %v", name, res.err)
+			}
+			return decodeSettled(t, res.frames)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not settle in time", name)
+			return RunSettledEvent{}
+		}
+	}
 
-	// 在 Drain 宽限窗口内（50ms）放行 fast-run，使其自然收尾。
-	time.AfterFunc(50*time.Millisecond, func() { close(fastRelease) })
+	appCh := captureAsync(appStream)
+	fastCh := captureAsync(fastStream)
+	stuckCh := captureAsync(stuckStream)
 
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	drainCtx, cancelDrain := context.WithCancel(ctx)
 	defer cancelDrain()
 
 	drainDone := make(chan error, 1)
@@ -164,20 +198,32 @@ func TestDrainGracefulShutdown(t *testing.T) {
 		t.Fatalf("StartRun during drain err=%v, want ErrServiceDraining", err)
 	}
 
-	if err := <-drainDone; err != nil {
-		t.Fatalf("Drain returned unexpected error: %v", err)
-	}
-	wg.Wait()
-
-	// 验证三类 Run 的终态与清理结果：
+	// 阶段 1：在未取消 drainCtx 且未放行 fast-run 之前，approval-run 必须已被立即中止。
+	appSettled := awaitSettled("approval-run", appCh)
 	if appSettled.Status != "aborted" {
 		t.Fatalf("approval-run status = %q, want aborted", appSettled.Status)
 	}
+
+	// 阶段 2：在宽限期内放行 fast-run，使其自然以 settled 收尾。
+	close(fastRelease)
+	fastSettled := awaitSettled("fast-run", fastCh)
 	if fastSettled.Status != "settled" {
 		t.Fatalf("fast-run status = %q, want settled (grace window completion)", fastSettled.Status)
 	}
+
+	// 阶段 3：显式结束宽限期，触发强停仍在途的 stuck-sandbox-run 并等待 Drain 清洁返回。
+	cancelDrain()
+	stuckSettled := awaitSettled("stuck-sandbox-run", stuckCh)
 	if stuckSettled.Status != "aborted" {
 		t.Fatalf("stuck-sandbox-run status = %q, want aborted", stuckSettled.Status)
+	}
+	select {
+	case err := <-drainDone:
+		if err != nil {
+			t.Fatalf("Drain returned unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Drain did not return after cancelDrain")
 	}
 
 	// 验证审批审计记录为 aborted、沙箱工作区已清场关闭、platform_runs 全部终态落账。

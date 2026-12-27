@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -142,10 +143,18 @@ func TestPruneContext_LayeredOrderAndProtection(t *testing.T) {
 		t.Fatalf("旧工具调用参数应被截断，实际: %s", string(tc.Arguments))
 	}
 
-	// 3. 确定性一致性：重复投影结果完全相同，且裁剪阈值恒低于摘要阈值。
-	prunedAgain, _ := pruneContext(msgs, model, 100, &tightPolicy)
+	// 3. 确定性一致性：重复投影结果与统计完全相同，且裁剪阈值恒低于摘要阈值。
+	prunedAgain, statsAgain := pruneContext(msgs, model, 100, &tightPolicy)
+	if statsAgain != stats2 {
+		t.Fatalf("重复投影统计不一致: got %+v, want %+v", statsAgain, stats2)
+	}
 	if len(prunedAgain) != len(pruned2) {
-		t.Fatalf("重复投影长度不一致")
+		t.Fatalf("重复投影长度不一致: got %d, want %d", len(prunedAgain), len(pruned2))
+	}
+	for i := range pruned2 {
+		if !reflect.DeepEqual(prunedAgain[i], pruned2[i]) {
+			t.Fatalf("重复投影第 %d 条消息不一致:\ngot:  %#v\nwant: %#v", i, prunedAgain[i], pruned2[i])
+		}
 	}
 	if th := computePruneThreshold(1000, 200, &ContextPolicy{PruneTriggerTokens: 950}); th >= 800 {
 		t.Fatalf("裁剪阈值 %d 必须严格低于摘要阈值 800", th)

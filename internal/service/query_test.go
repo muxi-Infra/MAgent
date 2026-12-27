@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,14 @@ func TestGetSessionSnapshotAndListMessagesIdle(t *testing.T) {
 	if !page1.HasMore || page1.ActiveRunID != "" || page1.AfterEventID != nil || len(page1.Messages) != 2 {
 		t.Fatalf("unexpected page1: %+v", page1)
 	}
+	// 空闲态 ListMessages 序列化时必须省略 after_event_id 与 active_run_id。
+	rawIdlePage, err := json.Marshal(page1)
+	if err != nil {
+		t.Fatalf("marshal idle MessagePage failed: %v", err)
+	}
+	if strings.Contains(string(rawIdlePage), `"after_event_id"`) || strings.Contains(string(rawIdlePage), `"active_run_id"`) {
+		t.Fatalf("idle MessagePage must omit after_event_id and active_run_id, got %s", rawIdlePage)
+	}
 	if page1.Messages[0].EntryID != "e2" || page1.Messages[1].EntryID != "e3" {
 		t.Fatalf("page1 order = [%s, %s], want [e2, e3]", page1.Messages[0].EntryID, page1.Messages[1].EntryID)
 	}
@@ -119,5 +128,79 @@ func TestGetSessionSnapshotAndListMessagesIdle(t *testing.T) {
 	}
 	if degradedSnap.Provider != "openai" || degradedSnap.Model != "m1" || len(degradedSnap.Tools) != 0 || degradedSnap.LeafID != "e3" {
 		t.Fatalf("unexpected degraded snapshot: %+v", degradedSnap)
+	}
+}
+
+func TestListMessagesActiveZeroEventAfterEventIDJSON(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	rt := env.mountRuntime("app1", []runtime.AgentProfile{
+		{Name: "assistant", Provider: "openai", Model: "m1"},
+	})
+
+	view, err := env.svc.CreateSession(ctx, "app1", "u1", "assistant", "零事件游标测试")
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+
+	// 1. 空闲态通过真实 ListMessages 返回值校验：序列化省略 after_event_id。
+	idlePage, err := env.svc.ListMessages(ctx, "app1", "u1", view.SessionID, "", 50)
+	if err != nil {
+		t.Fatalf("idle ListMessages failed: %v", err)
+	}
+	rawIdle, err := json.Marshal(idlePage)
+	if err != nil {
+		t.Fatalf("marshal idle page failed: %v", err)
+	}
+	if strings.Contains(string(rawIdle), `"after_event_id"`) {
+		t.Fatalf("expected idle ListMessages JSON to omit after_event_id, got %s", rawIdle)
+	}
+
+	// 2. 活跃 Run 零事件态（broadcaster 尚未发出任何帧，LastEventID == 0）：
+	// 通过真实 ListMessages 返回值校验序列化保留 "after_event_id":0。
+	st, err := env.store.ForRun(false).Open(ctx, view.SessionID)
+	if err != nil {
+		t.Fatalf("open session store failed: %v", err)
+	}
+	sess, err := rt.OpenSession(ctx, st, "assistant")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	broadcaster := newRunBroadcaster(view.SessionID, "run_zero_event", 16, env.svc.newID)
+	run := &activeRun{
+		runID:          "run_zero_event",
+		sessionID:      view.SessionID,
+		appID:          "app1",
+		userID:         "u1",
+		agentID:        "assistant",
+		sess:           sess,
+		broadcaster:    broadcaster,
+		settledBarrier: make(chan struct{}),
+	}
+	env.svc.mu.Lock()
+	env.svc.activeRuns[view.SessionID] = run
+	env.svc.mu.Unlock()
+	defer func() {
+		env.svc.mu.Lock()
+		delete(env.svc.activeRuns, view.SessionID)
+		env.svc.mu.Unlock()
+		broadcaster.Drain()
+		_ = sess.Close(context.Background())
+	}()
+
+	activePage, err := env.svc.ListMessages(ctx, "app1", "u1", view.SessionID, "", 50)
+	if err != nil {
+		t.Fatalf("active zero-event ListMessages failed: %v", err)
+	}
+	if activePage.ActiveRunID != "run_zero_event" || activePage.AfterEventID == nil || *activePage.AfterEventID != 0 {
+		t.Fatalf("unexpected active zero-event page: %+v", activePage)
+	}
+	rawActive, err := json.Marshal(activePage)
+	if err != nil {
+		t.Fatalf("marshal active page failed: %v", err)
+	}
+	if !strings.Contains(string(rawActive), `"after_event_id":0`) {
+		t.Fatalf("expected active zero-event ListMessages JSON to preserve after_event_id:0, got %s", rawActive)
 	}
 }

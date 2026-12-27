@@ -49,31 +49,65 @@ func TestCompileAndValidate_BasicAndDefs(t *testing.T) {
 
 func TestCompile_RejectsExternalRefAndInvalidSchema(t *testing.T) {
 	tests := []struct {
-		name      string
-		rawSchema string
+		name       string
+		rawSchema  string
+		wantErr    error
+		wantSubstr string
 	}{
 		{
 			name:      "empty schema",
 			rawSchema: "   ",
+			wantErr:   schema.ErrEmptySchema,
 		},
 		{
-			name:      "invalid json",
-			rawSchema: `{"type":`,
+			name:       "invalid json",
+			rawSchema:  `{"type":`,
+			wantSubstr: "invalid schema json",
 		},
 		{
-			name:      "http ref",
-			rawSchema: `{"$ref": "https://example.com/common.json"}`,
+			name:       "http ref",
+			rawSchema:  `{"$ref": "https://example.com/common.json"}`,
+			wantSubstr: "external $ref loading is disabled",
 		},
 		{
-			name:      "file ref",
-			rawSchema: `{"$ref": "file:///etc/passwd"}`,
+			name:       "file ref",
+			rawSchema:  `{"$ref": "file:///etc/passwd"}`,
+			wantSubstr: "external $ref loading is disabled",
+		},
+		{
+			name: "relative external ref without $id",
+			rawSchema: `{
+				"type": "object",
+				"properties": {
+					"item": { "$ref": "common.json#/$defs/Item" }
+				}
+			}`,
+			wantSubstr: "external $ref loading is disabled",
+		},
+		{
+			name: "relative external ref with $id",
+			rawSchema: `{
+				"$id": "https://example.com/schemas/root.json",
+				"type": "object",
+				"properties": {
+					"item": { "$ref": "common.json#/$defs/Item" }
+				}
+			}`,
+			wantSubstr: "external $ref loading is disabled",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := schema.Compile(json.RawMessage(tc.rawSchema)); err == nil {
+			_, err := schema.Compile(json.RawMessage(tc.rawSchema))
+			if err == nil {
 				t.Fatalf("expected Compile error for %s, got nil", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Compile error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("Compile error = %q, want substring %q", err.Error(), tc.wantSubstr)
 			}
 		})
 	}
@@ -310,21 +344,6 @@ func TestCompileAndValidate_MCPCompatSchemas(t *testing.T) {
 			"filters": [{"field": "status", "op": "regex"}]
 		}`)); err == nil {
 			t.Fatal("expected invalid enum inside nested $ref to fail")
-		}
-	})
-
-	t.Run("rejects relative external $ref without filesystem access", func(t *testing.T) {
-		_, err := schema.Compile(json.RawMessage(`{
-			"type": "object",
-			"properties": {
-				"item": { "$ref": "common.json#/$defs/Item" }
-			}
-		}`))
-		if err == nil {
-			t.Fatal("expected external relative $ref to fail, got nil")
-		}
-		if !strings.Contains(err.Error(), "compile failed") {
-			t.Fatalf("unexpected error message: %v", err)
 		}
 	})
 }

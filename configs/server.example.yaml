@@ -26,11 +26,16 @@ nacos:
   skillTTL: 5m
 
 oss:
+  # 支持 S3 兼容协议；七牛云 Kodo 示例：endpoint 填 https://s3.cn-east-1.qiniucs.com，region 填对应区域如 cn-east-1。
   endpoint: "${OSS_ENDPOINT}"
   bucket: "${OSS_BUCKET}"
+  region: "${OSS_REGION}"
   accessKeyId: "${OSS_ACCESS_KEY_ID}"
   accessKeySecret: "${OSS_ACCESS_KEY_SECRET}"
   prefix: "offload"
+  # 七牛云 Kodo 与本地 MinIO 须为 true；阿里云 OSS 公网请显式设为 false。
+  forcePathStyle: true
+  timeout: 30s
 
 shellBerth:
   baseUrl: "${SHELLBERTH_BASE_URL}"

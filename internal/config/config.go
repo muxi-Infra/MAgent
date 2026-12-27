@@ -36,6 +36,8 @@ const (
 	defaultUserMaxSandboxRuns     = 1
 	defaultSkillTTL               = 5 * time.Minute
 	defaultModelsFile             = "configs/models.yaml"
+	defaultOSSRegion              = "us-east-1"
+	defaultOSSTimeout             = 30 * time.Second
 	defaultShellBerthTimeout      = 30 * time.Second
 	defaultSandboxIdleAccountDays = 30
 )
@@ -68,13 +70,32 @@ type NacosConfig struct {
 	SkillTTL   time.Duration `yaml:"skillTTL"`
 }
 
-// OSSConfig 描述对象存储 OffloadStore 连接配置。
+// OSSConfig 描述对象存储 OffloadStore 连接配置（支持 S3 兼容协议，如七牛云 Kodo、MinIO、阿里云 OSS、AWS S3）。
 type OSSConfig struct {
-	Endpoint        string `yaml:"endpoint"`
-	Bucket          string `yaml:"bucket"`
-	AccessKeyID     string `yaml:"accessKeyId" json:"-"`
-	AccessKeySecret string `yaml:"accessKeySecret" json:"-"`
-	Prefix          string `yaml:"prefix"`
+	Endpoint        string        `yaml:"endpoint"`
+	Bucket          string        `yaml:"bucket"`
+	Region          string        `yaml:"region"`
+	AccessKeyID     string        `yaml:"accessKeyId" json:"-"`
+	AccessKeySecret string        `yaml:"accessKeySecret" json:"-"`
+	Prefix          string        `yaml:"prefix"`
+	ForcePathStyle  *bool         `yaml:"forcePathStyle"`
+	Timeout         time.Duration `yaml:"timeout"`
+}
+
+// UsePathStyle 返回是否启用 Path-Style 寻址（未显式配置时默认 true，适配七牛云 Kodo 与本地 MinIO）。
+func (c OSSConfig) UsePathStyle() bool {
+	if c.ForcePathStyle == nil {
+		return true
+	}
+	return *c.ForcePathStyle
+}
+
+// EffectiveRegion 返回最终用于 SigV4 签名的 Region（未配置或环境变量展开为空时回退默认 us-east-1）。
+func (c OSSConfig) EffectiveRegion() string {
+	if strings.TrimSpace(c.Region) == "" {
+		return defaultOSSRegion
+	}
+	return c.Region
 }
 
 // ShellBerthConfig 描述云端沙箱网关接入配置。
@@ -144,6 +165,12 @@ func (c *Config) ApplyDefaults() {
 	if c.Nacos.SkillTTL <= 0 {
 		c.Nacos.SkillTTL = defaultSkillTTL
 	}
+	if strings.TrimSpace(c.OSS.Region) == "" {
+		c.OSS.Region = defaultOSSRegion
+	}
+	if c.OSS.Timeout <= 0 {
+		c.OSS.Timeout = defaultOSSTimeout
+	}
 	if c.ShellBerth.Timeout <= 0 {
 		c.ShellBerth.Timeout = defaultShellBerthTimeout
 	}
@@ -199,11 +226,17 @@ func (c *Config) Validate() error {
 	if err := c.Server.validateKeyVersions(); err != nil {
 		return err
 	}
-	if c.ShellBerth.Timeout <= 0 || c.ShellBerth.IdleAccountDays <= 0 || c.Nacos.SkillTTL <= 0 {
-		return fmt.Errorf("config: shellBerth.timeout, shellBerth.idleAccountDays and nacos.skillTTL must be positive")
+	if c.ShellBerth.Timeout <= 0 || c.ShellBerth.IdleAccountDays <= 0 || c.Nacos.SkillTTL <= 0 || c.OSS.Timeout <= 0 {
+		return fmt.Errorf("config: oss.timeout, shellBerth.timeout, shellBerth.idleAccountDays and nacos.skillTTL must be positive")
 	}
 	if c.ShellBerth.BaseURL != "" && !validHTTPURL(c.ShellBerth.BaseURL) {
 		return fmt.Errorf("config: invalid shellBerth.baseUrl")
+	}
+	if c.OSS.Endpoint != "" && !validHTTPURL(c.OSS.Endpoint) {
+		return fmt.Errorf("config: invalid oss.endpoint")
+	}
+	if c.OSS.Region != "" && (strings.IndexFunc(c.OSS.Region, unicode.IsSpace) >= 0 || strings.IndexFunc(c.OSS.Region, unicode.IsControl) >= 0) {
+		return fmt.Errorf("config: invalid oss.region")
 	}
 	if !paired(c.OSS.AccessKeyID, c.OSS.AccessKeySecret) {
 		return fmt.Errorf("config: oss.accessKeyId and oss.accessKeySecret must be configured together")
@@ -274,6 +307,7 @@ func (c *Config) expandStringFields() {
 		&c.Nacos.CacheDir,
 		&c.OSS.Endpoint,
 		&c.OSS.Bucket,
+		&c.OSS.Region,
 		&c.OSS.AccessKeyID,
 		&c.OSS.AccessKeySecret,
 		&c.OSS.Prefix,

@@ -92,8 +92,8 @@ func TestServerDefaultsAndExample(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MAGENT_MASTER_KEY", "example-secret")
-	for _, key := range []string{"OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET", "NACOS_USERNAME", "NACOS_PASSWORD",
-		"NACOS_ACCESS_KEY", "NACOS_SECRET_KEY", "SHELLBERTH_BASE_URL"} {
+	for _, key := range []string{"OSS_ENDPOINT", "OSS_BUCKET", "OSS_REGION", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET",
+		"NACOS_USERNAME", "NACOS_PASSWORD", "NACOS_ACCESS_KEY", "NACOS_SECRET_KEY", "SHELLBERTH_BASE_URL"} {
 		t.Setenv(key, "")
 	}
 	cfg, err := Load(path)
@@ -107,6 +107,7 @@ func TestServerDefaultsAndExample(t *testing.T) {
 	for _, c := range []Config{Default(), cfg} {
 		if c.Server.Timezone != "Asia/Shanghai" || c.Server.ActiveKeyVersion != "v1" ||
 			c.Nacos.SkillTTL != 5*time.Minute || c.ShellBerth.Timeout != 30*time.Second || c.ShellBerth.IdleAccountDays != 30 ||
+			c.OSS.EffectiveRegion() != "us-east-1" || !c.OSS.UsePathStyle() || c.OSS.Timeout != 30*time.Second ||
 			c.Limits.MCPToolTimeout != 30*time.Second || c.Limits.MaxMCPToolTimeout != time.Minute ||
 			c.Limits.MaxMCPResponseBytes != 5<<20 || c.Limits.ApprovalTimeout != 2*time.Minute ||
 			c.Limits.SSEHeartbeatInterval != 15*time.Second || c.Limits.RunEventBufferSize != 256 ||
@@ -491,6 +492,51 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 	} {
 		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil {
 			t.Errorf("expected rejection of %s", raw)
+		}
+	}
+}
+
+func TestOSSConfigDefaultsEnvAndValidation(t *testing.T) {
+	// 默认开启 Path-Style（适配七牛云 Kodo 与本地 MinIO），默认 region=us-east-1，timeout=30s。
+	def := Default()
+	if def.OSS.EffectiveRegion() != "us-east-1" || !def.OSS.UsePathStyle() || def.OSS.Timeout != 30*time.Second {
+		t.Fatalf("unexpected OSS defaults: %+v", def.OSS)
+	}
+
+	// 支持环境变量展开 region，并支持显式关闭 forcePathStyle（适配阿里云 OSS 公网）。
+	t.Setenv("TEST_OSS_REGION", "cn-east-1")
+	loaded, err := Load(configFile(t, `oss:
+  endpoint: https://s3.cn-east-1.qiniucs.com
+  bucket: magent-offload
+  region: "${TEST_OSS_REGION}"
+  accessKeyId: ak
+  accessKeySecret: sk
+  prefix: offload
+  forcePathStyle: false
+  timeout: 45s
+`))
+	if err != nil {
+		t.Fatalf("Load OSS config failed: %v", err)
+	}
+	if loaded.OSS.Region != "cn-east-1" || loaded.OSS.EffectiveRegion() != "cn-east-1" {
+		t.Fatalf("unexpected OSS region: %q", loaded.OSS.Region)
+	}
+	if loaded.OSS.UsePathStyle() {
+		t.Fatal("expected explicit forcePathStyle=false to be preserved")
+	}
+	if loaded.OSS.Timeout != 45*time.Second {
+		t.Fatalf("unexpected OSS timeout: %s", loaded.OSS.Timeout)
+	}
+
+	// 校验非法 timeout、非法 region、非法 endpoint。
+	for _, raw := range []string{
+		"oss: {timeout: 0s}",
+		"oss: {timeout: -5s}",
+		"oss: {region: 'cn east'}",
+		"oss: {endpoint: 'ftp://oss.example.com'}",
+	} {
+		if _, err := Load(configFile(t, raw)); err == nil {
+			t.Errorf("expected rejection of invalid OSS YAML %q", raw)
 		}
 	}
 }

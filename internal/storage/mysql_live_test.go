@@ -122,7 +122,11 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 	_, err = s.GetSession(ctx, id, "user", id)
 	checkError(t, err, nil)
 	_, err = s.GetSession(ctx, id, "USER", id)
+	checkError(t, err, ErrForbidden)
+	_, err = s.GetSession(ctx, id, "user", id+"-missing")
 	checkError(t, err, ErrNotFound)
+	_, err = s.ArchiveSession(ctx, id, "USER", id, time.Time{})
+	checkError(t, err, ErrForbidden)
 	for range 2 {
 		checkError(t, s.TouchSession(ctx, id, testTime), nil)
 	}

@@ -801,10 +801,14 @@ func TestMySQLPersistentSessions(t *testing.T) {
 	}
 	for _, owner := range [][2]string{{"a", "other"}, {"b", "u"}, {"A", "u"}, {"a", "U"}} {
 		_, err = s.GetSession(ctx, owner[0], owner[1], "s1")
-		checkError(t, err, ErrNotFound)
+		checkError(t, err, ErrForbidden)
 		_, err = s.ArchiveSession(ctx, owner[0], owner[1], "s1", testTime)
-		checkError(t, err, ErrNotFound)
+		checkError(t, err, ErrForbidden)
 	}
+	_, err = s.GetSession(ctx, "a", "u", "missing")
+	checkError(t, err, ErrNotFound)
+	_, err = s.ArchiveSession(ctx, "a", "u", "missing", testTime)
+	checkError(t, err, ErrNotFound)
 	for _, v := range [][3]string{{"s2", "a", "u"}, {"s3", "a", "u2"}, {"s4", "b", "u"}} {
 		r := rec
 		r.SessionID, r.AppID, r.UserID = v[0], v[1], v[2]

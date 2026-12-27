@@ -12,9 +12,8 @@ import (
 )
 
 const (
-	sessionColumns = "session_id, app_id, user_id, agent_id, title, status, created_at, updated_at"
-	sessionMatch   = ownerMatch + " AND session_id = ?"
-	selectSession  = "SELECT " + sessionColumns + " FROM platform_sessions WHERE " + sessionMatch
+	sessionColumns    = "session_id, app_id, user_id, agent_id, title, status, created_at, updated_at"
+	selectSessionByID = "SELECT " + sessionColumns + " FROM platform_sessions WHERE session_id = ?"
 )
 
 func sessionView(r SessionRecord) SessionView {
@@ -83,7 +82,14 @@ func (s *MySQLPlatformStore) GetSession(ctx context.Context, appID, userID, sess
 	if !validSafeIDs(64, appID) || !validSafeIDs(128, userID, sessionID) {
 		return SessionRecord{}, ErrInvalidInput
 	}
-	return scanSession(s.db.QueryRowContext(ctx, selectSession, appID, userID, sessionID))
+	rec, err := scanSession(s.db.QueryRowContext(ctx, selectSessionByID, sessionID))
+	if err != nil {
+		return SessionRecord{}, err
+	}
+	if rec.AppID != appID || rec.UserID != userID {
+		return SessionRecord{}, ErrForbidden
+	}
+	return rec, nil
 }
 
 func (s *MySQLPlatformStore) ListSessions(ctx context.Context, appID, userID string, status SessionStatus, page, pageSize int) ([]SessionView, int, error) {
@@ -107,13 +113,19 @@ func (s *MySQLPlatformStore) ArchiveSession(ctx context.Context, appID, userID, 
 	var rec SessionRecord
 	err := s.transact(ctx, func(tx *sql.Tx) error {
 		var err error
-		rec, err = scanSession(tx.QueryRowContext(ctx, selectSession+" FOR UPDATE", appID, userID, sessionID))
-		if err != nil || rec.Status == SessionStatusArchived {
+		rec, err = scanSession(tx.QueryRowContext(ctx, selectSessionByID+" FOR UPDATE", sessionID))
+		if err != nil {
 			return err
 		}
+		if rec.AppID != appID || rec.UserID != userID {
+			return ErrForbidden
+		}
+		if rec.Status == SessionStatusArchived {
+			return nil
+		}
 		rec.Status, rec.UpdatedAt = SessionStatusArchived, platformTime(at)
-		_, err = tx.ExecContext(ctx, "UPDATE platform_sessions SET status = ?, updated_at = ? WHERE "+sessionMatch,
-			rec.Status, rec.UpdatedAt, appID, userID, sessionID)
+		_, err = tx.ExecContext(ctx, "UPDATE platform_sessions SET status = ?, updated_at = ? WHERE session_id = ?",
+			rec.Status, rec.UpdatedAt, sessionID)
 		return err
 	})
 	if err != nil {

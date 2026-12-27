@@ -40,6 +40,11 @@ func TestPackageDependencyBoundaries(t *testing.T) {
 
 	rules := []dependencyRule{
 		{
+			// SDK 不依赖中台业务包或命令入口。
+			sourcePrefix:    modulePrefix,
+			forbiddenPrefix: []string{internalPrefix, cmdPrefix},
+		},
+		{
 			// pkg/schema 是共用基础包，不允许依赖任何其他兄弟包。
 			sourcePrefix: modulePrefix + "schema",
 			forbiddenPrefix: []string{
@@ -98,12 +103,7 @@ func TestInternalDependencyBoundaries(t *testing.T) {
 		{
 			sourcePrefix: internalPrefix + "config",
 			forbiddenPrefix: []string{
-				internalPrefix + "storage",
-				internalPrefix + "auth",
-				internalPrefix + "sandbox",
-				internalPrefix + "registry",
-				internalPrefix + "service",
-				internalPrefix + "httpapi",
+				internalPrefix,
 				modulePrefix,
 				cmdPrefix,
 			},
@@ -212,7 +212,17 @@ func listPackages(t *testing.T, pattern string) []goPackage {
 
 // matchPrefix 按完整包路径段匹配，避免把 pkg/ai 误匹配成 pkg/ai_extra。
 func matchPrefix(path, prefix string) bool {
+	prefix = strings.TrimSuffix(prefix, "/")
 	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func TestMatchPrefix(t *testing.T) {
+	for _, prefix := range []string{modulePrefix, cmdPrefix, internalPrefix, modulePrefix + "ai"} {
+		base := strings.TrimSuffix(prefix, "/")
+		if !matchPrefix(base, prefix) || !matchPrefix(base+"/child", prefix) || matchPrefix(base+"_extra", prefix) {
+			t.Errorf("包路径前缀匹配错误 %q", prefix)
+		}
+	}
 }
 
 // TestNoScatteredEntryTypeSwitches 禁止在白名单之外的业务文件中散落对 store.*Entry 的类型 switch。

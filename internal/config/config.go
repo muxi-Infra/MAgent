@@ -2,10 +2,17 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"maps"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -30,16 +37,18 @@ const (
 
 // ServerConfig 描述 HTTP 服务监听、停机窗口、管理令牌、主密钥与统一计日时区配置。
 type ServerConfig struct {
-	Addr            string        `yaml:"addr"`
-	ShutdownTimeout time.Duration `yaml:"shutdownTimeout"`
-	AdminToken      string        `yaml:"adminToken"`
-	MasterKey       string        `yaml:"masterKey"`
-	Timezone        string        `yaml:"timezone"`
+	Addr             string            `yaml:"addr"`
+	ShutdownTimeout  time.Duration     `yaml:"shutdownTimeout"`
+	AdminToken       string            `yaml:"adminToken" json:"-"`
+	MasterKey        string            `yaml:"masterKey" json:"-"`
+	ActiveKeyVersion string            `yaml:"activeKeyVersion"`
+	MasterKeys       map[string]string `yaml:"masterKeys" json:"-"`
+	Timezone         string            `yaml:"timezone"`
 }
 
 // MySQLConfig 描述 MySQL 持久层连接配置。
 type MySQLConfig struct {
-	DSN string `yaml:"dsn"`
+	DSN string `yaml:"dsn" json:"-"`
 }
 
 // NacosConfig 描述 Nacos 配置与 Skill 仓库客户端配置。
@@ -47,9 +56,9 @@ type NacosConfig struct {
 	ServerAddr string        `yaml:"serverAddr"`
 	Namespace  string        `yaml:"namespace"`
 	Username   string        `yaml:"username"`
-	Password   string        `yaml:"password"`
-	AccessKey  string        `yaml:"accessKey"`
-	SecretKey  string        `yaml:"secretKey"`
+	Password   string        `yaml:"password" json:"-"`
+	AccessKey  string        `yaml:"accessKey" json:"-"`
+	SecretKey  string        `yaml:"secretKey" json:"-"`
 	CacheDir   string        `yaml:"cacheDir"`
 	SkillTTL   time.Duration `yaml:"skillTTL"`
 }
@@ -58,15 +67,15 @@ type NacosConfig struct {
 type OSSConfig struct {
 	Endpoint        string `yaml:"endpoint"`
 	Bucket          string `yaml:"bucket"`
-	AccessKeyID     string `yaml:"accessKeyId"`
-	AccessKeySecret string `yaml:"accessKeySecret"`
+	AccessKeyID     string `yaml:"accessKeyId" json:"-"`
+	AccessKeySecret string `yaml:"accessKeySecret" json:"-"`
 	Prefix          string `yaml:"prefix"`
 }
 
 // ShellBerthConfig 描述云端沙箱网关接入配置。
 type ShellBerthConfig struct {
 	BaseURL         string        `yaml:"baseUrl"`
-	AdminKey        string        `yaml:"adminKey"`
+	AdminKey        string        `yaml:"adminKey" json:"-"`
 	Timeout         time.Duration `yaml:"timeout"`
 	IdleAccountDays int           `yaml:"idleAccountDays"`
 }
@@ -121,6 +130,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Server.ShutdownTimeout <= 0 {
 		c.Server.ShutdownTimeout = defaultShutdownTimeout
 	}
+	if c.Server.ActiveKeyVersion == "" {
+		c.Server.ActiveKeyVersion = "v1"
+	}
 	if strings.TrimSpace(c.Server.Timezone) == "" {
 		c.Server.Timezone = defaultTimezone
 	}
@@ -163,6 +175,9 @@ func (c *Config) ApplyDefaults() {
 
 // Validate 校验全局配置的必填边界与合法性（阻止未经 ApplyDefaults 初始化的零值配置通过校验）。
 func (c *Config) Validate() error {
+	if strings.TrimSpace(c.ModelsFile) == "" {
+		return fmt.Errorf("config: modelsFile is required")
+	}
 	if strings.TrimSpace(c.Server.Addr) == "" {
 		return fmt.Errorf("config: server.addr is required")
 	}
@@ -170,11 +185,41 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: server.shutdownTimeout must be positive")
 	}
 	tz := strings.TrimSpace(c.Server.Timezone)
-	if tz == "" {
-		return fmt.Errorf("config: server.timezone is required")
+	if tz == "" || tz == "Local" || tz != c.Server.Timezone {
+		return fmt.Errorf("config: server.timezone must be an explicit IANA timezone")
 	}
 	if _, err := time.LoadLocation(tz); err != nil {
-		return fmt.Errorf("config: invalid server.timezone %q: %w", c.Server.Timezone, err)
+		return fmt.Errorf("config: invalid server.timezone")
+	}
+	if err := c.Server.validateKeyVersions(); err != nil {
+		return err
+	}
+	if c.ShellBerth.Timeout <= 0 || c.ShellBerth.IdleAccountDays <= 0 || c.Nacos.SkillTTL <= 0 {
+		return fmt.Errorf("config: shellBerth.timeout, shellBerth.idleAccountDays and nacos.skillTTL must be positive")
+	}
+	if c.ShellBerth.BaseURL != "" && !validHTTPURL(c.ShellBerth.BaseURL) {
+		return fmt.Errorf("config: invalid shellBerth.baseUrl")
+	}
+	if !paired(c.OSS.AccessKeyID, c.OSS.AccessKeySecret) {
+		return fmt.Errorf("config: oss.accessKeyId and oss.accessKeySecret must be configured together")
+	}
+	if !paired(c.Nacos.Username, c.Nacos.Password) {
+		return fmt.Errorf("config: nacos.username and nacos.password must be configured together")
+	}
+	if !paired(c.Nacos.AccessKey, c.Nacos.SecretKey) {
+		return fmt.Errorf("config: nacos.accessKey and nacos.secretKey must be configured together")
+	}
+	if err := c.SSRF.validate(); err != nil {
+		return err
+	}
+	if c.Limits.MaxTurns < 0 || c.Limits.MaxToolCalls < 0 {
+		return fmt.Errorf("config: limits.maxTurns and limits.maxToolCalls must be non-negative")
+	}
+	if c.Limits.MaxMCPToolTimeout > defaultMaxMCPToolTimeout {
+		return fmt.Errorf("config: maxMcpToolTimeout exceeds 60s")
+	}
+	if c.Limits.MaxMCPResponseBytes > defaultMaxMCPResponseBytes {
+		return fmt.Errorf("config: maxMcpResponseBytes exceeds 5 MiB")
 	}
 	if c.Limits.ApprovalTimeout <= 0 || c.Limits.SSEHeartbeatInterval <= 0 {
 		return fmt.Errorf("config: limits.approvalTimeout and limits.sseHeartbeatInterval must be positive")
@@ -194,12 +239,25 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func paired(a, b string) bool {
+	return (strings.TrimSpace(a) == "") == (strings.TrimSpace(b) == "")
+}
+
+func validHTTPURL(raw string) bool {
+	if !utf8.ValidString(raw) || raw != strings.TrimSpace(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil
+}
+
 // expandStringFields 在 YAML 解析之后再展开环境变量，防止值内的 YAML 特殊字符破坏语法。
 func (c *Config) expandStringFields() {
 	fields := []*string{
 		&c.Server.Addr,
 		&c.Server.AdminToken,
 		&c.Server.MasterKey,
+		&c.Server.ActiveKeyVersion,
 		&c.Server.Timezone,
 		&c.MySQL.DSN,
 		&c.Nacos.ServerAddr,
@@ -220,11 +278,24 @@ func (c *Config) expandStringFields() {
 		&c.DefaultProvider,
 		&c.DefaultModel,
 	}
+	for version, key := range c.Server.MasterKeys {
+		c.Server.MasterKeys[version] = os.ExpandEnv(key)
+	}
 	for _, f := range fields {
 		if *f != "" {
 			*f = os.ExpandEnv(*f)
 		}
 	}
+}
+
+// decodeSingleYAML 保留空文件的默认值。解码错误可能含有原始凭据，不向调用方传递。
+func decodeSingleYAML(raw []byte, dst any) bool {
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(dst); err != nil {
+		return err == io.EOF
+	}
+	return decoder.Decode(&yaml.Node{}) == io.EOF
 }
 
 // Load 从 YAML 文件读取基础配置、按字段展开环境变量占位符并校验合法性。
@@ -233,14 +304,97 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	var cfg Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return Config{}, err
+	// 先填默认值，显式配置的零值或负值仍需通过 Validate。
+	cfg := Default()
+	if !decodeSingleYAML(raw, &cfg) {
+		return Config{}, fmt.Errorf("config: invalid server YAML")
 	}
 	cfg.expandStringFields()
-	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// ValidKeyVersion 同时约束配置中的版本名和密文前缀。
+func ValidKeyVersion(version string) bool {
+	return version != "" && !strings.ContainsRune(version, ':') &&
+		strings.IndexFunc(version, unicode.IsSpace) < 0 && strings.IndexFunc(version, unicode.IsControl) < 0
+}
+
+func (s ServerConfig) validateKeyVersions() error {
+	if !ValidKeyVersion(s.ActiveKeyVersion) {
+		return fmt.Errorf("config: invalid server.activeKeyVersion")
+	}
+	if len(s.MasterKeys) == 0 {
+		if s.ActiveKeyVersion != "v1" {
+			return fmt.Errorf("config: server.masterKey only supports v1")
+		}
+		return nil
+	}
+	for version, key := range s.MasterKeys {
+		if !ValidKeyVersion(version) || strings.TrimSpace(key) == "" {
+			return fmt.Errorf("config: invalid version or empty key in server.masterKeys")
+		}
+	}
+	if _, ok := s.MasterKeys[s.ActiveKeyVersion]; !ok {
+		return fmt.Errorf("config: server.activeKeyVersion missing from server.masterKeys")
+	}
+	return nil
+}
+
+// ResolveMasterKeys 返回独立的密钥表。配置了 masterKeys 时不合并旧 masterKey。
+// 允许无存储配置的进程加载默认值，初始化存储时才要求主密钥存在。
+func (s ServerConfig) ResolveMasterKeys() (activeVersion string, keys map[string]string, err error) {
+	if s.ActiveKeyVersion == "" {
+		s.ActiveKeyVersion = "v1"
+	}
+	if err := s.validateKeyVersions(); err != nil {
+		return "", nil, err
+	}
+	if len(s.MasterKeys) > 0 {
+		return s.ActiveKeyVersion, maps.Clone(s.MasterKeys), nil
+	}
+	if strings.TrimSpace(s.MasterKey) == "" {
+		return "", nil, fmt.Errorf("config: server.masterKey or server.masterKeys required")
+	}
+	return "v1", map[string]string{"v1": s.MasterKey}, nil
+}
+
+func (s SSRFConfig) validate() error {
+	for _, prefixes := range [][]string{s.AllowedCIDRs, s.BlockedCIDRs} {
+		for i, prefix := range prefixes {
+			if _, err := netip.ParsePrefix(prefix); err != nil {
+				return fmt.Errorf("config: invalid SSRF CIDR at index %d", i)
+			}
+		}
+	}
+	for i, domain := range s.AllowedDomains {
+		if !validDomain(domain) {
+			return fmt.Errorf("config: invalid ssrf.allowedDomains[%d]", i)
+		}
+	}
+	return nil
+}
+
+// 仅接受 DNS 主机名，IP 地址使用 CIDR 规则。
+func validDomain(domain string) bool {
+	if len(domain) > 253 || domain == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(domain); err == nil {
+		return false
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, ch := range label {
+			isLetter := ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z'
+			if !isLetter && (ch < '0' || ch > '9') && ch != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }

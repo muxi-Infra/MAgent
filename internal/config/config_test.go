@@ -262,7 +262,7 @@ shellBerth: {adminKey: secret-shell}`))
 func TestModelCatalogCopy(t *testing.T) {
 	t.Setenv("DO_NOT_EXPAND", "unexpected")
 	catalog, err := LoadModelCatalog(configFile(t, `models:
-  - {provider: q, id: m, api: a, contextWindow: 10, maxTokens: 1}
+  - {provider: q, id: m, api: openai-completions, contextWindow: 10, maxTokens: 1}
   - provider: p
     id: m
     name: Model
@@ -300,9 +300,9 @@ func TestModelCatalogCopy(t *testing.T) {
 }
 
 func TestInvalidCatalog(t *testing.T) {
-	const fields = "provider: p, id: m, api: a, contextWindow: 10, maxTokens: 5"
+	const fields = "provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 5"
 	cases := []string{"models: []", "models: [", "models: [{" + fields + "}, {" + fields + "}]"}
-	for _, bad := range []string{"provider: p", "id: m", "api: a", "contextWindow: 10", "maxTokens: 5"} {
+	for _, bad := range []string{"provider: p", "id: m", "api: openai-completions", "contextWindow: 10", "maxTokens: 5"} {
 		cases = append(cases, "models: [{"+strings.Replace(fields, bad, strings.Split(bad, ":")[0]+": null", 1)+"}]")
 	}
 	for _, cost := range []string{"input: -1", "cacheRead: -.inf", "output: .nan", "tiers: [{cacheWrite: -1}]", "tiers: [{inputTokensAbove: -2}]"} {
@@ -316,7 +316,7 @@ func TestInvalidCatalog(t *testing.T) {
 }
 
 func TestCatalogStrictYAML(t *testing.T) {
-	const valid = "models: [{provider: p, id: m, api: a, contextWindow: 10, maxTokens: 5}]"
+	const valid = "models: [{provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 5}]"
 	for _, raw := range []string{
 		valid + "\n---\n" + valid, valid + "\n---", valid + "\n---\n[secret", valid + "\nunknown: secret",
 		strings.Replace(valid, "maxTokens: 5", "maxTokens: secret-value", 1),
@@ -329,7 +329,7 @@ func TestCatalogStrictYAML(t *testing.T) {
 }
 
 func TestModelEndpointAndHeaders(t *testing.T) {
-	const model = "models:\n  - provider: p\n    id: m\n    api: a\n    contextWindow: 10\n    maxTokens: 5\n    "
+	const model = "models:\n  - provider: p\n    id: m\n    api: openai-completions\n    contextWindow: 10\n    maxTokens: 5\n    "
 	var invalid []string
 	for _, raw := range []string{"https://user:secret@host", "https://host?key=secret", "https://host#secret",
 		"https://host?", "https://host#", "ftp://host", "http:///path", "http://:80", "https://host/%zzsecret", " https://host"} {
@@ -339,7 +339,7 @@ func TestModelEndpointAndHeaders(t *testing.T) {
 		"", " ", " Authorization", "X-\rTest", "X-\u0080"} {
 		invalid = append(invalid, fmt.Sprintf("headers: {%q: secret}", key))
 	}
-	invalid = append(invalid, `headers: {X-Test: "secret\nnext"}`, `headers: {X-Test: "secret\t"}`)
+	invalid = append(invalid, `headers: {X-Test: "secret\nnext"}`, `headers: {X-Test: "secret\t"}`, `headers: {X-Foo: secret, x-foo: other}`)
 	for _, field := range invalid {
 		if _, err := LoadModelCatalog(configFile(t, model+field)); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Errorf("expected safe rejection of %q, got %v", field, err)
@@ -347,23 +347,51 @@ func TestModelEndpointAndHeaders(t *testing.T) {
 	}
 }
 
+func TestModelCatalogMetadata(t *testing.T) {
+	const model = "models: [{provider: p, id: m, api: %q, contextWindow: 1, maxTokens: 1, %s}]"
+	for _, api := range []string{"openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"} {
+		raw := fmt.Sprintf(model, api, "name: 中文 Model, input: [image, text]")
+		if _, err := LoadModelCatalog(configFile(t, raw)); err != nil {
+			t.Errorf("valid protocol %q: %v", api, err)
+		}
+	}
+	for _, api := range []string{"unknown", " openai-completions", "openai-completions ", "openai-\nresponses", strings.Repeat("a", 65)} {
+		if _, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, api, "name: Model"))); err == nil {
+			t.Errorf("accepted invalid protocol %q", api)
+		}
+	}
+	for _, field := range []string{
+		"input: [audio]", "input: [text, text]", "input: [image, text, image]",
+		"name: ' leading'", "name: 'trailing '", "name: \"a\\nb\"", "name: \"a\\x00b\"",
+		"name: " + strings.Repeat("模", 129), "name: a\xff",
+		"promptCache: {short: -1s}", "promptCache: {long: -1m}",
+	} {
+		raw := fmt.Sprintf(model, "openai-completions", field)
+		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil {
+			t.Errorf("accepted invalid model field %q", field)
+		}
+	}
+}
+
 func TestModelIdentifierBounds(t *testing.T) {
 	provider, id := strings.Repeat("源", 64), strings.Repeat("模", 128)
-	const model = "models: [{provider: %q, id: %q, api: %q, contextWindow: 1, maxTokens: 1}]"
-	catalog, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, provider, id, "api")))
-	if err != nil {
-		t.Fatal(err)
+	const model = "models: [{provider: %q, id: %q, api: openai-completions, contextWindow: 1, maxTokens: 1}]"
+	for _, pair := range [][2]string{{provider, id}, {"alice@example.com", "gpt-4.1"}, {"v1.0:beta", "anthropic.claude:0"}} {
+		catalog, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, pair[0], pair[1])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := catalog.Find(pair[0], pair[1]); !ok {
+			t.Fatalf("missing valid model %q", pair)
+		}
 	}
-	if _, ok := catalog.Find(provider, id); !ok {
-		t.Fatal("model identifiers should be measured in runes")
+	invalid := [][2]string{{provider + "x", id}, {provider, id + "x"}}
+	for _, bad := range []string{" a", "b ", "a b", "a\u3000b", "a\nb", "a\rb", "a\tb", "a\x00b", "a/b", "a\\b", "a..b", "..", "."} {
+		invalid = append(invalid, [2]string{bad, "m"}, [2]string{"p", bad})
 	}
-	for _, fields := range [][3]string{
-		{provider + "x", id, "a"}, {provider, id + "x", "a"}, {" p", "m", "a"},
-		{"p", "m ", "a"}, {"p", "m", " a"}, {"p", "m", "a "},
-	} {
-		raw := fmt.Sprintf(model, fields[0], fields[1], fields[2])
-		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil {
-			t.Fatal("invalid model identifier accepted")
+	for _, pair := range invalid {
+		if _, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, pair[0], pair[1]))); err == nil {
+			t.Errorf("accepted invalid model identifiers %q", pair)
 		}
 	}
 }

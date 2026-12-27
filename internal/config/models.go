@@ -89,13 +89,32 @@ func validRates(rates ...float64) bool {
 	return true
 }
 
+func validModelID(value string, limit int) bool {
+	if value == "" || value == "." || strings.Contains(value, "..") || strings.ContainsAny(value, "/\\") ||
+		!utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func validModelHeaders(headers map[string]string) bool {
+	seen := make(map[string]bool, len(headers))
 	for key, value := range headers {
 		if key == "" || strings.TrimSpace(key) != key || strings.IndexFunc(key, unicode.IsControl) >= 0 ||
 			strings.IndexFunc(value, unicode.IsControl) >= 0 {
 			return false
 		}
-		switch strings.ToLower(key) {
+		name := strings.ToLower(key)
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		switch name {
 		case "authorization", "proxy-authorization", "x-api-key", "api-key", "x-auth-token":
 			return false
 		}
@@ -118,13 +137,28 @@ func LoadModelCatalog(path string) (*ModelCatalog, error) {
 	}
 	seen := make(map[[2]string]bool)
 	for i, model := range catalog.Models {
-		for _, field := range []string{model.Provider, model.ID, model.API} {
-			if field == "" || strings.TrimSpace(field) != field || !utf8.ValidString(field) {
-				return nil, fmt.Errorf("config: invalid provider, id or api at models[%d]", i)
-			}
+		if !validModelID(model.Provider, 64) || !validModelID(model.ID, 128) {
+			return nil, fmt.Errorf("config: invalid provider or id at models[%d]", i)
 		}
-		if utf8.RuneCountInString(model.Provider) > 64 || utf8.RuneCountInString(model.ID) > 128 {
-			return nil, fmt.Errorf("config: provider or id too long at models[%d]", i)
+		if !utf8.ValidString(model.Name) || utf8.RuneCountInString(model.Name) > 128 ||
+			strings.TrimSpace(model.Name) != model.Name || strings.IndexFunc(model.Name, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("config: invalid models[%d].name", i)
+		}
+		// 与 SDK 的 API 和 Modality 枚举保持一致，配置层不导入 pkg/ai。
+		switch model.API {
+		case "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai":
+		default:
+			return nil, fmt.Errorf("config: invalid models[%d].api", i)
+		}
+		modalities := make(map[string]bool)
+		for _, input := range model.Input {
+			if (input != "text" && input != "image") || modalities[input] {
+				return nil, fmt.Errorf("config: invalid or duplicate models[%d].input", i)
+			}
+			modalities[input] = true
+		}
+		if model.PromptCache.Short < 0 || model.PromptCache.Long < 0 {
+			return nil, fmt.Errorf("config: invalid models[%d].promptCache", i)
 		}
 		if model.BaseURL != "" && (!validHTTPURL(model.BaseURL) || strings.ContainsAny(model.BaseURL, "?#")) {
 			return nil, fmt.Errorf("config: invalid models[%d].baseUrl", i)

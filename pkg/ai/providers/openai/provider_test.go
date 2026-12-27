@@ -478,6 +478,22 @@ func TestOpenAIContextOverflowAndNonOverflowErrors(t *testing.T) {
 			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
 		},
 		{
+			name:        "completions 200 SSE inline error prompt_too_long with terse message",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "data: " + `{"error":{"code":"prompt_too_long","type":"invalid_request_error","message":"Request failed."}}` + "\n\n",
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "completions 200 SSE inline error rate_limit_exceeded must not overflow",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "data: " + `{"error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Request too large for organization."}}` + "\n\n",
+			wantCode:    ai.ModelsErrorProvider, wantOverflow: false, wantRetry: false,
+		},
+		{
 			name:        "responses 400 context_length_exceeded",
 			api:         ai.APIOpenAIResponses,
 			status:      http.StatusBadRequest,

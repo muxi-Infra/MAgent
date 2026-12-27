@@ -80,6 +80,11 @@ func TestNormalizeMySQLDSNAndGuards(t *testing.T) {
 	} else if strings.Contains(err.Error(), "SECRET_PWD") {
 		t.Fatalf("DSN 错误回显了密码: %v", err)
 	}
+	if _, err := NormalizeMySQLDSN("user:SECRET_PWD@tcp(127.0.0.1:3306)/"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("空库名 DSN 应返回 ErrInvalidInput, got=%v", err)
+	} else if strings.Contains(err.Error(), "SECRET_PWD") {
+		t.Fatalf("空库名 DSN 错误回显了密码: %v", err)
+	}
 
 	norm, err := NormalizeMySQLDSN("root:pass@tcp(127.0.0.1:3306)/magent")
 	if err != nil {
@@ -197,8 +202,10 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 	ctx := context.Background()
 
 	appID := uniqueID("app")
+	appEmptySecretsID := uniqueID("app_empty")
 	tokenHash1 := uniqueID("tok1")
 	tokenHash2 := uniqueID("tok2")
+	tokenHashEmpty := uniqueID("tok_empty")
 	userA := uniqueID("userA")
 	userB := uniqueID("userB")
 	sessID := uniqueID("sess")
@@ -206,6 +213,18 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 	run2ID := uniqueID("run2")
 	sbAccountID := uniqueID("sb")
 	statDate := "2099-12-31"
+
+	// 顺带验证 OpenMySQL 独立连接池创建与 Close 路径。
+	openedStore, err := OpenMySQL(ctx, os.Getenv("MAGENT_MYSQL_DSN"), ringV1)
+	if err != nil {
+		t.Fatalf("OpenMySQL 失败: %v", err)
+	}
+	if err := openedStore.Ping(ctx); err != nil {
+		t.Fatalf("OpenMySQL Ping 失败: %v", err)
+	}
+	if err := openedStore.Close(); err != nil {
+		t.Fatalf("OpenMySQL Close 失败: %v", err)
+	}
 
 	t.Cleanup(func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -220,7 +239,7 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 		_, _ = db.ExecContext(cctx, `DELETE FROM platform_sandbox_accounts WHERE app_id = ?`, appID)
 		_, _ = db.ExecContext(cctx, `DELETE FROM platform_app_snapshots WHERE app_id = ?`, appID)
 		_, _ = db.ExecContext(cctx, `DELETE FROM platform_app_configs WHERE app_id = ?`, appID)
-		_, _ = db.ExecContext(cctx, `DELETE FROM platform_apps WHERE app_id = ?`, appID)
+		_, _ = db.ExecContext(cctx, `DELETE FROM platform_apps WHERE app_id IN (?, ?)`, appID, appEmptySecretsID)
 	})
 
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -270,6 +289,31 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 	gotApp, err := st.GetAppByTokenHash(ctx, tokenHash1)
 	if err != nil || gotApp.ProviderConfigs["openai"].APIKey != "sk-plain-secret-001" {
 		t.Fatalf("GetAppByTokenHash 解密异常: app=%+v err=%v", gotApp, err)
+	}
+	if byID, err := st.GetApp(ctx, appID); err != nil || byID.MCPConfigs["order_api"].BearerToken != "mcp-plain-secret-001" {
+		t.Fatalf("GetApp 解密异常: app=%+v err=%v", byID, err)
+	}
+	// 空/nil ProviderConfigs 与 MCPConfigs 仍应以 v1: 密文形式落库。
+	if _, err := st.CreateApp(ctx, App{
+		AppID:     appEmptySecretsID,
+		Name:      "空凭据业务",
+		TokenHash: tokenHashEmpty,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateApp(empty secrets) 失败: %v", err)
+	}
+	var emptyProvEnc, emptyMCPEnc string
+	if err := db.QueryRowContext(ctx, `SELECT provider_configs, mcp_configs FROM platform_apps WHERE app_id = ?`, appEmptySecretsID).Scan(&emptyProvEnc, &emptyMCPEnc); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(emptyProvEnc, "v1:") || !strings.HasPrefix(emptyMCPEnc, "v1:") {
+		t.Fatalf("空凭据映射未按 v1: 密文落库: prov=%q mcp=%q", emptyProvEnc, emptyMCPEnc)
+	}
+	activeStatus := AppStatusActive
+	appViews, appTotal, err := st.ListApps(ctx, AppFilter{Status: &activeStatus, Page: 1, PageSize: 50})
+	if err != nil || appTotal < 2 || len(appViews) < 2 {
+		t.Fatalf("ListApps 失败: total=%d len=%d err=%v", appTotal, len(appViews), err)
 	}
 	activeApps, err := st.ListActiveApps(ctx)
 	if err != nil {
@@ -327,6 +371,14 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 	if err := stV2.SetActiveConfig(ctx, appID, cfgSum.ID); err != nil {
 		t.Fatalf("SetActiveConfig 失败: %v", err)
 	}
+	gotCfg, err := stV2.GetConfig(ctx, appID, cfgSum.ID)
+	if err != nil || gotCfg.ConfigYAML == nil || *gotCfg.ConfigYAML != yamlBody {
+		t.Fatalf("GetConfig 失败: cfg=%+v err=%v", gotCfg, err)
+	}
+	cfgList, cfgTotal, err := stV2.ListConfigs(ctx, appID, 1, 20)
+	if err != nil || cfgTotal != 1 || len(cfgList) != 1 || cfgList[0].ID != cfgSum.ID {
+		t.Fatalf("ListConfigs 失败: total=%d items=%+v err=%v", cfgTotal, cfgList, err)
+	}
 	if err := stV2.SetActiveConfig(ctx, appID, 999999999); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在的 configID 应返回 ErrNotFound, got=%v", err)
 	}
@@ -339,8 +391,18 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertSnapshot 失败: %v", err)
 	}
+	updatedYAML := yamlBody + "# updated\n"
+	if err := stV2.UpsertSnapshot(ctx, AppSnapshot{
+		AppID:         appID,
+		ConfigID:      cfgSum.ID,
+		ResolvedYAML:  updatedYAML,
+		SkillManifest: `{"skills":["s1"]}`,
+		UpdatedAt:     now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("UpsertSnapshot(overwrite) 失败: %v", err)
+	}
 	snap, err := stV2.GetSnapshot(ctx, appID)
-	if err != nil || snap.ConfigID != cfgSum.ID {
+	if err != nil || snap.ConfigID != cfgSum.ID || snap.ResolvedYAML != updatedYAML {
 		t.Fatalf("GetSnapshot 失败: snap=%+v err=%v", snap, err)
 	}
 
@@ -383,6 +445,23 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 	if err := stV2.TouchSandboxAccount(ctx, winnerID, now.Add(time.Minute)); err != nil {
 		t.Fatalf("TouchSandboxAccount 失败: %v", err)
 	}
+	// 直查 api_key_enc 验证沙箱密钥已使用 v2: 加密落库且不含明文。
+	var rawSBKeyEnc string
+	if err := db.QueryRowContext(ctx, `SELECT api_key_enc FROM platform_sandbox_accounts WHERE account_id = ?`, winnerID).Scan(&rawSBKeyEnc); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(rawSBKeyEnc, "v2:") || strings.Contains(rawSBKeyEnc, "sb-key-") {
+		t.Fatalf("platform_sandbox_accounts.api_key_enc 未按 v2: 加密落库: %q", rawSBKeyEnc)
+	}
+	// 另一用户若撞上同一 account_id 主键冲突，必须返回 ErrAlreadyExists 而非 ErrNotFound。
+	if _, err := stV2.GetOrCreateSandboxAccount(ctx, appID, userB, func(context.Context) (SandboxAccount, error) {
+		return SandboxAccount{AccountID: winnerID, APIKey: "other-key", UpdatedAt: now}, nil
+	}); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("跨用户撞 account_id 主键应返回 ErrAlreadyExists, got=%v", err)
+	}
+	if _, err := stV2.ListStaleSandboxAccounts(ctx, time.Time{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("零值 inactiveBefore 应返回 ErrInvalidInput, got=%v", err)
+	}
 	stale, err := stV2.ListStaleSandboxAccounts(ctx, now.Add(2*time.Minute))
 	if err != nil || len(stale) == 0 {
 		t.Fatalf("ListStaleSandboxAccounts 失败: len=%d err=%v", len(stale), err)
@@ -403,19 +482,26 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 		UpdatedAt: now,
 	}, store.SessionHeader{
 		Version:   store.CurrentVersion,
-		ID:        sessID,
+		ID:        " " + sessID + " ",
 		CreatedAt: now,
 		Profile:   "default",
 	})
 	if err != nil || sessView.SessionID != sessID {
 		t.Fatalf("CreatePersistentSession 失败: view=%+v err=%v", sessView, err)
 	}
-	// 通过 SessionStoreProvider 打开底层 SDK 会话，验证 sessions 表已同事务写入。
+	// 通过 SessionStoreProvider 打开底层 SDK 会话，验证 sessions 表已同事务写入且 ID 已裁剪。
 	sdkStore, err := stV2.ForRun(false).Open(ctx, sessID)
 	if err != nil {
 		t.Fatalf("ForRun(false).Open 失败: %v", err)
 	}
 	_ = sdkStore.Close()
+	if err := stV2.TouchSession(ctx, sessID, now.Add(500*time.Millisecond)); err != nil {
+		t.Fatalf("TouchSession 失败: %v", err)
+	}
+	sessList, sessTotal, err := stV2.ListSessions(ctx, appID, userA, SessionStatusActive, 1, 20)
+	if err != nil || sessTotal != 1 || len(sessList) != 1 || sessList[0].SessionID != sessID {
+		t.Fatalf("ListSessions 失败: total=%d items=%+v err=%v", sessTotal, sessList, err)
+	}
 
 	if _, err := stV2.GetSession(ctx, appID, userB, sessID); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("跨用户 GetSession 应返回 ErrForbidden, got=%v", err)
@@ -456,6 +542,9 @@ func TestMySQLPlatformStoreIntegration(t *testing.T) {
 		StartedAt:  now,
 	}); err != nil {
 		t.Fatalf("CreateRun #2 失败: %v", err)
+	}
+	if err := stV2.FinishRun(ctx, run1ID, RunFinish{Status: RunStatusRunning}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("FinishRun 传入非终态 running 应返回 ErrInvalidInput, got=%v", err)
 	}
 	if err := stV2.FinishRun(ctx, run1ID, RunFinish{
 		Status:     RunStatusSettled,

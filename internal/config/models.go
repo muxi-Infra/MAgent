@@ -132,10 +132,12 @@ func (c *ModelCatalog) Validate() error {
 		if m.MaxTokens > m.ContextWindow {
 			return fmt.Errorf("config: models[%d] (%s/%s) maxTokens (%d) exceeds contextWindow (%d)", i, m.Provider, m.ID, m.MaxTokens, m.ContextWindow)
 		}
-		for _, mod := range m.Input {
-			if _, ok := validModelModalities[strings.TrimSpace(mod)]; !ok {
+		for j, mod := range m.Input {
+			trimmed := strings.TrimSpace(mod)
+			if _, ok := validModelModalities[trimmed]; !ok {
 				return fmt.Errorf("config: models[%d] (%s/%s) has unsupported input modality %q", i, m.Provider, m.ID, mod)
 			}
+			m.Input[j] = trimmed
 		}
 		if err := validateModelCost(i, m.Provider, m.ID, m.Cost); err != nil {
 			return err
@@ -143,9 +145,18 @@ func (c *ModelCatalog) Validate() error {
 		if m.PromptCache.Short < 0 || m.PromptCache.Long < 0 {
 			return fmt.Errorf("config: models[%d] (%s/%s) promptCache durations must be non-negative", i, m.Provider, m.ID)
 		}
-		for level := range m.ThinkingLevelMap {
+		for level, mapped := range m.ThinkingLevelMap {
 			if _, ok := validThinkingLevels[level]; !ok {
 				return fmt.Errorf("config: models[%d] (%s/%s) has unsupported thinkingLevelMap key %q", i, m.Provider, m.ID, level)
+			}
+			if mapped != nil {
+				target := strings.TrimSpace(*mapped)
+				if target != "" {
+					if _, ok := validThinkingLevels[target]; !ok {
+						return fmt.Errorf("config: models[%d] (%s/%s) has unsupported thinkingLevelMap target %q for %q", i, m.Provider, m.ID, *mapped, level)
+					}
+					*mapped = target
+				}
 			}
 		}
 		key := m.Provider + "/" + m.ID

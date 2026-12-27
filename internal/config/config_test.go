@@ -114,6 +114,14 @@ func TestValidateSSRFAndMasterKeys(t *testing.T) {
 			t.Fatalf("ResolveMasterKeys(multi) = (%q, %d, %v)", ver, len(keys), err)
 		}
 
+		// 单密钥 masterKey 与非 v1 的 activeKeyVersion 混用必须拒绝，防止静默错标密钥版本。
+		misVersioned := Default()
+		misVersioned.Server.MasterKey = k1
+		misVersioned.Server.ActiveKeyVersion = "v2"
+		if err := misVersioned.Validate(); err == nil {
+			t.Fatal("期望 masterKey 搭配 activeKeyVersion=v2 被拒绝")
+		}
+
 		// 同时配置 masterKey 与 masterKeys 必须拒绝。
 		conflict := Default()
 		conflict.Server.MasterKey = k1
@@ -190,7 +198,22 @@ func TestValidateForServe(t *testing.T) {
 		t.Fatal("期望非 http/https 的 ShellBerth BaseURL 被拒绝")
 	}
 
-	// MySQL DSN 非法不得回显密码。
+	portOnlySB := cfg
+	portOnlySB.ShellBerth.BaseURL = "http://:8080"
+	portOnlySB.ShellBerth.AdminKey = "sb-key"
+	if err := portOnlySB.ValidateForServe(); err == nil {
+		t.Fatal("期望仅含端口无主机名的 ShellBerth BaseURL 被拒绝")
+	}
+
+	// MySQL DSN 缺库名或非法均不得放行，且不得回显密码。
+	emptyDB := cfg
+	emptyDB.MySQL.DSN = "user:MY_DB_SECRET_999@tcp(127.0.0.1:3306)/"
+	if err := emptyDB.ValidateForServe(); err == nil {
+		t.Fatal("期望空库名 DSN 被拒绝")
+	} else if strings.Contains(err.Error(), "MY_DB_SECRET_999") {
+		t.Fatalf("错误信息泄露了 DSN 密码: %v", err)
+	}
+
 	badDSN := cfg
 	badDSN.MySQL.DSN = "user:MY_DB_SECRET_999@tcp(127.0.0.1:3306)"
 	err := badDSN.ValidateForServe()
@@ -241,5 +264,15 @@ func TestServerExampleYAMLValidates(t *testing.T) {
 	}
 	if err := cfg.ValidateForServe(); err != nil {
 		t.Fatalf("server.example.yaml ValidateForServe 失败: %v", err)
+	}
+}
+
+func TestLoadRejectsExplicitNegativeDurationsAndLimits(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "neg.yaml")
+	if err := os.WriteFile(cfgPath, []byte("nacos:\n  skillTTL: -5m\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("期望 YAML 中显式负数 skillTTL 被拒绝而非静默覆写")
 	}
 }

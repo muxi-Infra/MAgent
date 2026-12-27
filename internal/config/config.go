@@ -64,12 +64,10 @@ func (s ServerConfig) ResolveMasterKeys() (string, map[string][]byte, error) {
 	}
 
 	if hasSingle {
-		if activeVer == "" {
-			activeVer = defaultMasterKeyVersion
+		if activeVer != "" && activeVer != defaultMasterKeyVersion {
+			return "", nil, fmt.Errorf("config: server.masterKey only supports default version %q; use server.masterKeys for version %q", defaultMasterKeyVersion, activeVer)
 		}
-		if err := validateKeyVersion(activeVer); err != nil {
-			return "", nil, err
-		}
+		activeVer = defaultMasterKeyVersion
 		raw, err := decodeBase64AES256Key(single, activeVer)
 		if err != nil {
 			return "", nil, err
@@ -216,45 +214,45 @@ func Default() Config {
 	return cfg
 }
 
-// ApplyDefaults 回填未设置的默认配置项。
+// ApplyDefaults 仅对未配置的零值项回填默认值，保留显式填写的负数以便 Validate 报错拦截。
 func (c *Config) ApplyDefaults() {
 	if strings.TrimSpace(c.Server.Addr) == "" {
 		c.Server.Addr = defaultListenAddr
 	}
-	if c.Server.ShutdownTimeout <= 0 {
+	if c.Server.ShutdownTimeout == 0 {
 		c.Server.ShutdownTimeout = defaultShutdownTimeout
 	}
 	if strings.TrimSpace(c.Server.Timezone) == "" {
 		c.Server.Timezone = defaultTimezone
 	}
-	if c.Nacos.SkillTTL <= 0 {
+	if c.Nacos.SkillTTL == 0 {
 		c.Nacos.SkillTTL = defaultSkillTTL
 	}
-	if c.ShellBerth.Timeout <= 0 {
+	if c.ShellBerth.Timeout == 0 {
 		c.ShellBerth.Timeout = defaultShellBerthTimeout
 	}
-	if c.ShellBerth.IdleAccountDays <= 0 {
+	if c.ShellBerth.IdleAccountDays == 0 {
 		c.ShellBerth.IdleAccountDays = defaultSandboxIdleAccountDays
 	}
-	if c.Limits.ApprovalTimeout <= 0 {
+	if c.Limits.ApprovalTimeout == 0 {
 		c.Limits.ApprovalTimeout = defaultApprovalTimeout
 	}
-	if c.Limits.SSEHeartbeatInterval <= 0 {
+	if c.Limits.SSEHeartbeatInterval == 0 {
 		c.Limits.SSEHeartbeatInterval = defaultSSEHeartbeatInterval
 	}
-	if c.Limits.MCPToolTimeout <= 0 {
+	if c.Limits.MCPToolTimeout == 0 {
 		c.Limits.MCPToolTimeout = defaultMCPToolTimeout
 	}
-	if c.Limits.MaxMCPToolTimeout <= 0 {
+	if c.Limits.MaxMCPToolTimeout == 0 {
 		c.Limits.MaxMCPToolTimeout = defaultMaxMCPToolTimeout
 	}
-	if c.Limits.MaxMCPResponseBytes <= 0 {
+	if c.Limits.MaxMCPResponseBytes == 0 {
 		c.Limits.MaxMCPResponseBytes = defaultMaxMCPResponseBytes
 	}
-	if c.Limits.RunEventBufferSize <= 0 {
+	if c.Limits.RunEventBufferSize == 0 {
 		c.Limits.RunEventBufferSize = defaultRunEventBufferSize
 	}
-	if c.Limits.DefaultUserConcurrentRuns <= 0 {
+	if c.Limits.DefaultUserConcurrentRuns == 0 {
 		c.Limits.DefaultUserConcurrentRuns = defaultUserMaxConcurrentRuns
 	}
 	// 单用户沙箱并发在 Phase 1 固定为 1，防止同一工作区清场竞争。
@@ -338,9 +336,10 @@ func (c *Config) ValidateForServe() error {
 	if dsn == "" {
 		return fmt.Errorf("config: mysql.dsn is required")
 	}
-	if _, err := mysqldriver.ParseDSN(dsn); err != nil {
+	parsedDSN, err := mysqldriver.ParseDSN(dsn)
+	if err != nil || strings.TrimSpace(parsedDSN.DBName) == "" {
 		// 仅返回脱敏提示，防止连接串内密码随错误透出。
-		return fmt.Errorf("config: invalid mysql.dsn format")
+		return fmt.Errorf("config: invalid mysql.dsn format (database name is required)")
 	}
 	if err := validateOSSForServe(c.OSS); err != nil {
 		return err
@@ -386,7 +385,7 @@ func validateShellBerthForServe(sb ShellBerthConfig) error {
 
 func validateHTTPURL(field, raw string) error {
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
 		return fmt.Errorf("config: %s must be a valid http or https URL", field)
 	}
 	return nil

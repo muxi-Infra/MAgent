@@ -17,11 +17,17 @@ import (
 
 const (
 	mysqlErrDuplicateKey = 1062
+	mysqlErrDeadlock     = 1213
+	deadlockMaxRetries   = 5
 	defaultPageSize      = 20
 	maxPageSize          = 100
+	defaultMaxOpenConns  = 32
+	defaultMaxIdleConns  = 8
+	defaultConnLifetime  = 30 * time.Minute
+	defaultConnIdleTime  = 5 * time.Minute
 )
 
-// NormalizeMySQLDSN 校验 MySQL DSN 合法性并强制补齐 parseTime=true 与 loc=UTC。
+// NormalizeMySQLDSN 校验 MySQL DSN 合法性（含非空库名）并强制补齐 parseTime=true 与 loc=UTC。
 // 校验失败时返回脱敏错误，避免连接串内密码随错误透出。
 func NormalizeMySQLDSN(dsn string) (string, error) {
 	trimmed := strings.TrimSpace(dsn)
@@ -29,8 +35,8 @@ func NormalizeMySQLDSN(dsn string) (string, error) {
 		return "", fmt.Errorf("%w: mysql dsn is required", ErrInvalidInput)
 	}
 	cfg, err := mysqldriver.ParseDSN(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("%w: invalid mysql dsn format", ErrInvalidInput)
+	if err != nil || strings.TrimSpace(cfg.DBName) == "" {
+		return "", fmt.Errorf("%w: invalid mysql dsn format (database name is required)", ErrInvalidInput)
 	}
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
@@ -64,6 +70,10 @@ func OpenMySQL(ctx context.Context, dsn string, ring *KeyRing) (*MySQLStore, err
 	if err != nil {
 		return nil, fmt.Errorf("storage: open mysql failed")
 	}
+	db.SetMaxOpenConns(defaultMaxOpenConns)
+	db.SetMaxIdleConns(defaultMaxIdleConns)
+	db.SetConnMaxLifetime(defaultConnLifetime)
+	db.SetConnMaxIdleTime(defaultConnIdleTime)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: ping mysql failed: %w", err)
@@ -632,7 +642,7 @@ func (s *MySQLStore) GetOrCreateSandboxAccount(ctx context.Context, appID, userI
 	acc.UserID = userID
 	acc.UpdatedAt = utcOrDefault(acc.UpdatedAt, time.Now().UTC())
 
-	apiKeyEnc, err := s.ring.EncryptString(aadSandboxAPIKey(acc.AccountID), acc.APIKey)
+	apiKeyEnc, err := s.ring.EncryptString(aadSandboxAPIKey(acc.AppID, acc.UserID, acc.AccountID), acc.APIKey)
 	if err != nil {
 		return SandboxAccount{}, err
 	}
@@ -643,8 +653,12 @@ func (s *MySQLStore) GetOrCreateSandboxAccount(ctx context.Context, appID, userI
 	)
 	if err != nil {
 		if isDuplicateKey(err) {
-			// 并发首次创建撞上 uk_app_user 唯一键时回读并返回胜出方记录。
-			return s.getSandboxAccountByAppUser(ctx, appID, userID)
+			// 并发首次创建撞上 uk_app_user 时回读胜出方记录；若撞的是跨租户主键 account_id 冲突则按 ErrAlreadyExists 返回。
+			existing, getErr := s.getSandboxAccountByAppUser(ctx, appID, userID)
+			if errors.Is(getErr, ErrNotFound) {
+				return SandboxAccount{}, fmt.Errorf("%w: sandbox account_id %q already exists", ErrAlreadyExists, acc.AccountID)
+			}
+			return existing, getErr
 		}
 		return SandboxAccount{}, err
 	}
@@ -669,6 +683,9 @@ func (s *MySQLStore) TouchSandboxAccount(ctx context.Context, accountID string, 
 }
 
 func (s *MySQLStore) ListStaleSandboxAccounts(ctx context.Context, inactiveBefore time.Time) ([]SandboxAccount, error) {
+	if inactiveBefore.IsZero() {
+		return nil, fmt.Errorf("%w: inactiveBefore is required", ErrInvalidInput)
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT account_id, app_id, user_id, api_key_enc, updated_at
 		FROM platform_sandbox_accounts
@@ -725,9 +742,10 @@ func (s *MySQLStore) CreatePersistentSession(ctx context.Context, rec SessionRec
 	if rec.SessionID == "" || rec.AppID == "" || rec.UserID == "" || rec.AgentID == "" {
 		return SessionView{}, fmt.Errorf("%w: session_id, app_id, user_id and agent_id are required", ErrInvalidInput)
 	}
+	header.ID = strings.TrimSpace(header.ID)
 	if header.ID == "" {
 		header.ID = rec.SessionID
-	} else if strings.TrimSpace(header.ID) != rec.SessionID {
+	} else if header.ID != rec.SessionID {
 		return SessionView{}, fmt.Errorf("%w: session header id mismatches session_id", ErrInvalidInput)
 	}
 	if header.Version == 0 {
@@ -965,6 +983,9 @@ func (s *MySQLStore) CreateRun(ctx context.Context, run RunRecord) error {
 	if run.Status == "" {
 		run.Status = RunStatusRunning
 	}
+	if err := validateRunStatus(run.Status, false); err != nil {
+		return err
+	}
 	run.StartedAt = utcOrDefault(run.StartedAt, time.Now().UTC())
 
 	_, err := s.db.ExecContext(ctx, `
@@ -989,8 +1010,11 @@ func (s *MySQLStore) CreateRun(ctx context.Context, run RunRecord) error {
 
 func (s *MySQLStore) FinishRun(ctx context.Context, runID string, finish RunFinish) error {
 	runID = strings.TrimSpace(runID)
-	if runID == "" || finish.Status == "" {
-		return fmt.Errorf("%w: run_id and status are required", ErrInvalidInput)
+	if runID == "" {
+		return fmt.Errorf("%w: run_id is required", ErrInvalidInput)
+	}
+	if err := validateRunStatus(finish.Status, true); err != nil {
+		return err
 	}
 	settledAt := utcOrDefault(finish.SettledAt, time.Now().UTC())
 	return s.withTx(ctx, func(tx *sql.Tx) error {
@@ -1065,26 +1089,41 @@ func (s *MySQLStore) AddDailyUsage(ctx context.Context, appID, statDate string, 
 	}
 	ts := utcOrDefault(at, time.Now().UTC())
 	var total int64
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO platform_daily_usage (app_id, stat_date, tokens_used, updated_at)
-			VALUES (?, ?, ?, ?)
-			ON DUPLICATE KEY UPDATE
-				tokens_used = tokens_used + VALUES(tokens_used),
-				updated_at = VALUES(updated_at)`,
-			appID, statDate, deltaTokens, ts,
-		); err != nil {
-			return err
+	var lastErr error
+	// 跨日首次并发写同一 (app_id, stat_date) 主键时 InnoDB 可能触发 1213 死锁，做有限退避重试。
+	for attempt := 0; attempt < deadlockMaxRetries; attempt++ {
+		lastErr = s.withTx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO platform_daily_usage (app_id, stat_date, tokens_used, updated_at)
+				VALUES (?, ?, ?, ?)
+				ON DUPLICATE KEY UPDATE
+					tokens_used = tokens_used + VALUES(tokens_used),
+					updated_at = VALUES(updated_at)`,
+				appID, statDate, deltaTokens, ts,
+			); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx,
+				`SELECT tokens_used FROM platform_daily_usage WHERE app_id = ? AND stat_date = ?`,
+				appID, statDate,
+			).Scan(&total)
+		})
+		if lastErr == nil {
+			return total, nil
 		}
-		return tx.QueryRowContext(ctx,
-			`SELECT tokens_used FROM platform_daily_usage WHERE app_id = ? AND stat_date = ?`,
-			appID, statDate,
-		).Scan(&total)
-	})
-	if err != nil {
-		return 0, err
+		if !isDeadlock(lastErr) || attempt == deadlockMaxRetries-1 {
+			return 0, lastErr
+		}
+		backoff := time.Duration(5<<attempt) * time.Millisecond
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return total, nil
+	return 0, lastErr
 }
 
 func (s *MySQLStore) AppendUsageLog(ctx context.Context, log UsageLog) error {
@@ -1227,7 +1266,7 @@ func (s *MySQLStore) scanSandboxAccountRow(sc rowScanner) (SandboxAccount, error
 	if err != nil {
 		return SandboxAccount{}, err
 	}
-	plain, err := s.ring.DecryptString(aadSandboxAPIKey(acc.AccountID), apiKeyEnc)
+	plain, err := s.ring.DecryptString(aadSandboxAPIKey(acc.AppID, acc.UserID, acc.AccountID), apiKeyEnc)
 	if err != nil {
 		return SandboxAccount{}, err
 	}
@@ -1261,13 +1300,32 @@ func aadMCPConfigs(appID string) []byte {
 	return []byte("platform_apps:" + appID + ":mcp_configs")
 }
 
-func aadSandboxAPIKey(accountID string) []byte {
-	return []byte("platform_sandbox_accounts:" + accountID + ":api_key")
+func aadSandboxAPIKey(appID, userID, accountID string) []byte {
+	return []byte(fmt.Sprintf("platform_sandbox_accounts:%d:%s:%d:%s:%s:api_key", len(appID), appID, len(userID), userID, accountID))
 }
 
 func isDuplicateKey(err error) bool {
 	var me *mysqldriver.MySQLError
 	return errors.As(err, &me) && me.Number == mysqlErrDuplicateKey
+}
+
+func isDeadlock(err error) bool {
+	var me *mysqldriver.MySQLError
+	return errors.As(err, &me) && me.Number == mysqlErrDeadlock
+}
+
+func validateRunStatus(status RunStatus, terminalOnly bool) error {
+	switch status {
+	case RunStatusSettled, RunStatusAborted, RunStatusError:
+		return nil
+	case RunStatusRunning:
+		if terminalOnly {
+			return fmt.Errorf("%w: finish run status cannot be %q", ErrInvalidInput, status)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid run status %q", ErrInvalidInput, status)
+	}
 }
 
 func normalizePage(page, pageSize int) (int, int, error) {

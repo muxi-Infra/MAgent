@@ -43,6 +43,10 @@ func TestLoadModelsRejectsInvalidCatalogs(t *testing.T) {
 			name: "invalid thinking level key",
 			yaml: "models:\n  - id: test\n    provider: openai\n    api: openai-completions\n    reasoning: true\n    thinkingLevelMap:\n      superhigh: high\n    contextWindow: 128000\n    maxTokens: 8192\n",
 		},
+		{
+			name: "invalid thinking level target",
+			yaml: "models:\n  - id: test\n    provider: openai\n    api: openai-completions\n    reasoning: true\n    thinkingLevelMap:\n      high: ultra\n    contextWindow: 128000\n    maxTokens: 8192\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -75,5 +79,20 @@ func TestLoadModelsDefaultCatalogFile(t *testing.T) {
 		if _, ok := found[want]; !ok {
 			t.Fatalf("默认 configs/models.yaml 缺少常见模型 %s", want)
 		}
+	}
+}
+
+func TestLoadModelsTrimsInputModalitiesInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.yaml")
+	raw := "models:\n  - id: m1\n    provider: openai\n    api: openai-completions\n    input: [\" text \", \" image \"]\n    contextWindow: 128000\n    maxTokens: 4096\n"
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := LoadModels(path)
+	if err != nil {
+		t.Fatalf("LoadModels 失败: %v", err)
+	}
+	if len(catalog.Models[0].Input) != 2 || catalog.Models[0].Input[0] != "text" || catalog.Models[0].Input[1] != "image" {
+		t.Fatalf("Input 模态未就地裁剪空白: %#v", catalog.Models[0].Input)
 	}
 }

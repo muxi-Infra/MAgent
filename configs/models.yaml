@@ -1,0 +1,96 @@
+# 平台全局模型元数据目录（不含任何业务密钥，由各业务线在 platform_apps.provider_configs 中托管独立凭据与 base_url 覆盖）
+# 字段名称与 pkg/ai.Model 保持 1:1 对齐；单价单位为人民币元 / 1M tokens。
+
+models:
+  - id: deepseek-chat
+    name: DeepSeek Chat
+    api: openai-completions
+    provider: openai
+    baseUrl: https://api.deepseek.com/v1
+    input: [text]
+    contextWindow: 128000
+    maxTokens: 8192
+    reasoning: false
+    cost:
+      input: 2.0
+      output: 8.0
+      cacheRead: 0.5
+      cacheWrite: 2.0
+
+  - id: deepseek-reasoner
+    name: DeepSeek Reasoner
+    api: openai-completions
+    provider: openai
+    baseUrl: https://api.deepseek.com/v1
+    input: [text]
+    contextWindow: 128000
+    maxTokens: 16384
+    reasoning: true
+    cost:
+      input: 4.0
+      output: 16.0
+      cacheRead: 1.0
+      cacheWrite: 4.0
+
+  - id: gpt-4o-mini
+    name: GPT-4o Mini
+    api: openai-completions
+    provider: openai
+    baseUrl: https://api.openai.com/v1
+    input: [text, image]
+    contextWindow: 128000
+    maxTokens: 16384
+    reasoning: false
+    cost:
+      input: 1.1
+      output: 4.4
+      cacheRead: 0.55
+      cacheWrite: 1.1
+
+  - id: gpt-4o
+    name: GPT-4o
+    api: openai-completions
+    provider: openai
+    baseUrl: https://api.openai.com/v1
+    input: [text, image]
+    contextWindow: 128000
+    maxTokens: 16384
+    reasoning: false
+    cost:
+      input: 18.0
+      output: 72.0
+      cacheRead: 9.0
+      cacheWrite: 18.0
+
+  - id: claude-sonnet-4-5
+    name: Claude Sonnet 4.5
+    api: anthropic-messages
+    provider: anthropic
+    baseUrl: https://api.anthropic.com
+    input: [text, image]
+    contextWindow: 200000
+    maxTokens: 16384
+    reasoning: true
+    promptCache:
+      short: 5m
+      long: 1h
+    cost:
+      input: 21.6
+      output: 108.0
+      cacheRead: 2.16
+      cacheWrite: 27.0
+
+  - id: gemini-2.5-flash
+    name: Gemini 2.5 Flash
+    api: google-generative-ai
+    provider: google
+    baseUrl: https://generativelanguage.googleapis.com
+    input: [text, image]
+    contextWindow: 1048576
+    maxTokens: 65536
+    reasoning: true
+    cost:
+      input: 2.16
+      output: 18.0
+      cacheRead: 0.54
+      cacheWrite: 2.16

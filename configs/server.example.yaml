@@ -2,18 +2,66 @@ server:
   addr: ":8080"
   shutdownTimeout: 30s
   adminToken: "${MAGENT_ADMIN_TOKEN}"
+  # 单版本主密钥简写（32 字节 Base64，可用 `openssl rand -base64 32` 生成；默认版本名 v1）。
+  # 多版本轮换时请改用 masterKeys + activeKeyVersion，且不可与 masterKey 同时设置。
+  masterKey: "${MAGENT_MASTER_KEY}"
+  # masterKeys:
+  #   v1: "${MAGENT_MASTER_KEY_V1}"
+  #   v2: "${MAGENT_MASTER_KEY_V2}"
+  # activeKeyVersion: "v2"
+  timezone: "Asia/Shanghai"
 
 mysql:
-  dsn: "${MAGENT_MYSQL_DSN}" # MySQL 连接串（Phase 1 平台表与底层会话持久化共用）
+  # Phase 1 平台 9 表与底层会话 2 表共用同一连接池（启动器会自动确保 parseTime=true&loc=UTC）
+  dsn: "${MAGENT_MYSQL_DSN}"
 
 nacos:
-  serverAddr: "" # 可选：Nacos 服务地址（如 nacos.internal:8848）
+  serverAddr: "" # 可选：Nacos 3.2+ 服务地址（如 nacos.internal:8848）
+  namespace: ""
+  username: "${MAGENT_NACOS_USERNAME}"
+  password: "${MAGENT_NACOS_PASSWORD}"
+  accessKey: "${MAGENT_NACOS_ACCESS_KEY}"
+  secretKey: "${MAGENT_NACOS_SECRET_KEY}"
+  cacheDir: "/var/cache/magent/skills"
+  skillTTL: 5m
+
+oss:
+  # 可选：启用上下文卸载对象存储时需同时配置 endpoint / bucket / accessKeyId / accessKeySecret
+  endpoint: ""
+  bucket: ""
+  accessKeyId: "${MAGENT_OSS_ACCESS_KEY_ID}"
+  accessKeySecret: "${MAGENT_OSS_ACCESS_KEY_SECRET}"
+  prefix: "magent-offload"
+
+shellBerth:
+  # 可选：启用云端代码沙箱时需同时配置 baseUrl 与 adminKey
+  baseUrl: ""
+  adminKey: "${MAGENT_SHELLBERTH_ADMIN_KEY}"
+  timeout: 30s
+  idleAccountDays: 30
+
+ssrf:
+  allowedDomains:
+    - "api.openai.com"
+    - "api.anthropic.com"
+    - "generativelanguage.googleapis.com"
+    - "api.deepseek.com"
+  allowedCidrs: []
+  blockedCidrs:
+    - "169.254.169.254/32"
 
 limits:
   maxTurns: 24
   maxToolCalls: 48
-  approvalTimeout: 300s
+  approvalTimeout: 120s
   sseHeartbeatInterval: 15s
+  mcpToolTimeout: 30s
+  maxMcpToolTimeout: 60s
+  maxMcpResponseBytes: 5242880 # 5 MiB
+  runEventBufferSize: 256
+  defaultUserConcurrentRuns: 3
+  userSandboxConcurrentRuns: 1 # Phase 1 固定为 1
 
-defaultProvider: openai
-defaultModel: gpt-4o-mini
+modelsFile: "configs/models.yaml"
+defaultProvider: "openai"
+defaultModel: "deepseek-chat"

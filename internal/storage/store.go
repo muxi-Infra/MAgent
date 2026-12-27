@@ -6,6 +6,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
@@ -134,13 +135,64 @@ type App struct {
 type AppView struct {
 	AppID           string                            `json:"app_id"`
 	Name            string                            `json:"name"`
-	AllowedModels   []string                          `json:"allowed_models"`
 	ProviderConfigs map[string]ProviderCredentialView `json:"provider_configs"`
 	MCPConfigs      map[string]MCPCredentialView      `json:"mcp_configs"`
 	AppPolicy
 	ActiveConfigID *int64    `json:"active_config_id,omitempty"`
 	Status         AppStatus `json:"status"`
 	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// View 将含明文凭据的 App 转换为脱敏 AppView（仅暴露密钥存在性与非敏感 Header 键名）。
+func (a App) View() AppView {
+	providers := make(map[string]ProviderCredentialView, len(a.ProviderConfigs))
+	for name, cfg := range a.ProviderConfigs {
+		providers[name] = ProviderCredentialView{
+			HasAPIKey: cfg.APIKey != "",
+			BaseURL:   cfg.BaseURL,
+		}
+	}
+	mcps := make(map[string]MCPCredentialView, len(a.MCPConfigs))
+	for name, cfg := range a.MCPConfigs {
+		var keys []string
+		if len(cfg.Headers) > 0 {
+			keys = make([]string, 0, len(cfg.Headers))
+			for k := range cfg.Headers {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+		}
+		mcps[name] = MCPCredentialView{
+			HasBearerToken: cfg.BearerToken != "",
+			HeaderKeys:     keys,
+		}
+	}
+	policy := a.AppPolicy
+	if policy.AllowedModels == nil {
+		policy.AllowedModels = []string{}
+	} else {
+		policy.AllowedModels = append([]string(nil), policy.AllowedModels...)
+	}
+	if policy.AllowedNacosGroups == nil {
+		policy.AllowedNacosGroups = []string{}
+	} else {
+		policy.AllowedNacosGroups = append([]string(nil), policy.AllowedNacosGroups...)
+	}
+	var activeID *int64
+	if a.ActiveConfigID != nil {
+		v := *a.ActiveConfigID
+		activeID = &v
+	}
+	return AppView{
+		AppID:           a.AppID,
+		Name:            a.Name,
+		ProviderConfigs: providers,
+		MCPConfigs:      mcps,
+		AppPolicy:       policy,
+		ActiveConfigID:  activeID,
+		Status:          a.Status,
+		UpdatedAt:       a.UpdatedAt,
+	}
 }
 
 // AppFilter 描述分页查询业务列表的条件。
@@ -298,6 +350,7 @@ type PlatformStore interface {
 	CreateApp(ctx context.Context, app App) (AppView, error)
 	GetApp(ctx context.Context, appID string) (App, error)
 	GetAppByTokenHash(ctx context.Context, tokenHash string) (App, error)
+	ListActiveApps(ctx context.Context) ([]App, error)
 	ListApps(ctx context.Context, filter AppFilter) ([]AppView, int, error)
 	PatchApp(ctx context.Context, appID string, patch AppPatch) (AppView, error)
 	RotateAppToken(ctx context.Context, appID, newTokenHash string, rotatedAt time.Time) error

@@ -11,8 +11,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	mysqlstore "github.com/muxi-Infra/MAgent/pkg/session/store/mysql"
@@ -135,7 +138,7 @@ func exampleApp(id string) App {
 	return App{AppID: id, Name: "name-" + id, TokenHash: "hash-" + id, CreatedAt: testTime,
 		ProviderConfigs: map[string]ProviderCredential{"p": {APIKey: "private-api", BaseURL: "https://example.com"}},
 		MCPConfigs:      map[string]MCPCredential{"m": {BearerToken: "private-token", Headers: map[string]string{"X-B": "private-header", "X-A": "a"}}},
-		AppPolicy:       AppPolicy{AllowedModels: []string{"p/m"}},
+		AppPolicy:       AppPolicy{AllowedModels: []string{"p/m"}, MaxQPS: DefaultAppMaxQPS, DailyTokenLimit: DefaultAppDailyTokenLimit},
 	}
 }
 
@@ -163,6 +166,21 @@ func TestMySQLProviderBaseURL(t *testing.T) {
 	checkError(t, err, nil)
 	if got.ProviderConfigs["p"] != exampleApp("a").ProviderConfigs["p"] {
 		t.Fatal("invalid endpoint persisted")
+	}
+}
+
+func TestCreateAppZeroQuotas(t *testing.T) {
+	s, _ := testStore(t)
+	app := App{AppID: "a", Name: "业务 A", TokenHash: "hash"}
+	view, err := s.CreateApp(t.Context(), app)
+	checkError(t, err, nil)
+	got, err := s.GetApp(t.Context(), app.AppID)
+	checkError(t, err, nil)
+	for _, policy := range []AppPolicy{view.AppPolicy, got.AppPolicy} {
+		if policy.MaxQPS != 0 || policy.DailyTokenLimit != 0 ||
+			policy.MaxConcurrentRuns != DefaultAppMaxConcurrentRuns || policy.MaxUserConcurrentRuns != DefaultAppMaxUserConcurrentRuns {
+			t.Fatalf("unexpected quotas: %+v", policy)
+		}
 	}
 }
 
@@ -321,9 +339,14 @@ func TestMySQLConfigs(t *testing.T) {
 	if first.ID <= 0 || !reflect.DeepEqual(inline, saved) {
 		t.Fatal("inline config round trip failed")
 	}
-	remote, err := s.CreateConfig(ctx, AppConfig{AppID: "a", Name: "remote", ConfigMode: ConfigModeNacos,
-		NacosNamespace: ptr("prod"), NacosGroup: ptr("g"), NacosDataID: ptr("id"), CreatedAt: testTime})
+	cfg := AppConfig{AppID: "a", Name: "远程 配置", ConfigMode: ConfigModeNacos,
+		NacosNamespace: ptr("prod"), NacosGroup: ptr("g"), NacosDataID: ptr("id"), CreatedAt: testTime}
+	remote, err := s.CreateConfig(ctx, cfg)
 	checkError(t, err, nil)
+	*cfg.NacosNamespace, *cfg.NacosGroup, *cfg.NacosDataID = "other", "other", "other"
+	if *remote.NacosNamespace != "prod" || *remote.NacosGroup != "g" || *remote.NacosDataID != "id" {
+		t.Fatal("config summary shares Nacos fields with caller")
+	}
 	if remote.ID <= first.ID {
 		t.Fatal("non-increasing config ID")
 	}
@@ -398,6 +421,46 @@ func TestTenantLookupsRejectTrailingSpace(t *testing.T) {
 	checkError(t, err, ErrInvalidInput)
 	_, err = s.GetDailyUsage(ctx, "a ", "2026-12-25")
 	checkError(t, err, ErrInvalidInput)
+}
+
+func TestMySQLSafeIdentifiersAndNames(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	app := exampleApp("v1.0:beta")
+	app.Name = "测试 业务"
+	app.AllowedModels = []string{"openai/gpt-4.1", "aws/anthropic.claude:0", "gpt-4o-mini"}
+	_, err := s.CreateApp(ctx, app)
+	checkError(t, err, nil)
+	rec := SessionRecord{AppID: app.AppID, UserID: "alice@example.com", SessionID: "s+1", AgentID: "gpt-4.1"}
+	_, err = s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
+	checkError(t, err, nil)
+	for _, bad := range []string{"a\nb", "a\rb", "a\x00b", "a\tb", "a\u0080b", "a b", "a\u3000b", "a/b", "a\\b", "a..b", "..", "."} {
+		_, err = s.GetApp(ctx, bad)
+		checkError(t, err, ErrInvalidInput)
+		_, err = s.GetSession(ctx, app.AppID, rec.UserID, bad)
+		checkError(t, err, ErrInvalidInput)
+		checkError(t, s.FinishRun(ctx, "r", RunFinish{Status: RunStatusError, StopReason: bad}), ErrInvalidInput)
+		checkError(t, s.AppendApprovalLog(ctx, ApprovalLog{AppID: "a", RunID: "r", UserID: "u", SessionID: "s",
+			ToolName: "tool", ToolCallID: bad, Decision: ApprovalDecisionApproved}), ErrInvalidInput)
+		_, err = s.CreateConfig(ctx, AppConfig{AppID: app.AppID, Name: "配置 A", ConfigMode: ConfigModeNacos,
+			NacosGroup: ptr(bad), NacosDataID: ptr("data")})
+		checkError(t, err, ErrInvalidInput)
+	}
+	for _, bad := range []string{"a\nb", "a\x00b", "a\tb", "a\u0080b", " a", "a "} {
+		a := exampleApp("other")
+		a.Name = bad
+		_, err = s.CreateApp(ctx, a)
+		checkError(t, err, ErrInvalidInput)
+		_, err = s.CreateConfig(ctx, AppConfig{AppID: app.AppID, Name: bad, ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []")})
+		checkError(t, err, ErrInvalidInput)
+	}
+	for _, patch := range []AppPatch{
+		{AllowedNacosGroups: &[]string{"a b"}}, {AllowedModels: &[]string{"a b/m"}},
+		{AllowedModels: &[]string{"p/m/x"}}, {AllowedModels: &[]string{"p/.."}},
+	} {
+		_, err = s.PatchApp(ctx, app.AppID, patch)
+		checkError(t, err, ErrInvalidInput)
+	}
 }
 
 func TestMySQLIdentifierBounds(t *testing.T) {
@@ -512,6 +575,88 @@ func TestIdempotentUpdatesChangedRowsOnly(t *testing.T) {
 	checkError(t, s.RotateAppToken(ctx, "missing", "other-hash", at), ErrNotFound)
 }
 
+func TestSandboxAccountSingleCreatorAndCanceledWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := testStore(t)
+		ctx := t.Context()
+		want := SandboxAccount{AppID: "a", UserID: "u", AccountID: "acct", APIKey: "key", UpdatedAt: testTime}
+		var calls atomic.Int32
+		release := make(chan struct{})
+		initFn := func(context.Context) (SandboxAccount, error) {
+			calls.Add(1)
+			<-release
+			return want, nil
+		}
+		const callers = 8
+		accounts := make(chan SandboxAccount, callers)
+		create := func() {
+			got, err := s.GetOrCreateSandboxAccount(ctx, "a", "u", initFn)
+			if err != nil {
+				t.Errorf("create account: %v", err)
+			}
+			accounts <- got
+		}
+		go create()
+		synctest.Wait() // 首个请求已进入 initFn，保持未落库状态。
+		for range callers - 1 {
+			go create()
+		}
+		waitCtx, cancel := context.WithCancel(ctx)
+		canceled := make(chan error, 1)
+		go func() {
+			_, err := s.GetOrCreateSandboxAccount(waitCtx, "a", "u", initFn)
+			canceled <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-canceled:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("waiter returned %v, want context.Canceled", err)
+			}
+		default:
+			t.Error("canceled waiter blocked on creator")
+		}
+		close(release)
+		for range callers {
+			if got := <-accounts; got != want {
+				t.Error("caller did not receive the created account")
+			}
+		}
+		if calls.Load() != 1 || len(s.sandboxLocks) != 0 {
+			t.Fatalf("init calls = %d, remaining locks = %d", calls.Load(), len(s.sandboxLocks))
+		}
+	})
+}
+
+func TestSandboxAccountIndependentOwners(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := testStore(t)
+		owners := [][2]string{{"a", "u"}, {"a", "v"}, {"b", "u"}}
+		entered := make(chan struct{}, len(owners))
+		release := make(chan struct{})
+		for _, key := range owners {
+			go func() {
+				_, err := s.GetOrCreateSandboxAccount(t.Context(), key[0], key[1], func(context.Context) (SandboxAccount, error) {
+					entered <- struct{}{}
+					<-release
+					return SandboxAccount{AccountID: key[0] + key[1], APIKey: "key"}, nil
+				})
+				if err != nil {
+					t.Errorf("owner %v: %v", key, err)
+				}
+			}()
+		}
+		synctest.Wait()
+		if len(entered) != len(owners) {
+			t.Error("different owners blocked each other")
+		}
+		close(release)
+		synctest.Wait()
+	})
+}
+
 func TestMySQLSandboxAccounts(t *testing.T) {
 	s, d := testStore(t)
 	ctx := t.Context()
@@ -522,7 +667,9 @@ func TestMySQLSandboxAccounts(t *testing.T) {
 	checkError(t, err, initErr)
 	_, err = s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) { return SandboxAccount{AccountID: "x"}, nil })
 	checkError(t, err, ErrInvalidInput)
-	// 两个调用均已读到空行才允许 INSERT，保证其中一次触发 1062。
+	// 两个独立 Store 共享同一数据库，均读到空行后才允许 INSERT，保证触发 1062。
+	other, err := NewMySQLPlatformStore(s.DB(), s.cipher)
+	checkError(t, err, nil)
 	var ready sync.WaitGroup
 	ready.Add(2)
 	type outcome struct {
@@ -530,9 +677,9 @@ func TestMySQLSandboxAccounts(t *testing.T) {
 		err     error
 	}
 	results := make(chan outcome, 2)
-	for i := range 2 {
+	for i, client := range []*MySQLPlatformStore{s, other} {
 		go func() {
-			acct, err := s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
+			acct, err := client.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
 				ready.Done()
 				ready.Wait()
 				return SandboxAccount{AccountID: fmt.Sprintf("account-%d", i), APIKey: fmt.Sprintf("sandbox-secret-%d", i), UpdatedAt: testTime}, nil
@@ -703,6 +850,70 @@ func TestMySQLPersistentSessions(t *testing.T) {
 
 func exampleRun(id string) RunRecord {
 	return RunRecord{RunID: id, AppID: "a", UserID: "u", SessionID: "s1", AgentID: "agent", InstanceID: "pod-" + id, StartedAt: testTime}
+}
+
+func TestMySQLTextValidation(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	rec := SessionRecord{AppID: "a", UserID: "u", SessionID: "s", AgentID: "agent"}
+	for _, bad := range []string{strings.Repeat("父", 129), "a\xff", "a/b", "a b", "a..b"} {
+		_, err := s.CreatePersistentSession(ctx, rec, store.SessionHeader{ParentSession: bad})
+		checkError(t, err, ErrInvalidInput)
+	}
+	for _, bad := range []string{strings.Repeat("题", 256), "a\xff", "a\x00b", "a\rb", "a\nb", "a\u0080b"} {
+		rec.Title = bad
+		_, err := s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
+		checkError(t, err, ErrInvalidInput)
+	}
+	rec.Title = strings.Repeat("题", 255)
+	run := exampleRun("r")
+	log := ApprovalLog{AppID: "a", UserID: "u", SessionID: "s", RunID: "r",
+		ToolCallID: "call", ToolName: "tool", Decision: ApprovalDecisionApproved}
+	maxText := strings.Repeat("字", 65535/3)
+	for _, bad := range []string{maxText + "x", "a\xff", "a\x00b"} {
+		_, err := s.CreatePersistentSession(ctx, rec, store.SessionHeader{Cwd: bad})
+		checkError(t, err, ErrInvalidInput)
+		run.ErrorMessage, log.Reason = bad, bad
+		checkError(t, s.CreateRun(ctx, run), ErrInvalidInput)
+		checkError(t, s.AppendApprovalLog(ctx, log), ErrInvalidInput)
+	}
+	_, err := s.CreatePersistentSession(ctx, rec, store.SessionHeader{ParentSession: strings.Repeat("父", 128), Cwd: maxText})
+	checkError(t, err, nil)
+	run.ErrorMessage, log.Reason = maxText, maxText
+	checkError(t, s.CreateRun(ctx, run), nil)
+	checkError(t, s.AppendApprovalLog(ctx, log), nil)
+	log.Arguments = "{\"key\":\"\xff\"}"
+	checkError(t, s.AppendApprovalLog(ctx, log), ErrInvalidInput)
+}
+
+func TestRunSettlementSanitizesErrorMessage(t *testing.T) {
+	s, d := testStore(t)
+	ctx := t.Context()
+	prefix := "错\x00\xff误"
+	want := "错\uFFFD误"
+	padding := strings.Repeat("x", 65535-len(want)-2)
+	for i, tc := range []struct{ input, want string }{
+		{prefix, want},
+		{prefix + padding + "中文", want + padding},
+		{strings.Repeat("a", 65536), strings.Repeat("a", 65535)},
+	} {
+		finish, stale := fmt.Sprintf("finish-%d", i), fmt.Sprintf("stale-%d", i)
+		checkError(t, s.CreateRun(ctx, exampleRun(finish)), nil)
+		checkError(t, s.CreateRun(ctx, exampleRun(stale)), nil)
+		checkError(t, s.FinishRun(ctx, finish, RunFinish{Status: RunStatusError, ErrorMessage: tc.input}), nil)
+		n, err := s.ConvergeStaleRuns(ctx, tc.input, testTime)
+		checkError(t, err, nil)
+		if n != 1 {
+			t.Fatalf("converged %d runs, want 1", n)
+		}
+		for _, id := range []string{finish, stale} {
+			row := record(t, d, "platform_runs", id)
+			got := row["error_message"].(string)
+			if row["status"] != "error" || row["settled_at"] == nil || got != tc.want || !utf8.ValidString(got) || len(got) > 65535 {
+				t.Fatalf("%s: status = %v, error message length = %d", id, row["status"], len(got))
+			}
+		}
+	}
 }
 
 func TestMySQLRunLifecycle(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -92,6 +93,9 @@ type MySQLPlatformStore struct {
 	closeDB   bool
 	closeOnce sync.Once
 	closeErr  error
+
+	sandboxMu    sync.Mutex
+	sandboxLocks map[[2]string]*sandboxLock
 }
 
 var _ PlatformStore = (*MySQLPlatformStore)(nil)
@@ -108,7 +112,7 @@ func NewMySQLPlatformStore(db *sql.DB, cipher *Cipher, opts ...MySQLOption) (*My
 	if db == nil || cipher == nil || cipher.keys[cipher.active] == nil {
 		return nil, ErrInvalidInput
 	}
-	s := &MySQLPlatformStore{db: db, cipher: cipher}
+	s := &MySQLPlatformStore{db: db, cipher: cipher, sandboxLocks: make(map[[2]string]*sandboxLock)}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -206,18 +210,38 @@ func (s *MySQLPlatformStore) checkUpdated(ctx context.Context, result sql.Result
 	return dbError(s.db.QueryRowContext(ctx, lookup, id).Scan(&found))
 }
 
-// 按 VARCHAR 字符数校验，拒绝 PAD SPACE 排序规则下与原标识等值的尾空格。
-func validField(value string, limit int) bool {
-	return utf8.ValidString(value) && value == strings.TrimSpace(value) && utf8.RuneCountInString(value) <= limit
-}
-
-func validIDs(limit int, fields ...string) bool {
-	for _, value := range fields {
-		if value == "" || !validField(value, limit) {
+// 标识可用作 OSS 键的一段。可选字段允许空值，必填字段由 validSafeIDs 检查。
+func validSafeField(value string, limit int) bool {
+	if value == "." || strings.Contains(value, "..") || strings.ContainsAny(value, "/\\") ||
+		!utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}
 	}
 	return true
+}
+
+func validSafeIDs(limit int, fields ...string) bool {
+	for _, value := range fields {
+		if value == "" || !validSafeField(value, limit) {
+			return false
+		}
+	}
+	return true
+}
+
+func validDisplayName(value string, limit int) bool {
+	return value != "" && value == strings.TrimSpace(value) && utf8.ValidString(value) &&
+		utf8.RuneCountInString(value) <= limit && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+const maxMySQLTextBytes = 65535
+
+func validMySQLText(s string) bool {
+	return len(s) <= maxMySQLTextBytes && utf8.ValidString(s) && !strings.ContainsRune(s, '\x00')
 }
 
 // platform_* 的 DATETIME(3) 统一存 UTC，确保写入返回值与重读结果一致。

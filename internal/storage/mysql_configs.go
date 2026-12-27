@@ -7,12 +7,20 @@ import (
 	"time"
 )
 
+func cloneStringPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	s := *v
+	return &s
+}
+
 func (s *MySQLPlatformStore) CreateConfig(ctx context.Context, cfg AppConfig) (AppConfigSummary, error) {
-	if !validIDs(64, cfg.AppID) || !validIDs(128, cfg.Name) {
+	if !validSafeIDs(64, cfg.AppID) || !validDisplayName(cfg.Name, 128) {
 		return AppConfigSummary{}, ErrInvalidInput
 	}
 	for _, field := range []*string{cfg.NacosNamespace, cfg.NacosGroup, cfg.NacosDataID} {
-		if field != nil && !validIDs(128, *field) {
+		if field != nil && !validSafeIDs(128, *field) {
 			return AppConfigSummary{}, ErrInvalidInput
 		}
 	}
@@ -42,14 +50,16 @@ func (s *MySQLPlatformStore) CreateConfig(ctx context.Context, cfg AppConfig) (A
 	}
 	return AppConfigSummary{
 		ID: id, Name: cfg.Name, ConfigMode: cfg.ConfigMode, CreatedAt: cfg.CreatedAt,
-		NacosNamespace: cfg.NacosNamespace, NacosGroup: cfg.NacosGroup, NacosDataID: cfg.NacosDataID,
+		NacosNamespace: cloneStringPtr(cfg.NacosNamespace),
+		NacosGroup:     cloneStringPtr(cfg.NacosGroup),
+		NacosDataID:    cloneStringPtr(cfg.NacosDataID),
 	}, nil
 }
 
 const configMatch = appMatch + " AND id = ?"
 
 func (s *MySQLPlatformStore) GetConfig(ctx context.Context, appID string, configID int64) (AppConfig, error) {
-	if !validIDs(64, appID) {
+	if !validSafeIDs(64, appID) {
 		return AppConfig{}, ErrInvalidInput
 	}
 	var cfg AppConfig
@@ -61,7 +71,7 @@ func (s *MySQLPlatformStore) GetConfig(ctx context.Context, appID string, config
 }
 
 func (s *MySQLPlatformStore) ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]AppConfigSummary, int, error) {
-	if !validIDs(64, appID) {
+	if !validSafeIDs(64, appID) {
 		return nil, 0, ErrInvalidInput
 	}
 	return listPage(ctx, s.db, page, pageSize,
@@ -75,7 +85,7 @@ func (s *MySQLPlatformStore) ListConfigs(ctx context.Context, appID string, page
 }
 
 func (s *MySQLPlatformStore) SetActiveConfig(ctx context.Context, appID string, configID int64) error {
-	if !validIDs(64, appID) {
+	if !validSafeIDs(64, appID) {
 		return ErrInvalidInput
 	}
 	return s.transact(ctx, func(tx *sql.Tx) error {
@@ -97,7 +107,7 @@ func (s *MySQLPlatformStore) SetActiveConfig(ctx context.Context, appID string, 
 }
 
 func (s *MySQLPlatformStore) GetSnapshot(ctx context.Context, appID string) (AppSnapshot, error) {
-	if !validIDs(64, appID) {
+	if !validSafeIDs(64, appID) {
 		return AppSnapshot{}, ErrInvalidInput
 	}
 	var snap AppSnapshot
@@ -108,7 +118,7 @@ func (s *MySQLPlatformStore) GetSnapshot(ctx context.Context, appID string) (App
 }
 
 func (s *MySQLPlatformStore) UpsertSnapshot(ctx context.Context, snap AppSnapshot) error {
-	if !validIDs(64, snap.AppID) || snap.ConfigID <= 0 {
+	if !validSafeIDs(64, snap.AppID) || snap.ConfigID <= 0 {
 		return ErrInvalidInput
 	}
 	at := platformTime(snap.UpdatedAt)

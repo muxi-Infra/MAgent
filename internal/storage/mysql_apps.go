@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+// 与 DDL 默认值一致。QPS 和日 Token 限额允许为零，调用方需要默认值时显式传入。
+const (
+	DefaultAppMaxQPS                = 50
+	DefaultAppMaxConcurrentRuns     = 100
+	DefaultAppMaxUserConcurrentRuns = 3
+	DefaultAppDailyTokenLimit       = 10_000_000
+)
+
 const appColumns = `app_id, name, token_hash, allowed_models, provider_configs, mcp_configs,
     allowed_nacos_groups, active_config_id, max_qps, max_concurrent_runs, max_user_concurrent_runs,
     daily_token_limit, status, created_at, updated_at`
@@ -20,14 +28,25 @@ type appData struct {
 }
 
 func (s *MySQLPlatformStore) encodeApp(app App, data appData) (appData, error) {
-	if !validIDs(64, app.AppID) || !validIDs(128, app.Name, app.TokenHash) ||
+	if !validSafeIDs(64, app.AppID) || !validDisplayName(app.Name, 128) || !validSafeIDs(128, app.TokenHash) ||
+		!validSafeIDs(128, app.AllowedNacosGroups...) ||
 		(app.Status != AppStatusActive && app.Status != AppStatusDisabled) ||
 		app.MaxQPS < 0 || app.DailyTokenLimit < 0 || app.MaxUserConcurrentRuns < 1 ||
 		app.MaxUserConcurrentRuns > app.MaxConcurrentRuns {
 		return appData{}, ErrInvalidInput
 	}
+	// 白名单使用 provider/model 时分别校验两段，单独的模型 ID 沿用相同规则。
+	for _, entry := range app.AllowedModels {
+		provider, model, qualified := strings.Cut(entry, "/")
+		if !qualified {
+			model = entry
+		}
+		if (qualified && !validSafeIDs(64, provider)) || !validSafeIDs(128, model) {
+			return appData{}, ErrInvalidInput
+		}
+	}
 	for provider, cred := range app.ProviderConfigs {
-		if !validIDs(64, provider) {
+		if !validSafeIDs(64, provider) {
 			return appData{}, ErrInvalidInput
 		}
 		if cred.BaseURL != "" {
@@ -69,17 +88,11 @@ func (s *MySQLPlatformStore) CreateApp(ctx context.Context, app App) (AppView, e
 	if len(app.AllowedNacosGroups) == 0 {
 		app.AllowedNacosGroups = []string{app.AppID}
 	}
-	if app.MaxQPS == 0 {
-		app.MaxQPS = 50
-	}
 	if app.MaxConcurrentRuns == 0 {
-		app.MaxConcurrentRuns = 100
+		app.MaxConcurrentRuns = DefaultAppMaxConcurrentRuns
 	}
 	if app.MaxUserConcurrentRuns == 0 {
-		app.MaxUserConcurrentRuns = 3
-	}
-	if app.DailyTokenLimit == 0 {
-		app.DailyTokenLimit = 10_000_000
+		app.MaxUserConcurrentRuns = DefaultAppMaxUserConcurrentRuns
 	}
 	app.CreatedAt = platformTime(app.CreatedAt)
 	if app.UpdatedAt.IsZero() {
@@ -127,14 +140,14 @@ func (s *MySQLPlatformStore) scanApp(row scanner, data *appData) (App, error) {
 const selectApp = "SELECT " + appColumns + " FROM platform_apps WHERE "
 
 func (s *MySQLPlatformStore) GetApp(ctx context.Context, appID string) (App, error) {
-	if !validIDs(64, appID) {
+	if !validSafeIDs(64, appID) {
 		return App{}, ErrInvalidInput
 	}
 	return s.scanApp(s.db.QueryRowContext(ctx, selectApp+appMatch, appID), &appData{})
 }
 
 func (s *MySQLPlatformStore) GetAppByTokenHash(ctx context.Context, tokenHash string) (App, error) {
-	if !validIDs(128, tokenHash) {
+	if !validSafeIDs(128, tokenHash) {
 		return App{}, ErrInvalidInput
 	}
 	return s.scanApp(s.db.QueryRowContext(ctx, selectApp+"token_hash = ?", tokenHash), &appData{})
@@ -167,7 +180,7 @@ func applyField[T any](dst *T, patch *T) {
 }
 
 func (s *MySQLPlatformStore) PatchApp(ctx context.Context, appID string, patch AppPatch) (AppView, error) {
-	if !validIDs(64, appID) {
+	if !validSafeIDs(64, appID) {
 		return AppView{}, ErrInvalidInput
 	}
 	var view AppView
@@ -214,7 +227,7 @@ func (s *MySQLPlatformStore) PatchApp(ctx context.Context, appID string, patch A
 }
 
 func (s *MySQLPlatformStore) RotateAppToken(ctx context.Context, appID, newTokenHash string, rotatedAt time.Time) error {
-	if !validIDs(64, appID) || !validIDs(128, newTokenHash) {
+	if !validSafeIDs(64, appID) || !validSafeIDs(128, newTokenHash) {
 		return ErrInvalidInput
 	}
 	result, err := s.db.ExecContext(ctx, "UPDATE platform_apps SET token_hash = ?, updated_at = ? WHERE "+appMatch,

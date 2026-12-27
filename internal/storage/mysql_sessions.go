@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
@@ -35,8 +37,9 @@ func (s *MySQLPlatformStore) CreatePersistentSession(ctx context.Context, rec Se
 	if header.Profile == "" {
 		header.Profile = rec.AgentID
 	}
-	if !validIDs(64, rec.AppID, rec.AgentID) || !validIDs(128, rec.SessionID, rec.UserID) ||
-		header.Profile != rec.AgentID || !utf8.ValidString(rec.Title) || utf8.RuneCountInString(rec.Title) > 255 ||
+	if !validSafeIDs(64, rec.AppID, rec.AgentID) || !validSafeIDs(128, rec.SessionID, rec.UserID) ||
+		header.Profile != rec.AgentID || !validSafeField(header.ParentSession, 128) || !validMySQLText(header.Cwd) ||
+		!utf8.ValidString(rec.Title) || utf8.RuneCountInString(rec.Title) > 255 || strings.IndexFunc(rec.Title, unicode.IsControl) >= 0 ||
 		(rec.Status != SessionStatusActive && rec.Status != SessionStatusArchived) {
 		return SessionView{}, ErrInvalidInput
 	}
@@ -77,7 +80,7 @@ func (s *MySQLPlatformStore) CreatePersistentSession(ctx context.Context, rec Se
 }
 
 func (s *MySQLPlatformStore) GetSession(ctx context.Context, appID, userID, sessionID string) (SessionRecord, error) {
-	if !validIDs(64, appID) || !validIDs(128, userID, sessionID) {
+	if !validSafeIDs(64, appID) || !validSafeIDs(128, userID, sessionID) {
 		return SessionRecord{}, ErrInvalidInput
 	}
 	return scanSession(s.db.QueryRowContext(ctx, selectSession, appID, userID, sessionID))
@@ -87,7 +90,7 @@ func (s *MySQLPlatformStore) ListSessions(ctx context.Context, appID, userID str
 	if status == "" {
 		status = SessionStatusActive
 	}
-	if !validIDs(64, appID) || !validIDs(128, userID) || (status != SessionStatusActive && status != SessionStatusArchived) {
+	if !validSafeIDs(64, appID) || !validSafeIDs(128, userID) || (status != SessionStatusActive && status != SessionStatusArchived) {
 		return nil, 0, ErrInvalidInput
 	}
 	return listPage(ctx, s.db, page, pageSize, sessionColumns, "platform_sessions WHERE "+ownerMatch+" AND status = ?",
@@ -98,7 +101,7 @@ func (s *MySQLPlatformStore) ListSessions(ctx context.Context, appID, userID str
 }
 
 func (s *MySQLPlatformStore) ArchiveSession(ctx context.Context, appID, userID, sessionID string, at time.Time) (SessionView, error) {
-	if !validIDs(64, appID) || !validIDs(128, userID, sessionID) {
+	if !validSafeIDs(64, appID) || !validSafeIDs(128, userID, sessionID) {
 		return SessionView{}, ErrInvalidInput
 	}
 	var rec SessionRecord
@@ -120,7 +123,7 @@ func (s *MySQLPlatformStore) ArchiveSession(ctx context.Context, appID, userID, 
 }
 
 func (s *MySQLPlatformStore) TouchSession(ctx context.Context, sessionID string, at time.Time) error {
-	if !validIDs(128, sessionID) {
+	if !validSafeIDs(128, sessionID) {
 		return ErrInvalidInput
 	}
 	result, err := s.db.ExecContext(ctx, "UPDATE platform_sessions SET updated_at = ? WHERE session_id = ?",

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+	"unicode/utf8"
 )
 
 // StatDateInLocation 按平台固定时区切日。未提供时区时使用 UTC，避免依赖宿主机。
@@ -20,7 +21,7 @@ const selectDaily = "SELECT tokens_used FROM platform_daily_usage WHERE " + appM
 
 func validDay(appID, statDate string) bool {
 	day, err := time.Parse(time.DateOnly, statDate)
-	return validIDs(64, appID) && err == nil && day.Year() >= 1000
+	return validSafeIDs(64, appID) && err == nil && day.Year() >= 1000
 }
 
 func (s *MySQLPlatformStore) GetDailyUsage(ctx context.Context, appID, statDate string) (int64, error) {
@@ -58,8 +59,8 @@ func (s *MySQLPlatformStore) AddDailyUsage(ctx context.Context, appID, statDate 
 }
 
 func (s *MySQLPlatformStore) AppendUsageLog(ctx context.Context, log UsageLog) error {
-	if !validIDs(64, log.AppID, log.AgentID, log.Provider) || !validIDs(128, log.RunID, log.UserID, log.SessionID, log.Model) ||
-		!validField(log.Status, 32) || !validField(log.TraceID, 128) ||
+	if !validSafeIDs(64, log.AppID, log.AgentID, log.Provider) || !validSafeIDs(128, log.RunID, log.UserID, log.SessionID, log.Model) ||
+		!validSafeField(log.Status, 32) || !validSafeField(log.TraceID, 128) ||
 		(log.UsageType != UsageTypeInference && log.UsageType != UsageTypeCompaction) ||
 		!log.validTokens() || log.DurationMS < 0 {
 		return ErrInvalidInput
@@ -75,7 +76,7 @@ func (s *MySQLPlatformStore) AppendUsageLog(ctx context.Context, log UsageLog) e
 }
 
 func (s *MySQLPlatformStore) AppendApprovalLog(ctx context.Context, log ApprovalLog) error {
-	if !validIDs(64, log.AppID) || !validIDs(128, log.RunID, log.UserID, log.SessionID, log.ToolCallID, log.ToolName) {
+	if !validSafeIDs(64, log.AppID) || !validSafeIDs(128, log.RunID, log.UserID, log.SessionID, log.ToolCallID, log.ToolName) {
 		return ErrInvalidInput
 	}
 	switch log.Decision {
@@ -86,7 +87,7 @@ func (s *MySQLPlatformStore) AppendApprovalLog(ctx context.Context, log Approval
 	if log.Arguments == "" {
 		log.Arguments = "{}"
 	}
-	if !json.Valid([]byte(log.Arguments)) {
+	if !validMySQLText(log.Reason) || !utf8.ValidString(log.Arguments) || !json.Valid([]byte(log.Arguments)) {
 		return ErrInvalidInput
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO platform_approval_logs

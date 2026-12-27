@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrConflict 表示现有记录的状态不允许本次写入。
@@ -22,8 +24,9 @@ func (s *MySQLPlatformStore) CreateRun(ctx context.Context, run RunRecord) error
 	if run.Status == "" {
 		run.Status = RunStatusRunning
 	}
-	if !validIDs(64, run.AppID, run.AgentID) || !validIDs(128, run.RunID, run.UserID, run.SessionID) ||
-		!validField(run.InstanceID, 128) || !validField(run.StopReason, 64) || !run.validTokens() ||
+	if !validSafeIDs(64, run.AppID, run.AgentID) || !validSafeIDs(128, run.RunID, run.UserID, run.SessionID) ||
+		!validSafeField(run.InstanceID, 128) || !validSafeField(run.StopReason, 64) ||
+		!validMySQLText(run.ErrorMessage) || !run.validTokens() ||
 		(run.Status != RunStatusRunning && !terminal(run.Status)) {
 		return ErrInvalidInput
 	}
@@ -42,10 +45,29 @@ func (s *MySQLPlatformStore) CreateRun(ctx context.Context, run RunRecord) error
 	return dbError(err)
 }
 
+// 结算不能因上游错误文本失败。range 将非法字节解码为 U+FFFD，按替换后的字节数截断。
+func sanitizeMySQLText(s string, maxBytes int) string {
+	if len(s) <= maxBytes && utf8.ValidString(s) && !strings.ContainsRune(s, '\x00') {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r == 0 {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func (s *MySQLPlatformStore) FinishRun(ctx context.Context, runID string, finish RunFinish) error {
-	if !validIDs(128, runID) || !validField(finish.StopReason, 64) || !terminal(finish.Status) || !finish.validTokens() {
+	if !validSafeIDs(128, runID) || !validSafeField(finish.StopReason, 64) || !terminal(finish.Status) || !finish.validTokens() {
 		return ErrInvalidInput
 	}
+	finish.ErrorMessage = sanitizeMySQLText(finish.ErrorMessage, maxMySQLTextBytes)
 	result, err := s.db.ExecContext(ctx, `UPDATE platform_runs SET status = ?, stop_reason = ?, error_message = ?,
         input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, settled_at = ?
         WHERE run_id = ? AND status = 'running'`, finish.Status, finish.StopReason, finish.ErrorMessage,
@@ -70,6 +92,7 @@ func (s *MySQLPlatformStore) ConvergeStaleRuns(ctx context.Context, errMessage s
 	if errMessage == "" {
 		errMessage = "server restarted"
 	}
+	errMessage = sanitizeMySQLText(errMessage, maxMySQLTextBytes)
 	return affectedRows(s.db.ExecContext(ctx, `UPDATE platform_runs SET status = 'error', stop_reason = 'server_restarted',
         error_message = ?, settled_at = ? WHERE status = 'running'`, errMessage, platformTime(at)))
 }

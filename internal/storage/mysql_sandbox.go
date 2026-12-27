@@ -12,6 +12,41 @@ const (
 	ownerMatch     = appMatch + " AND user_id = ?"
 )
 
+type sandboxLock struct {
+	held chan struct{}
+	refs int // 持锁者和等待者，均由 sandboxMu 保护
+}
+
+func (s *MySQLPlatformStore) lockSandbox(ctx context.Context, key [2]string) (func(), error) {
+	s.sandboxMu.Lock()
+	lock := s.sandboxLocks[key]
+	if lock == nil {
+		lock = &sandboxLock{held: make(chan struct{}, 1)}
+		s.sandboxLocks[key] = lock
+	}
+	lock.refs++
+	s.sandboxMu.Unlock()
+
+	unref := func() {
+		s.sandboxMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(s.sandboxLocks, key)
+		}
+		s.sandboxMu.Unlock()
+	}
+	select {
+	case <-ctx.Done():
+		unref()
+		return nil, ctx.Err()
+	case lock.held <- struct{}{}:
+		return func() {
+			<-lock.held
+			unref()
+		}, nil
+	}
+}
+
 func (s *MySQLPlatformStore) scanAccount(row scanner) (SandboxAccount, error) {
 	var account SandboxAccount
 	var encrypted string
@@ -28,7 +63,7 @@ func (s *MySQLPlatformStore) scanAccount(row scanner) (SandboxAccount, error) {
 
 func (s *MySQLPlatformStore) GetOrCreateSandboxAccount(ctx context.Context, appID, userID string,
 	initFn func(context.Context) (SandboxAccount, error)) (SandboxAccount, error) {
-	if !validIDs(64, appID) || !validIDs(128, userID) {
+	if !validSafeIDs(64, appID) || !validSafeIDs(128, userID) {
 		return SandboxAccount{}, ErrInvalidInput
 	}
 	lookup := func() (SandboxAccount, error) {
@@ -36,6 +71,16 @@ func (s *MySQLPlatformStore) GetOrCreateSandboxAccount(ctx context.Context, appI
 			" FROM platform_sandbox_accounts WHERE "+ownerMatch, appID, userID))
 	}
 	account, err := lookup()
+	if !errors.Is(err, ErrNotFound) {
+		return account, err
+	}
+	unlock, err := s.lockSandbox(ctx, [2]string{appID, userID})
+	if err != nil {
+		return SandboxAccount{}, err
+	}
+	defer unlock()
+	// 等待期间同一 Store 的前一个请求可能已完成开户。
+	account, err = lookup()
 	if !errors.Is(err, ErrNotFound) {
 		return account, err
 	}
@@ -47,7 +92,7 @@ func (s *MySQLPlatformStore) GetOrCreateSandboxAccount(ctx context.Context, appI
 	if err != nil {
 		return SandboxAccount{}, err
 	}
-	if !validIDs(128, account.AccountID) || strings.TrimSpace(account.APIKey) == "" {
+	if !validSafeIDs(128, account.AccountID) || strings.TrimSpace(account.APIKey) == "" {
 		return SandboxAccount{}, ErrInvalidInput
 	}
 	account.AppID, account.UserID = appID, userID
@@ -73,7 +118,7 @@ func (s *MySQLPlatformStore) GetOrCreateSandboxAccount(ctx context.Context, appI
 }
 
 func (s *MySQLPlatformStore) TouchSandboxAccount(ctx context.Context, accountID string, at time.Time) error {
-	if !validIDs(128, accountID) {
+	if !validSafeIDs(128, accountID) {
 		return ErrInvalidInput
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE platform_sandbox_accounts SET updated_at = ?
@@ -91,7 +136,7 @@ func (s *MySQLPlatformStore) ListStaleSandboxAccounts(ctx context.Context, inact
 }
 
 func (s *MySQLPlatformStore) DeleteSandboxAccount(ctx context.Context, accountID string) error {
-	if !validIDs(128, accountID) {
+	if !validSafeIDs(128, accountID) {
 		return ErrInvalidInput
 	}
 	n, err := affectedRows(s.db.ExecContext(ctx, "DELETE FROM platform_sandbox_accounts WHERE account_id = ?", accountID))

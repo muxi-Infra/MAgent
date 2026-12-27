@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -159,7 +160,7 @@ func (t *Translator) runStream(ctx context.Context, emitter *streamutil.Emitter,
 	}
 
 	if err := stream.Err(); err != nil {
-		emitter.Fail(ctx, err, usage)
+		emitter.FailWithDetail(ctx, err, anthropicErrorDetail(err), usage)
 		return
 	}
 	if ctx.Err() != nil {
@@ -370,4 +371,44 @@ func mapStopReason(raw string, hasTools bool) ai.StopReason {
 	default:
 		return ai.StopReasonStop
 	}
+}
+
+// anthropicErrorDetail 从 Anthropic SDK 错误（HTTP 响应或 SSE error 事件）提取结构化元数据。
+func anthropicErrorDetail(err error) streamutil.ErrorDetail {
+	var detail streamutil.ErrorDetail
+	var raw string
+
+	var apiErr *sdk.Error
+	if errors.As(err, &apiErr) && apiErr != nil {
+		detail.StatusCode = apiErr.StatusCode
+		detail.ErrorType = string(apiErr.Type())
+		raw = apiErr.RawJSON()
+		detail.Message = raw
+	} else if err != nil {
+		// 当底层 RoundTripper 未填充 resp.Request 时，SDK SSE 解码器会退化为
+		// "received error while streaming: <json>"，此处兜底解析其中的 JSON 信封。
+		msg := err.Error()
+		if idx := strings.IndexByte(msg, '{'); idx >= 0 {
+			raw = msg[idx:]
+		}
+	}
+
+	var envelope struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if raw != "" && json.Unmarshal([]byte(raw), &envelope) == nil {
+		if detail.ErrorType == "" {
+			detail.ErrorType = envelope.Error.Type
+		}
+		if envelope.Error.Message != "" {
+			detail.Message = envelope.Error.Message
+		}
+	}
+	if detail.Message == "" && err != nil {
+		detail.Message = err.Error()
+	}
+	return detail
 }

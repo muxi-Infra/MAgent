@@ -3,6 +3,7 @@ package google_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -166,5 +167,90 @@ func TestGoogleExtraSamplingParamsAndUnsupportedAPI(t *testing.T) {
 	).Result()
 	if err == nil || partial == nil || partial.StopReason != ai.StopReasonError {
 		t.Fatalf("expected StopReasonError on unsupported API, got partial=%+v err=%v", partial, err)
+	}
+}
+
+func TestGoogleContextOverflowAndNonOverflowErrors(t *testing.T) {
+	cases := []struct {
+		name         string
+		status       int
+		body         string
+		wantCode     ai.ModelsErrorCode
+		wantOverflow bool
+		wantRetry    bool
+	}{
+		{
+			name:     "400 INVALID_ARGUMENT input token count exceeds",
+			status:   http.StatusBadRequest,
+			body:     `{"error":{"code":400,"message":"The input token count (1050000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}`,
+			wantCode: ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:     "400 INVALID_ARGUMENT request payload size exceeds",
+			status:   http.StatusBadRequest,
+			body:     `{"error":{"code":400,"message":"Request payload size exceeds the limit: 20971520 bytes.","status":"INVALID_ARGUMENT"}}`,
+			wantCode: ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:     "400 ordinary INVALID_ARGUMENT must not overflow",
+			status:   http.StatusBadRequest,
+			body:     `{"error":{"code":400,"message":"Unable to submit request because it has an empty text parameter.","status":"INVALID_ARGUMENT"}}`,
+			wantCode: ai.ModelsErrorValidation, wantOverflow: false, wantRetry: false,
+		},
+		{
+			name:     "403 permission denied must not overflow",
+			status:   http.StatusForbidden,
+			body:     `{"error":{"code":403,"message":"API key not valid.","status":"PERMISSION_DENIED"}}`,
+			wantCode: ai.ModelsErrorAuth, wantOverflow: false, wantRetry: false,
+		},
+		{
+			name:     "400 RESOURCE_EXHAUSTED with tokens phrase must not overflow",
+			status:   http.StatusBadRequest,
+			body:     `{"error":{"code":400,"message":"Too many tokens requested for current quota.","status":"RESOURCE_EXHAUSTED"}}`,
+			wantCode: ai.ModelsErrorValidation, wantOverflow: false, wantRetry: false,
+		},
+		{
+			name:     "429 RESOURCE_EXHAUSTED must not overflow",
+			status:   http.StatusTooManyRequests,
+			body:     `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`,
+			wantCode: ai.ModelsErrorProvider, wantOverflow: false, wantRetry: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+					}, nil
+				}),
+			}
+			p := google.New(google.WithHTTPClient(client))
+			mdl := &ai.Model{BaseModel: ai.BaseModel{ID: "gemini-2.5-pro", Provider: "google", API: ai.APIGoogleGenAI, BaseURL: "https://generativelanguage.googleapis.com"}}
+			zero := 0
+			partial, err := p.Stream(
+				mdl,
+				ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+				ai.StreamOptions{Ctx: context.Background(), APIKey: "AIza-test", MaxTransportRetries: &zero},
+			).Result()
+
+			var me *ai.ModelsError
+			if !errors.As(err, &me) {
+				t.Fatalf("expected *ai.ModelsError, got %T (%v)", err, err)
+			}
+			if me.Code != tc.wantCode || me.Retryable != tc.wantRetry {
+				t.Fatalf("ModelsError = {Code:%q Retryable:%v}, want {Code:%q Retryable:%v}", me.Code, me.Retryable, tc.wantCode, tc.wantRetry)
+			}
+			if partial == nil || len(partial.Diagnostics) != 1 {
+				t.Fatalf("expected 1 diagnostic, got partial=%+v", partial)
+			}
+			diag := partial.Diagnostics[0]
+			if diag.Overflow != tc.wantOverflow || diag.Code != string(tc.wantCode) {
+				t.Fatalf("Diagnostic = %+v, want Overflow=%v Code=%q", diag, tc.wantOverflow, tc.wantCode)
+			}
+		})
 	}
 }

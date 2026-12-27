@@ -300,3 +300,47 @@ func TestCloseDuringOverflowCompaction(t *testing.T) {
 		t.Fatal(events)
 	}
 }
+
+func TestOverflowWithoutCompactableHistoryPreservesModelError(t *testing.T) {
+	opts, _ := sessionOptions(t)
+	s := openSession(t, opts)
+
+	overflowCause := &ai.ModelsError{
+		Code:      ai.ModelsErrorContextOverflow,
+		Message:   "prompt is too long",
+		Retryable: false,
+	}
+	calls := 0
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		calls++
+		msg := &ai.AssistantMessage{
+			StopReason:   ai.StopReasonError,
+			ErrorMessage: overflowCause.Message,
+			Diagnostics: []ai.Diagnostic{{
+				Code:     string(ai.ModelsErrorContextOverflow),
+				Message:  overflowCause.Message,
+				Overflow: true,
+			}},
+		}
+		if _, err := playEvents(ctx, req, agent.AgentStart{}, agent.MessageEnd{Message: agent.WrapMessage(msg)}, agent.AgentEnd{}); err != nil {
+			return agent.RunResult{}, err
+		}
+		return agent.RunResult{FinalAssistant: msg}, &RunError{Kind: RunErrorModel, Cause: overflowCause}
+	}
+
+	err := runPrompt(t, s, "single huge prompt on fresh session")
+	var failure *RunError
+	if !errors.As(err, &failure) {
+		t.Fatalf("expected *RunError, got %T (%v)", err, err)
+	}
+	if failure.Kind != RunErrorModel {
+		t.Fatalf("failure.Kind = %q, want %q (err=%v)", failure.Kind, RunErrorModel, err)
+	}
+	var me *ai.ModelsError
+	if !errors.As(err, &me) || me.Code != ai.ModelsErrorContextOverflow {
+		t.Fatalf("expected original ModelsErrorContextOverflow, got %#v (%v)", me, err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 model attempt when no history can be compacted, got %d", calls)
+	}
+}

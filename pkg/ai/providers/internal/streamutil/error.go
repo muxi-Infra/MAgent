@@ -54,7 +54,6 @@ var overflowProviderCodes = map[string]struct{}{
 	"context_window_exceeded":       {},
 	"prompt_too_long":               {},
 	"request_too_large":             {},
-	"max_tokens_exceeded":           {},
 	"input_too_long":                {},
 	"model_context_window_exceeded": {},
 }
@@ -70,7 +69,12 @@ var overflowMessagePhrases = []string{
 	"context_length_exceeded",
 	"exceeds the maximum number of tokens",
 	"token count exceeds",
-	"tokens exceed",
+	"input tokens exceed",
+	"prompt tokens exceed",
+	"total tokens exceed",
+	"request tokens exceed",
+	"tokens exceed context",
+	"tokens exceed the context",
 	"too many tokens",
 	"request payload size exceeds",
 	"request exceeds the maximum size",
@@ -79,10 +83,19 @@ var overflowMessagePhrases = []string{
 	"range of input length",
 	"payload too large",
 	"request entity too large",
+	"request too large",
+}
+
+func isRateLimitMessage(msg string) bool {
+	return strings.Contains(msg, "tokens per min") ||
+		strings.Contains(msg, "tokens per day") ||
+		strings.Contains(msg, "rate limit") ||
+		strings.Contains(msg, "(tpm)") ||
+		strings.Contains(msg, "(tpd)")
 }
 
 // IsContextOverflow 基于状态码、供应商错误码与消息特征判定该错误是否为上下文溢出。
-// 明确排除认证（401/403）、限流（429/TPM）与服务端异常（5xx），避免误触发压缩重试。
+// 明确排除认证（401/403）、限流（429/TPM/TPD）与服务端异常（5xx），避免误触发压缩重试。
 func IsContextOverflow(detail ErrorDetail) bool {
 	switch {
 	case detail.StatusCode == http.StatusUnauthorized || detail.StatusCode == http.StatusForbidden:
@@ -100,13 +113,19 @@ func IsContextOverflow(detail ErrorDetail) bool {
 		return false
 	}
 
+	msg := strings.ToLower(strings.TrimSpace(detail.Message))
+	// 部分兼容网关（如 Groq）在 TPM/TPD 超限时返回 HTTP 413 且文案含 "request too large"，须先排除限流报文。
+	if isRateLimitMessage(msg) {
+		return false
+	}
+
 	if detail.StatusCode == http.StatusRequestEntityTooLarge {
 		return true
 	}
 	if _, ok := overflowProviderCodes[code]; ok {
 		return true
 	}
-	if errType == "request_too_large" {
+	if _, ok := overflowProviderCodes[errType]; ok {
 		return true
 	}
 
@@ -115,12 +134,7 @@ func IsContextOverflow(detail ErrorDetail) bool {
 		return false
 	}
 
-	msg := strings.ToLower(strings.TrimSpace(detail.Message))
 	if msg == "" {
-		return false
-	}
-	// TPM / 速率限制报文有时包含 "request too large" 或 "tokens ... exceeded"，必须优先排除。
-	if strings.Contains(msg, "tokens per min") || strings.Contains(msg, "rate limit") || strings.Contains(msg, "(tpm)") {
 		return false
 	}
 	for _, phrase := range overflowMessagePhrases {
@@ -139,14 +153,14 @@ func IsContextOverflow(detail ErrorDetail) bool {
 		(strings.Contains(msg, "exceed") || strings.Contains(msg, "reach") || strings.Contains(msg, "maximum")) {
 		return true
 	}
-	if strings.Contains(msg, "request too large") {
-		return true
-	}
 	return false
 }
 
-// TruncateMessage 按 UTF-8 rune 上限安全截断过长错误文本，保证结果合法且总 rune 数不超过上限。
+// TruncateMessage 按 UTF-8 rune 上限安全截断过长错误文本，保证结果为合法 UTF-8 且总 rune 数不超过上限。
 func TruncateMessage(msg string, maxRunes int) string {
+	if !utf8.ValidString(msg) {
+		msg = strings.ToValidUTF8(msg, "\uFFFD")
+	}
 	if maxRunes <= 0 {
 		maxRunes = MaxErrorMessageRunes
 	}
@@ -167,11 +181,6 @@ func TruncateMessage(msg string, maxRunes int) string {
 		count++
 	}
 	return msg
-}
-
-// WrapError 基于上下文取消、网络错误与结构化 HTTP 状态码将底层错误归一为 *ai.ModelsError。
-func WrapError(ctx context.Context, err error, statusCode int) *ai.ModelsError {
-	return WrapErrorWithDetail(ctx, err, ErrorDetail{StatusCode: statusCode})
 }
 
 // WrapErrorWithDetail 结合 Provider 提取的结构化错误元数据，将底层错误归一为 *ai.ModelsError。

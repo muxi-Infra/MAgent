@@ -170,6 +170,41 @@ func TestIsContextOverflow(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "400 max_tokens exceeds model limit must not overflow",
+			detail: streamutil.ErrorDetail{
+				StatusCode: http.StatusBadRequest,
+				ErrorType:  "invalid_request_error",
+				Message:    "max_tokens exceeds model limit of 8192",
+			},
+			want: false,
+		},
+		{
+			name: "400 max_completion_tokens exceeds limit must not overflow",
+			detail: streamutil.ErrorDetail{
+				StatusCode:   http.StatusBadRequest,
+				ProviderCode: "max_tokens_exceeded",
+				Message:      "max_completion_tokens exceeds 16384 output tokens",
+			},
+			want: false,
+		},
+		{
+			name: "400 output tokens exceed limit must not overflow",
+			detail: streamutil.ErrorDetail{
+				StatusCode: http.StatusBadRequest,
+				Message:    "output tokens exceed maximum allowed value",
+			},
+			want: false,
+		},
+		{
+			name: "413 TPM rate limit from gateway must not overflow",
+			detail: streamutil.ErrorDetail{
+				StatusCode: http.StatusRequestEntityTooLarge,
+				ErrorType:  "tokens",
+				Message:    "Request too large for model llama-3 on tokens per minute (TPM): Limit 6000, Requested 7500.",
+			},
+			want: false,
+		},
+		{
 			name: "google 400 ordinary INVALID_ARGUMENT",
 			detail: streamutil.ErrorDetail{
 				StatusCode:   http.StatusBadRequest,
@@ -232,5 +267,16 @@ func TestEmitterFailWithDetail_OverflowSingleDiagnosticAndTruncation(t *testing.
 	}
 	if msg.ErrorMessage != me.Message {
 		t.Fatalf("ErrorMessage = %q, want %q", msg.ErrorMessage, me.Message)
+	}
+}
+
+func TestTruncateMessage_InvalidUTF8BecomesValid(t *testing.T) {
+	raw := string([]byte{0xff, 0xfe, 'a', 'b'}) + strings.Repeat("中", 20)
+	got := streamutil.TruncateMessage(raw, 20)
+	if !utf8.ValidString(got) {
+		t.Fatalf("expected valid UTF-8 after truncation, got %x", []byte(got))
+	}
+	if utf8.RuneCountInString(got) > 20 || !strings.HasSuffix(got, "...(truncated)") {
+		t.Fatalf("unexpected truncated result: %q (runes=%d)", got, utf8.RuneCountInString(got))
 	}
 }

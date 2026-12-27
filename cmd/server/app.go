@@ -1,0 +1,474 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/muxi-Infra/MAgent/internal/auth"
+	"github.com/muxi-Infra/MAgent/internal/config"
+	"github.com/muxi-Infra/MAgent/internal/httpapi"
+	"github.com/muxi-Infra/MAgent/internal/registry"
+	"github.com/muxi-Infra/MAgent/internal/sandbox"
+	"github.com/muxi-Infra/MAgent/internal/service"
+	"github.com/muxi-Infra/MAgent/internal/storage"
+	"github.com/muxi-Infra/MAgent/pkg/runtime"
+	mysqlstore "github.com/muxi-Infra/MAgent/pkg/session/store/mysql"
+)
+
+const (
+	defaultReadHeaderTimeout      = 10 * time.Second
+	defaultIdleTimeout            = 60 * time.Second
+	defaultHTTPShutdownTimeout    = 5 * time.Second
+	defaultRegistryCloseTimeout   = 5 * time.Second
+	defaultSandboxCleanupInterval = time.Hour
+	defaultSandboxCleanupTimeout  = time.Minute
+)
+
+// staleAccountCleaner 抽象沉睡沙箱账号回收能力（*sandbox.ShellBerthProvider 与测试替身共用）。
+type staleAccountCleaner interface {
+	CleanupStaleAccounts(ctx context.Context, inactiveBefore time.Time) (int, error)
+}
+
+// controlBundle 允许测试替换默认 AppRegistry 控制面与 Runtime 解析器。
+type controlBundle struct {
+	Control         httpapi.ControlPlane
+	AppLookup       auth.AppLookupFunc
+	GetRuntime      service.RuntimeProvider
+	AcquireRuntime  service.RuntimeLeaseProvider
+	CheckAgentReady service.AgentReadyChecker
+	Start           func(ctx context.Context) error
+	CloseAll        func(ctx context.Context)
+}
+
+// serverDeps 汇聚 runServer 的可注入依赖（生产环境留空字段均由默认装配填充）。
+type serverDeps struct {
+	Logger              *slog.Logger
+	AutoMigrate         bool
+	Listener            net.Listener
+	OnReady             func(addr string)
+	CleanupInterval     time.Duration
+	HTTPShutdownTimeout time.Duration
+	Now                 func() time.Time
+
+	Store             storage.PlatformStore
+	SessionStore      storage.SessionStoreProvider
+	Offload           storage.OffloadService
+	ConfigClient      registry.ConfigClient
+	SkillClient       registry.SkillRegistryClient
+	WorkspaceProvider runtime.WorkspaceProvider
+	SandboxCleaner    staleAccountCleaner
+	MigrateFn         func(ctx context.Context) error
+	BuildControl      func(ctx context.Context, cfg config.Config, st storage.PlatformStore, svc *service.SessionService) (*controlBundle, error)
+}
+
+// runServer 执行完整的强校验、依赖装配、冷启收敛、HTTP/SSE 服务与优雅停机闭环。
+func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	nowFn := deps.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	if err := cfg.ValidateForServe(); err != nil {
+		return fmt.Errorf("validate config: %w", err)
+	}
+	if _, err := config.LoadModelCatalog(cfg.ModelsFile); err != nil {
+		return fmt.Errorf("load model catalog: %w", err)
+	}
+
+	effectiveSSRF := cfg.EffectiveSSRF()
+	validator, err := auth.NewEndpointValidator(effectiveSSRF)
+	if err != nil {
+		return fmt.Errorf("init endpoint validator: %w", err)
+	}
+	// 出站 SSRF 防护客户端仅用于外部大模型网关与业务 MCP；内部 ShellBerth 使用独立内网客户端。
+	// timeout 设为 0 以免切断大模型长 SSE 流，单次请求超时交由上层 context 与 MCP ToolTimeout 控制。
+	protectedClient, err := auth.NewProtectedHTTPClient(effectiveSSRF, 0)
+	if err != nil {
+		return fmt.Errorf("init protected http client: %w", err)
+	}
+	defer protectedClient.CloseIdleConnections()
+
+	st, sessionStores, migrateFn, err := resolveStorage(sigCtx, cfg, deps)
+	if err != nil {
+		return err
+	}
+	// 统一经 defer 兜底关闭存储，保证任何启动早退分支均不泄漏连接池，且严格晚于 Registry.CloseAll。
+	defer func() {
+		if st != nil {
+			if closeErr := st.Close(); closeErr != nil {
+				logger.Error("platform store close failed", "error", closeErr)
+			}
+		}
+	}()
+
+	if deps.AutoMigrate {
+		if migrateFn == nil {
+			return errors.New("auto-migrate requested without a MySQL database handle")
+		}
+		if err := migrateFn(sigCtx); err != nil {
+			return fmt.Errorf("auto-migrate schema: %w", err)
+		}
+	}
+
+	offload, err := resolveOffload(cfg, deps)
+	if err != nil {
+		return err
+	}
+	cfgClient, skillClient, err := resolveNacos(cfg, deps)
+	if err != nil {
+		return err
+	}
+	wsProvider, cleaner, err := resolveSandbox(cfg, st, deps)
+	if err != nil {
+		return err
+	}
+
+	if converged, err := st.ConvergeStaleRuns(sigCtx, "server restarted", nowFn().UTC()); err != nil {
+		return fmt.Errorf("converge stale runs: %w", err)
+	} else if converged > 0 {
+		logger.Info("converged stale runs from previous instance", "count", converged)
+	}
+
+	// 拆分信号上下文（sigCtx）与后台 Run 根上下文（runRootCtx）：
+	// 收到 SIGINT/SIGTERM 时不立即取消 runRootCtx，确保 svc.Drain 的 shutdownTimeout-5s 宽限窗口真实生效。
+	runRootCtx, cancelRunRoot := context.WithCancel(context.Background())
+	defer cancelRunRoot()
+
+	var ctrl *controlBundle
+	svc := service.NewSessionService(service.ServiceDependencies{
+		RootCtx:      runRootCtx,
+		Config:       cfg,
+		Store:        st,
+		SessionStore: sessionStores,
+		Offload:      offload,
+		GetRuntime: func(appID string) (*runtime.Runtime, error) {
+			if ctrl == nil || ctrl.GetRuntime == nil {
+				return nil, registry.ErrNotReady
+			}
+			return ctrl.GetRuntime(appID)
+		},
+		AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
+			if ctrl == nil {
+				return nil, nil, registry.ErrNotReady
+			}
+			if ctrl.AcquireRuntime != nil {
+				return ctrl.AcquireRuntime(appID)
+			}
+			if ctrl.GetRuntime != nil {
+				rt, err := ctrl.GetRuntime(appID)
+				return rt, func() {}, err
+			}
+			return nil, nil, registry.ErrNotReady
+		},
+		CheckAgentReady: func(ctx context.Context, appID, agentID string) error {
+			if ctrl == nil || ctrl.CheckAgentReady == nil {
+				return registry.ErrNotReady
+			}
+			return translateRegistryReadyErr(ctrl.CheckAgentReady(ctx, appID, agentID))
+		},
+	})
+
+	ctrl, err = buildControlBundle(sigCtx, cfg, st, svc, validator, protectedClient, wsProvider, offload, cfgClient, skillClient, deps)
+	if err != nil {
+		return err
+	}
+
+	if ctrl.Start != nil {
+		if err := ctrl.Start(sigCtx); err != nil {
+			closeControlPlane(ctrl)
+			return fmt.Errorf("start app registry: %w", err)
+		}
+	}
+
+	ln := deps.Listener
+	if ln == nil {
+		var listenErr error
+		ln, listenErr = net.Listen("tcp", cfg.Server.Addr)
+		if listenErr != nil {
+			closeControlPlane(ctrl)
+			return fmt.Errorf("listen %s: %w", cfg.Server.Addr, listenErr)
+		}
+	}
+
+	// 禁止配置 WriteTimeout，避免在长 SSE 流输出期间截断响应连接。
+	srv := &http.Server{
+		Addr: cfg.Server.Addr,
+		Handler: httpapi.NewHandler(httpapi.Dependencies{
+			Control:              ctrl.Control,
+			Sessions:             svc,
+			AdminToken:           cfg.Server.AdminToken,
+			AppLookup:            ctrl.AppLookup,
+			SSEHeartbeatInterval: cfg.Limits.SSEHeartbeatInterval,
+			Logger:               logger,
+		}),
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		IdleTimeout:       defaultIdleTimeout,
+	}
+
+	var bgWG sync.WaitGroup
+	bgCtx, cancelBG := context.WithCancel(sigCtx)
+	if cleaner != nil {
+		interval := deps.CleanupInterval
+		if interval <= 0 {
+			interval = defaultSandboxCleanupInterval
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			runSandboxCleanupLoop(bgCtx, cleaner, cfg.ShellBerth.IdleAccountDays, interval, nowFn, logger)
+		}()
+	}
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		logger.Info("magent server listening", "addr", ln.Addr().String())
+		if deps.OnReady != nil {
+			deps.OnReady(ln.Addr().String())
+		}
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErrCh <- err
+		}
+		close(serveErrCh)
+	}()
+
+	var runErr error
+	select {
+	case <-sigCtx.Done():
+	case err, ok := <-serveErrCh:
+		if ok && err != nil {
+			runErr = fmt.Errorf("http server serve: %w", err)
+		}
+	}
+
+	shutdownServer(cfg.Server.ShutdownTimeout, deps.HTTPShutdownTimeout, cancelBG, cancelRunRoot, svc, srv, &bgWG, ctrl, logger)
+	return runErr
+}
+
+func buildControlBundle(
+	ctx context.Context,
+	cfg config.Config,
+	st storage.PlatformStore,
+	svc *service.SessionService,
+	validator *auth.EndpointValidator,
+	protectedClient *http.Client,
+	wsProvider runtime.WorkspaceProvider,
+	offload storage.OffloadService,
+	cfgClient registry.ConfigClient,
+	skillClient registry.SkillRegistryClient,
+	deps serverDeps,
+) (*controlBundle, error) {
+	if deps.BuildControl != nil {
+		ctrl, err := deps.BuildControl(ctx, cfg, st, svc)
+		if err != nil {
+			return nil, fmt.Errorf("build control plane: %w", err)
+		}
+		return ctrl, nil
+	}
+	reg := registry.NewAppRegistry(registry.RegistryDependencies{
+		Config:            cfg,
+		Store:             st,
+		PromptHandler:     svc.PromptHandler(),
+		EndpointValidator: validator,
+		HTTPClient:        protectedClient,
+		WorkspaceProvider: wsProvider,
+		Offload:           offload,
+		ConfigClient:      cfgClient,
+		SkillClient:       skillClient,
+	})
+	return &controlBundle{
+		Control:         reg,
+		AppLookup:       reg.LookupAppByTokenHash,
+		GetRuntime:      reg.GetRuntime,
+		AcquireRuntime:  reg.AcquireRuntime,
+		CheckAgentReady: reg.CheckAgentReady,
+		Start:           reg.Start,
+		CloseAll:        reg.CloseAll,
+	}, nil
+}
+
+// translateRegistryReadyErr 将 registry 层的就绪校验哨兵错误转换为 service 层契约错误。
+func translateRegistryReadyErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, registry.ErrProfileUnavailable):
+		return fmt.Errorf("%w: %v", service.ErrProfileUnavailable, err)
+	case errors.Is(err, registry.ErrMCPUnavailable):
+		return fmt.Errorf("%w: %v", service.ErrMCPUnavailable, err)
+	case errors.Is(err, registry.ErrForbidden):
+		return fmt.Errorf("%w: %v", service.ErrForbidden, err)
+	case errors.Is(err, registry.ErrNotFound):
+		return fmt.Errorf("%w: %v", service.ErrNotFound, err)
+	default:
+		return err
+	}
+}
+
+// shutdownServer 按契约顺序执行停机链：停后台巡检 -> Drain 在途 Run -> 关 HTTP（超时强关）-> 等后台协程 -> 独立预算关 Registry。
+func shutdownServer(
+	shutdownTimeout time.Duration,
+	httpShutdownTimeout time.Duration,
+	cancelBG context.CancelFunc,
+	cancelRunRoot context.CancelFunc,
+	svc *service.SessionService,
+	srv *http.Server,
+	bgWG *sync.WaitGroup,
+	ctrl *controlBundle,
+	logger *slog.Logger,
+) {
+	cancelBG()
+
+	// Drain、HTTP Shutdown 与 Registry CloseAll 各自使用独立超时预算，避免前序阶段耗尽超时导致后续步骤收到已过期 context。
+	drainBudget := shutdownTimeout - defaultHTTPShutdownTimeout
+	if drainBudget < time.Second {
+		drainBudget = time.Second
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainBudget)
+	defer cancelDrain()
+	if err := svc.Drain(drainCtx); err != nil {
+		logger.Error("session service drain failed", "error", err)
+	}
+	cancelRunRoot()
+
+	if httpShutdownTimeout <= 0 {
+		httpShutdownTimeout = defaultHTTPShutdownTimeout
+	}
+	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer cancelHTTP()
+	if err := srv.Shutdown(httpCtx); err != nil {
+		logger.Error("http server shutdown failed, forcing close", "error", err)
+		_ = srv.Close()
+	}
+
+	// 等待后台沙箱清理协程彻底退出后再以独立超时预算关闭 Registry（存储关闭由 runServer defer 兜底）。
+	bgWG.Wait()
+	closeControlPlane(ctrl)
+}
+
+func closeControlPlane(ctrl *controlBundle) {
+	if ctrl == nil || ctrl.CloseAll == nil {
+		return
+	}
+	regCtx, cancelReg := context.WithTimeout(context.Background(), defaultRegistryCloseTimeout)
+	defer cancelReg()
+	ctrl.CloseAll(regCtx)
+}
+
+func resolveStorage(ctx context.Context, cfg config.Config, deps serverDeps) (storage.PlatformStore, storage.SessionStoreProvider, func(context.Context) error, error) {
+	if deps.Store != nil {
+		if deps.SessionStore == nil {
+			return nil, nil, nil, errors.New("custom Store requires custom SessionStore in serverDeps")
+		}
+		return deps.Store, deps.SessionStore, deps.MigrateFn, nil
+	}
+
+	activeVer, keys, err := cfg.Server.ResolveMasterKeys()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve master keys: %w", err)
+	}
+	cipher, err := storage.NewKeyringCipher(activeVer, keys)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("init keyring cipher: %w", err)
+	}
+	mysqlPlatform, err := storage.OpenMySQLPlatformStore(ctx, cfg.MySQL.DSN, cipher)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("open mysql platform store: %w", err)
+	}
+	sessionStores := deps.SessionStore
+	if sessionStores == nil {
+		sessionStores, err = storage.NewSessionStoreProvider(mysqlPlatform.DB())
+		if err != nil {
+			_ = mysqlPlatform.Close()
+			return nil, nil, nil, fmt.Errorf("init session store provider: %w", err)
+		}
+	}
+	migrateFn := deps.MigrateFn
+	if migrateFn == nil {
+		migrateFn = func(mctx context.Context) error {
+			if err := mysqlstore.EnsureSchema(mctx, mysqlPlatform.DB()); err != nil {
+				return fmt.Errorf("ensure session store schema: %w", err)
+			}
+			if err := storage.EnsureSchema(mctx, mysqlPlatform.DB()); err != nil {
+				return fmt.Errorf("ensure platform schema: %w", err)
+			}
+			return nil
+		}
+	}
+	return mysqlPlatform, sessionStores, migrateFn, nil
+}
+
+func resolveOffload(cfg config.Config, deps serverDeps) (storage.OffloadService, error) {
+	if deps.Offload != nil {
+		return deps.Offload, nil
+	}
+	if strings.TrimSpace(cfg.OSS.Endpoint) != "" {
+		return nil, errors.New("oss is configured in server config, but production OSS ObjectClient adapter is pending #67")
+	}
+	return nil, nil
+}
+
+func resolveNacos(cfg config.Config, deps serverDeps) (registry.ConfigClient, registry.SkillRegistryClient, error) {
+	if deps.ConfigClient != nil || deps.SkillClient != nil {
+		return deps.ConfigClient, deps.SkillClient, nil
+	}
+	if strings.TrimSpace(cfg.Nacos.ServerAddr) != "" {
+		return nil, nil, errors.New("nacos is configured in server config, but production Nacos client adapters are pending #69")
+	}
+	return nil, nil, nil
+}
+
+func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps) (runtime.WorkspaceProvider, staleAccountCleaner, error) {
+	if deps.WorkspaceProvider != nil || deps.SandboxCleaner != nil {
+		return deps.WorkspaceProvider, deps.SandboxCleaner, nil
+	}
+	if strings.TrimSpace(cfg.ShellBerth.BaseURL) == "" {
+		return nil, nil, nil
+	}
+	sandboxClient := &http.Client{Timeout: cfg.ShellBerth.Timeout}
+	wsProvider, err := sandbox.NewShellBerthProvider(cfg.ShellBerth, st, sandboxClient)
+	if err != nil {
+		return nil, nil, fmt.Errorf("init sandbox provider: %w", err)
+	}
+	return wsProvider, wsProvider, nil
+}
+
+func runSandboxCleanupLoop(ctx context.Context, cleaner staleAccountCleaner, idleDays int, interval time.Duration, nowFn func() time.Time, logger *slog.Logger) {
+	if idleDays <= 0 || interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tickCtx, cancel := context.WithTimeout(ctx, defaultSandboxCleanupTimeout)
+			inactiveBefore := nowFn().UTC().AddDate(0, 0, -idleDays)
+			removed, err := cleaner.CleanupStaleAccounts(tickCtx, inactiveBefore)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					return
+				}
+				logger.Warn("cleanup stale sandbox accounts failed", "error", err)
+				continue
+			}
+			if removed > 0 {
+				logger.Info("cleaned up stale sandbox accounts", "removed", removed)
+			}
+		}
+	}
+}

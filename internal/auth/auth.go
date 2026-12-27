@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -26,7 +27,6 @@ const (
 )
 
 var (
-	ErrNotImplemented     = errors.New("auth: not implemented")
 	ErrUnauthorized       = errors.New("auth: unauthorized")
 	ErrForbidden          = errors.New("auth: forbidden")
 	ErrInvalidEndpointURL = errors.New("auth: invalid endpoint url")
@@ -104,10 +104,10 @@ func validSafeID(value string, maxRunes int) bool {
 }
 
 // TraceMiddleware 提取或自动生成 X-Trace-Id，并统一写回响应头与 context。
-// 外部传入非法值（超长、含空白/控制字符或路径分隔符）时丢弃并重新生成，避免污染日志与计量写库。
+// 仅裁剪 HTTP OWS（空格与水平制表符），避免把首尾控制字符（如 \r\n、\v）静默吞掉；非法值一律丢弃并重新生成。
 func TraceMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		traceID := strings.TrimSpace(c.GetHeader(HeaderTraceID))
+		traceID := strings.Trim(c.GetHeader(HeaderTraceID), " \t")
 		if !validSafeID(traceID, 128) {
 			traceID = newTraceID()
 		}
@@ -177,6 +177,11 @@ func AppMiddleware(lookup AppLookupFunc, requireUserID bool) gin.HandlerFunc {
 		}
 		rec, found, err := lookup(c.Request.Context(), HashAppToken(token))
 		if err != nil {
+			slog.ErrorContext(c.Request.Context(), "auth: lookup app by token hash failed",
+				"trace_id", TraceIDFromContext(c.Request.Context(), c.Writer.Header()),
+				"path", c.Request.URL.Path,
+				"error", err,
+			)
 			abortAuthError(c, http.StatusInternalServerError, "internal_error", "internal server error")
 			return
 		}
@@ -189,6 +194,10 @@ func AppMiddleware(lookup AppLookupFunc, requireUserID bool) gin.HandlerFunc {
 			return
 		}
 		if rec.AppID == "" {
+			slog.ErrorContext(c.Request.Context(), "auth: lookup returned active app with empty app_id",
+				"trace_id", TraceIDFromContext(c.Request.Context(), c.Writer.Header()),
+				"path", c.Request.URL.Path,
+			)
 			abortAuthError(c, http.StatusInternalServerError, "internal_error", "internal server error")
 			return
 		}

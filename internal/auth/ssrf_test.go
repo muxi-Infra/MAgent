@@ -32,6 +32,21 @@ func TestEndpointValidator_ConfigValidation(t *testing.T) {
 	if _, err := NewEndpointValidator(config.SSRFConfig{BlockedCIDRs: []string{"999.0.0.0/8"}}); err == nil {
 		t.Fatal("expected invalid blocked CIDR to fail")
 	}
+	// 误把 IPv4-mapped IPv6 写成 < /96 掩码时必须 fail-closed 拒绝，禁止静默放宽为 0.0.0.0/0。
+	if _, err := NewEndpointValidator(config.SSRFConfig{AllowedCIDRs: []string{"::ffff:10.20.0.0/16"}}); err == nil {
+		t.Fatal("expected IPv4-mapped IPv6 prefix with mask < 96 to fail")
+	}
+	// 合法的 >= /96 IPv4-mapped IPv6 掩码（/112 == IPv4 /16）应正确解包匹配。
+	v, err := NewEndpointValidator(config.SSRFConfig{AllowedCIDRs: []string{"::ffff:10.20.0.0/112"}})
+	if err != nil {
+		t.Fatalf("valid /112 IPv4-mapped CIDR rejected: %v", err)
+	}
+	if err := v.ValidateURL("http://10.20.1.5:8080/mcp"); err != nil {
+		t.Fatalf("expected 10.20.1.5 to match ::ffff:10.20.0.0/112, got %v", err)
+	}
+	if err := v.ValidateURL("http://10.21.1.5:8080/mcp"); !errors.Is(err, ErrInvalidEndpointURL) {
+		t.Fatalf("expected 10.21.1.5 outside /112 to be rejected, got %v", err)
+	}
 }
 
 func TestEndpointValidator_ValidateURL(t *testing.T) {
@@ -48,7 +63,7 @@ func TestEndpointValidator_ValidateURL(t *testing.T) {
 	t.Run("url normalization, single-level wildcard, and scheme checks", func(t *testing.T) {
 		v, err := NewEndpointValidator(config.SSRFConfig{
 			AllowedDomains: []string{"api.deepseek.com", "*.openai.com"},
-			AllowedCIDRs:   []string{"10.20.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "::1/128"},
+			AllowedCIDRs:   []string{"10.20.0.0/16", "172.16.5.0/24", "100.64.0.0/10", "fc00::/7", "127.0.0.0/8", "169.254.0.0/16", "::/96"},
 			BlockedCIDRs:   []string{"10.20.0.10/32"},
 		})
 		if err != nil {
@@ -60,6 +75,10 @@ func TestEndpointValidator_ValidateURL(t *testing.T) {
 			"HTTPS://API.DEEPSEEK.COM./v1/chat/completions",
 			"https://api.openai.com:443/v1",
 			"http://10.20.1.5:8080/mcp",
+			"http://172.16.5.12:8080/mcp",
+			"http://100.64.1.8:8080/mcp",
+			"http://[fd12::1]:8080/mcp",
+			"http://[::ffff:10.20.1.5]:8080/mcp",
 		}
 		for _, raw := range allowed {
 			if err := v.ValidateURL(raw); err != nil {
@@ -75,25 +94,44 @@ func TestEndpointValidator_ValidateURL(t *testing.T) {
 			"file:///etc/passwd",
 			"gopher://api.deepseek.com:70/1",
 			"https://user:pass@api.deepseek.com/v1",
-			"https://openai.com/v1",         // 通配符不匹配裸域
-			"https://a.b.openai.com/v1",     // 通配符仅匹配单级子域
-			"https://api.openai.com:99999",  // 非法端口
-			"https://api.openai.com:0/v1",   // 非法端口 0
-			"http://127.0.0.1:8080/admin",   // 永远硬禁（即使配置在 AllowedCIDRs 中）
-			"http://[::1]:8080/admin",       // IPv6 回环永远硬禁
-			"http://[::ffff:127.0.0.1]/x",   // IPv4-mapped IPv6 回环永远硬禁
-			"http://169.254.169.254/latest", // 云元数据永远硬禁
-			"http://100.100.100.200/latest", // 阿里云元数据永远硬禁
-			"http://[fd00:ec2::254]/latest", // AWS IPv6 元数据永远硬禁
-			"http://[fe80::1]/x",            // 链路本地永远硬禁
-			"http://0.0.0.0:8080/",          // 未指定地址永远硬禁
-			"http://10.20.0.10:3306/",       // BlockedCIDRs 优先于 AllowedCIDRs
-			"http://10.21.0.1:8080/mcp",     // 未授权私有网段
-			"http://192.168.1.1:8080/mcp",   // 未授权私有网段
+			"https://openai.com/v1",               // 通配符不匹配裸域
+			"https://a.b.openai.com/v1",           // 通配符仅匹配单级子域
+			"https://api.openai.com:99999",        // 非法端口
+			"https://api.openai.com:0/v1",         // 非法端口 0
+			"http://[10.20.1.5]/mcp",              // 方括号包裹 IPv4 非法（RFC 3986）
+			"http://[10.20.1.5]:8080/mcp",         // 方括号包裹 IPv4+端口非法
+			"http://127.0.0.1:8080/admin",         // 永远硬禁（即使配置在 AllowedCIDRs 中）
+			"http://[::1]:8080/admin",             // IPv6 回环永远硬禁
+			"http://[::127.0.0.1]:8080/admin",     // IPv4-compatible IPv6 永远硬禁
+			"http://[::ffff:0:169.254.169.254]/x", // IPv4-translated IPv6 永远硬禁
+			"http://[::ffff:127.0.0.1]/x",         // IPv4-mapped IPv6 回环永远硬禁
+			"http://169.254.169.254/latest",       // 云元数据永远硬禁
+			"http://100.100.100.200/latest",       // 阿里云元数据永远硬禁（即使放行 100.64.0.0/10）
+			"http://[fd00:ec2::254]/latest",       // AWS IPv6 元数据永远硬禁（即使放行 fc00::/7）
+			"http://[fe80::1]/x",                  // 链路本地永远硬禁
+			"http://0.0.0.0:8080/",                // 未指定地址永远硬禁
+			"http://10.20.0.10:3306/",             // BlockedCIDRs 优先于 AllowedCIDRs
+			"http://10.21.0.1:8080/mcp",           // 未授权私有网段 10/8
+			"http://172.17.0.1:8080/mcp",          // 未授权私有网段 172.16/12
+			"http://192.168.1.1:8080/mcp",         // 未授权私有网段 192.168/16
 		}
 		for _, raw := range rejected {
 			if err := v.ValidateURL(raw); !errors.Is(err, ErrInvalidEndpointURL) {
 				t.Errorf("ValidateURL(%q) = %v, want ErrInvalidEndpointURL", raw, err)
+			}
+		}
+	})
+
+	t.Run("private ranges (172.16/12, CGNAT, ULA) are denied by default even when domain is allowed", func(t *testing.T) {
+		v, err := NewEndpointValidator(config.SSRFConfig{
+			AllowedDomains: []string{"api.openai.com"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ip := range []string{"10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fd12::1"} {
+			if err := v.ValidateURL("http://" + net.JoinHostPort(ip, "8080") + "/mcp"); !errors.Is(err, ErrInvalidEndpointURL) {
+				t.Errorf("private ip %s err=%v, want ErrInvalidEndpointURL", ip, err)
 			}
 		}
 	})
@@ -164,17 +202,22 @@ func TestProtectedHTTPClient_DialSecurityAndRedirects(t *testing.T) {
 
 	t.Run("blocks unauthorized private IP, loopback, metadata, IPv4-mapped IPv6, and mixed DNS answers", func(t *testing.T) {
 		cases := map[string][]net.IPAddr{
-			"loopback-v4":     {{IP: net.ParseIP("127.0.0.1")}},
-			"loopback-v6":     {{IP: net.ParseIP("::1")}},
-			"mapped-loopback": {{IP: net.ParseIP("::ffff:127.0.0.1")}},
-			"metadata-v4":     {{IP: net.ParseIP("169.254.169.254")}},
-			"metadata-ali":    {{IP: net.ParseIP("100.100.100.200")}},
-			"metadata-aws-v6": {{IP: net.ParseIP("fd00:ec2::254")}},
-			"link-local-v6":   {{IP: net.ParseIP("fe80::1")}},
-			"unauth-private":  {{IP: net.ParseIP("10.99.0.1")}},
-			"infra-blocked":   {{IP: net.ParseIP("10.20.0.10")}},
-			"mixed-public-lo": {{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("127.0.0.1")}},
-			"mixed-private":   {{IP: net.ParseIP("10.20.1.5")}, {IP: net.ParseIP("10.20.0.10")}},
+			"loopback-v4":        {{IP: net.ParseIP("127.0.0.1")}},
+			"loopback-v6":        {{IP: net.ParseIP("::1")}},
+			"compat-loopback":    {{IP: net.ParseIP("::127.0.0.1")}},
+			"translated-meta":    {{IP: net.ParseIP("::ffff:0:169.254.169.254")}},
+			"mapped-loopback":    {{IP: net.ParseIP("::ffff:127.0.0.1")}},
+			"metadata-v4":        {{IP: net.ParseIP("169.254.169.254")}},
+			"metadata-ali":       {{IP: net.ParseIP("100.100.100.200")}},
+			"metadata-aws-v6":    {{IP: net.ParseIP("fd00:ec2::254")}},
+			"link-local-v6":      {{IP: net.ParseIP("fe80::1")}},
+			"unauth-private-10":  {{IP: net.ParseIP("10.99.0.1")}},
+			"unauth-private-172": {{IP: net.ParseIP("172.16.1.1")}},
+			"unauth-cgnat":       {{IP: net.ParseIP("100.64.1.1")}},
+			"unauth-ula":         {{IP: net.ParseIP("fd12::1")}},
+			"infra-blocked":      {{IP: net.ParseIP("10.20.0.10")}},
+			"mixed-public-lo":    {{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("127.0.0.1")}},
+			"mixed-private":      {{IP: net.ParseIP("10.20.1.5")}, {IP: net.ParseIP("10.20.0.10")}},
 		}
 		for name, addrs := range cases {
 			t.Run(name, func(t *testing.T) {
@@ -302,6 +345,19 @@ func TestProtectedHTTPClient_DialSecurityAndRedirects(t *testing.T) {
 		if !errors.Is(err, ErrInvalidEndpointURL) {
 			t.Fatalf("redirect via raw transport err=%v, want ErrInvalidEndpointURL", err)
 		}
+
+		// 直接验证 client.CheckRedirect 本身生效（不依赖 protectedTransport 先行拦 3xx）。
+		if client.CheckRedirect == nil {
+			t.Fatal("expected non-nil CheckRedirect on protected client")
+		}
+		checkOnlyClient := &http.Client{CheckRedirect: client.CheckRedirect}
+		resp3, err := checkOnlyClient.Get(backend.URL)
+		if resp3 != nil && resp3.Body != nil {
+			_ = resp3.Body.Close()
+		}
+		if !errors.Is(err, ErrInvalidEndpointURL) {
+			t.Fatalf("CheckRedirect direct test err=%v, want ErrInvalidEndpointURL", err)
+		}
 	})
 
 	t.Run("ignores HTTP_PROXY environment variable", func(t *testing.T) {
@@ -344,13 +400,17 @@ func TestProtectedHTTPClient_DialSecurityAndRedirects(t *testing.T) {
 		}
 	})
 
-	t.Run("zero timeout preserves streaming support without client timeout", func(t *testing.T) {
+	t.Run("zero timeout preserves streaming support and configures transport header timeout", func(t *testing.T) {
 		client, err := NewProtectedHTTPClient(config.SSRFConfig{AllowedDomains: []string{"api.openai.com"}}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if client.Timeout != 0 {
 			t.Fatalf("client.Timeout=%s, want 0", client.Timeout)
+		}
+		pt, ok := client.Transport.(*protectedTransport)
+		if !ok || pt.base == nil || pt.base.ResponseHeaderTimeout <= 0 || pt.base.TLSHandshakeTimeout <= 0 {
+			t.Fatalf("expected transport to configure TLSHandshakeTimeout and ResponseHeaderTimeout")
 		}
 	})
 }

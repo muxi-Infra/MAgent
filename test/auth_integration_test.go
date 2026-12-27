@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -149,33 +150,40 @@ func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 }
 
 type staticIPResolver struct {
-	ips []net.IPAddr
+	ips   []net.IPAddr
+	calls *atomic.Int32
 }
 
 func (r staticIPResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	if r.calls != nil {
+		r.calls.Add(1)
+	}
 	return r.ips, nil
 }
 
 // TestProtectedHTTPClientWithOpenAIProviderAndEffectiveSSRFIntegration 验证 EffectiveSSRF + 受保护客户端接入真实 OpenAI Provider 后，
-// 对中台基础设施 IP 与 DNS Rebinding 至内网/元数据 IP 的请求均在传输层被直接阻断。
+// 对中台基础设施 IP 与 DNS Rebinding 至内网/元数据 IP 的请求均在传输层被直接阻断，且不触发无意义传输重试。
 func TestProtectedHTTPClientWithOpenAIProviderAndEffectiveSSRFIntegration(t *testing.T) {
 	cfg := config.Default()
 	cfg.SSRF.AllowedDomains = []string{"llm.example.com"}
 	cfg.SSRF.AllowedCIDRs = []string{"10.20.0.0/16"}
 	cfg.MySQL.DSN = "root:pass@tcp(10.20.0.10:3306)/magent"
 
+	var lookups atomic.Int32
 	effective := cfg.EffectiveSSRF()
 	client, err := auth.NewProtectedHTTPClient(
 		effective,
 		0,
-		auth.WithResolver(staticIPResolver{ips: []net.IPAddr{{IP: net.ParseIP("10.20.0.10")}}}),
+		auth.WithResolver(staticIPResolver{
+			ips:   []net.IPAddr{{IP: net.ParseIP("10.20.0.10")}},
+			calls: &lookups,
+		}),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	provider := openai.New(openai.WithHTTPClient(client))
-	zeroRetries := 0
 	model := &ai.Model{
 		BaseModel: ai.BaseModel{
 			ID:       "deepseek-chat",
@@ -185,15 +193,18 @@ func TestProtectedHTTPClientWithOpenAIProviderAndEffectiveSSRFIntegration(t *tes
 		},
 	}
 
+	// 使用默认 streamutil 重试配置：确定性 SSRF 拦截在 streamutil 层不会叠加额外退避重试（仅保留 openai-go SDK 自身默认尝试）。
 	stream := provider.Stream(model, ai.RequestContext{
 		Messages: []ai.Message{ai.NewUserText("hi")},
 	}, ai.StreamOptions{
-		Ctx:                 context.Background(),
-		APIKey:              "sk-test",
-		MaxTransportRetries: &zeroRetries,
+		Ctx:    context.Background(),
+		APIKey: "sk-test",
 	})
 	_, err = stream.Result()
 	if err == nil || !errors.Is(err, auth.ErrInvalidEndpointURL) {
 		t.Fatalf("expected OpenAI provider call to blocked infra IP to fail with ErrInvalidEndpointURL, got %v", err)
+	}
+	if got := lookups.Load(); got > 3 {
+		t.Fatalf("expected streamutil not to multiply retries on SSRF rejection (lookups=%d, want <= 3)", got)
 	}
 }

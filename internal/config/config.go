@@ -436,13 +436,14 @@ func (s ServerConfig) ResolveMasterKeys() (activeVersion string, keys map[string
 func (s SSRFConfig) validate() error {
 	for _, prefixes := range [][]string{s.AllowedCIDRs, s.BlockedCIDRs} {
 		for i, prefix := range prefixes {
-			if _, err := netip.ParsePrefix(prefix); err != nil {
+			p, err := netip.ParsePrefix(prefix)
+			if err != nil || (p.Addr().Is4In6() && p.Bits() < 96) {
 				return fmt.Errorf("config: invalid SSRF CIDR at index %d", i)
 			}
 		}
 	}
 	for i, domain := range s.AllowedDomains {
-		if !validDomain(domain) {
+		if !ValidDomainRule(domain) {
 			return fmt.Errorf("config: invalid ssrf.allowedDomains[%d]", i)
 		}
 	}
@@ -513,8 +514,8 @@ func extractEndpointHost(raw string) string {
 	return strings.Trim(raw, "[]")
 }
 
-// 仅接受 DNS 主机名（支持 "*.example.com" 单段前缀通配符），IP 地址使用 CIDR 规则。
-func validDomain(domain string) bool {
+// ValidDomainRule 仅接受 DNS 主机名（支持 "*.example.com" 单级前缀通配符），IP 地址须使用 CIDR 规则。
+func ValidDomainRule(domain string) bool {
 	if len(domain) > 253 || domain == "" {
 		return false
 	}
@@ -525,6 +526,14 @@ func validDomain(domain string) bool {
 		if host == "" || !strings.Contains(host, ".") {
 			return false
 		}
+	}
+	return ValidHostname(host)
+}
+
+// ValidHostname 校验规范化后的 DNS 主机名（拒绝 IP 字面量、空标签、超长标签及非法字符）。
+func ValidHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
 		return false

@@ -102,6 +102,9 @@ func TestTraceMiddleware(t *testing.T) {
 			".",
 			"trace with space",
 			"trace\r\ninjected",
+			"tr_ok\r\n",
+			"\vtr_ok",
+			"\ftr_ok",
 		}
 		for _, bad := range badIDs {
 			r := gin.New()

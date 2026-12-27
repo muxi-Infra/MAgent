@@ -130,9 +130,11 @@ func (s *fakeS3Server) handleListV2(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	var keys []string
-	for k := range s.objects {
+	sizes := make(map[string]int)
+	for k, v := range s.objects {
 		if strings.HasPrefix(k, prefix) {
 			keys = append(keys, k)
+			sizes[k] = len(v)
 		}
 	}
 	s.mu.Unlock()
@@ -162,7 +164,7 @@ func (s *fakeS3Server) handleListV2(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&buf, `<NextContinuationToken>%s</NextContinuationToken>`, nextToken)
 	}
 	for _, k := range page {
-		fmt.Fprintf(&buf, `<Contents><Key>%s</Key><Size>%d</Size></Contents>`, k, len(s.objects[k]))
+		fmt.Fprintf(&buf, `<Contents><Key>%s</Key><Size>%d</Size></Contents>`, k, sizes[k])
 	}
 	buf.WriteString(`</ListBucketResult>`)
 	w.Header().Set("Content-Type", "application/xml")
@@ -225,6 +227,28 @@ func (s *fakeS3Server) handleDeleteObjects(w http.ResponseWriter, r *http.Reques
 	_, _ = w.Write(buf.Bytes())
 }
 
+type fakeS3Snapshot struct {
+	authHeader        string
+	putChecksumHeader string
+	putContentLength  int64
+	deleteContentMD5  string
+	deleteCRC32Header string
+	requestPath       string
+}
+
+func (s *fakeS3Server) snapshot() fakeS3Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fakeS3Snapshot{
+		authHeader:        s.lastAuthHeader,
+		putChecksumHeader: s.lastPutChecksumHeader,
+		putContentLength:  s.lastPutContentLength,
+		deleteContentMD5:  s.lastDeleteContentMD5,
+		deleteCRC32Header: s.lastDeleteCRC32Header,
+		requestPath:       s.lastRequestPath,
+	}
+}
+
 func TestS3ObjectClientValidation(t *testing.T) {
 	valid := config.OSSConfig{
 		Endpoint:        "https://s3.cn-east-1.qiniucs.com",
@@ -241,6 +265,8 @@ func TestS3ObjectClientValidation(t *testing.T) {
 		"empty ak":       func(c *config.OSSConfig) { c.AccessKeyID = "" },
 		"empty sk":       func(c *config.OSSConfig) { c.AccessKeySecret = "" },
 		"neg timeout":    func(c *config.OSSConfig) { c.Timeout = -1 * time.Second },
+		"space region":   func(c *config.OSSConfig) { c.Region = "cn east 1" },
+		"ctrl region":    func(c *config.OSSConfig) { c.Region = "cn-east-1\n" },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -278,17 +304,18 @@ func TestS3ObjectClientPathStyleQiniuCompatibleProtocol(t *testing.T) {
 	if err := client.PutObject(ctx, "offload/app-1/s1/tc1", strings.NewReader(body), int64(len(body))); err != nil {
 		t.Fatalf("PutObject failed: %v", err)
 	}
-	if !strings.Contains(fake.lastAuthHeader, "/cn-east-1/s3/aws4_request") {
-		t.Fatalf("expected SigV4 region cn-east-1 in Authorization, got %q", fake.lastAuthHeader)
+	snap := fake.snapshot()
+	if !strings.Contains(snap.authHeader, "/cn-east-1/s3/aws4_request") {
+		t.Fatalf("expected SigV4 region cn-east-1 in Authorization, got %q", snap.authHeader)
 	}
-	if fake.lastRequestPath != "/magent-offload/offload/app-1/s1/tc1" {
-		t.Fatalf("expected path-style request path, got %q", fake.lastRequestPath)
+	if snap.requestPath != "/magent-offload/offload/app-1/s1/tc1" {
+		t.Fatalf("expected path-style request path, got %q", snap.requestPath)
 	}
-	if fake.lastPutContentLength != int64(len(body)) {
-		t.Fatalf("expected explicit Content-Length=%d, got %d", len(body), fake.lastPutContentLength)
+	if snap.putContentLength != int64(len(body)) {
+		t.Fatalf("expected explicit Content-Length=%d, got %d", len(body), snap.putContentLength)
 	}
-	if fake.lastPutChecksumHeader != "" {
-		t.Fatalf("unexpected CRC32 header on PutObject: %q", fake.lastPutChecksumHeader)
+	if snap.putChecksumHeader != "" {
+		t.Fatalf("unexpected CRC32 header on PutObject: %q", snap.putChecksumHeader)
 	}
 
 	// GetObject：正常读取 + 404/NoSuchKey 归一化为 storage.ErrNotFound。
@@ -334,11 +361,12 @@ func TestS3ObjectClientPathStyleQiniuCompatibleProtocol(t *testing.T) {
 	if err := client.DeleteKeys(ctx, []string{"offload/app-1/s1/tc1", "offload/app-1/s1/already-gone"}); err != nil {
 		t.Fatalf("DeleteKeys with NoSuchKey should succeed, got %v", err)
 	}
-	if fake.lastDeleteContentMD5 == "" {
+	delSnap := fake.snapshot()
+	if delSnap.deleteContentMD5 == "" {
 		t.Fatal("expected Content-MD5 header on DeleteObjects")
 	}
-	if fake.lastDeleteCRC32Header != "" {
-		t.Fatalf("unexpected x-amz-checksum-crc32 header on DeleteObjects: %q", fake.lastDeleteCRC32Header)
+	if delSnap.deleteCRC32Header != "" {
+		t.Fatalf("unexpected x-amz-checksum-crc32 header on DeleteObjects: %q", delSnap.deleteCRC32Header)
 	}
 
 	fake.mu.Lock()

@@ -124,8 +124,8 @@ func NewOffloadRepo(client ObjectClient, prefix string, opts ...OffloadOption) (
 func (r *OffloadRepo) ForSession(appID, sessionID string) session.OffloadStore {
 	return &scopedOffloadStore{
 		repo:      r,
-		appID:     strings.TrimSpace(appID),
-		sessionID: strings.TrimSpace(sessionID),
+		appID:     appID,
+		sessionID: sessionID,
 	}
 }
 
@@ -189,7 +189,11 @@ func (r *OffloadRepo) objectKey(logicalRef string) string {
 }
 
 func (r *OffloadRepo) withRequestTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	timeout := r.requestTimeout
+	return withFallbackTimeout(ctx, r.requestTimeout)
+}
+
+// withFallbackTimeout 在上层 ctx 未设置更短 deadline 时补齐兜底请求超时。
+func withFallbackTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
 		timeout = defaultOffloadRequestTimeout
 	}
@@ -197,6 +201,19 @@ func (r *OffloadRepo) withRequestTimeout(ctx context.Context) (context.Context, 
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, timeout)
+}
+
+// hasMoreBytes 在 LimitedReader 耗尽后向底层流探测 1 字节，精确区分“恰好到达上限”与“仍有剩余字节”。
+func hasMoreBytes(r io.Reader) (bool, error) {
+	var probe [1]byte
+	n, err := r.Read(probe[:])
+	if n > 0 {
+		return true, nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	return false, err
 }
 
 func (r *OffloadRepo) effectiveMaxObjectBytes() int64 {
@@ -269,8 +286,8 @@ func (s *scopedOffloadStore) Save(ctx context.Context, sessionID, toolCallID, co
 	if err := s.checkScope(); err != nil {
 		return "", err
 	}
-	if trimmed := strings.TrimSpace(sessionID); trimmed != "" && trimmed != s.sessionID {
-		return "", fmt.Errorf("%w: session_id %q does not match bound session", ErrOffloadAccessDenied, trimmed)
+	if sessionID != "" && sessionID != s.sessionID {
+		return "", fmt.Errorf("%w: session_id %q does not match bound session", ErrOffloadAccessDenied, sessionID)
 	}
 
 	maxBytes := s.repo.effectiveMaxObjectBytes()
@@ -317,10 +334,12 @@ func (s *scopedOffloadStore) Read(ctx context.Context, ref string, offset, limit
 	}
 	defer func() { _ = rc.Close() }()
 
+	maxScanBytes := s.repo.effectiveMaxScanBytes()
 	maxLineBytes := s.repo.effectiveMaxLineBytes()
-	br := bufio.NewReaderSize(rc, readStreamBufBytes)
+	lr := &io.LimitedReader{R: rc, N: maxScanBytes}
+	br := bufio.NewReaderSize(lr, readStreamBufBytes)
 
-	// 流式跳过前 offset-1 行，不缓存历史行避免大对象内存膨胀。
+	// 流式跳过前 offset-1 行，不缓存历史行避免大对象内存膨胀；同时受 maxScanBytes 保护避免极大 offset 拖垮带宽。
 	lineNo := 0
 	for lineNo < offset-1 {
 		_, _, eof, rerr := readBoundedLine(br, maxLineBytes)
@@ -328,6 +347,15 @@ func (s *scopedOffloadStore) Read(ctx context.Context, ref string, offset, limit
 			return "", rerr
 		}
 		if eof {
+			if lr.N == 0 {
+				more, perr := hasMoreBytes(rc)
+				if perr != nil {
+					return "", perr
+				}
+				if more {
+					return "", fmt.Errorf("%w: offset %d exceeds %d-byte scan limit", ErrOffloadTooLarge, offset, maxScanBytes)
+				}
+			}
 			return fmt.Sprintf("[lines out of range: requested offset=%d, total_lines=%d]", offset, lineNo), nil
 		}
 		lineNo++
@@ -370,7 +398,7 @@ func (s *scopedOffloadStore) Read(ctx context.Context, ref string, offset, limit
 		return fmt.Sprintf("[lines out of range: requested offset=%d, total_lines=%d]", offset, lineNo), nil
 	}
 
-	// 早停探测：仅向前偷看 1 字节判断是否存在更多内容，无需把剩余大对象拖完。
+	// 早停探测：先检查 bufio 缓冲与受限流，若恰耗尽 maxScanBytes 则向底层流探测 1 字节。
 	hasMore := hasUnreadLine
 	if !hasMore && !hitEOF {
 		_, peekErr := br.Peek(1)
@@ -378,9 +406,17 @@ func (s *scopedOffloadStore) Read(ctx context.Context, ref string, offset, limit
 		case peekErr == nil:
 			hasMore = true
 		case errors.Is(peekErr, io.EOF):
+			hitEOF = true
 		default:
 			return "", peekErr
 		}
+	}
+	if !hasMore && hitEOF && lr.N == 0 {
+		more, perr := hasMoreBytes(rc)
+		if perr != nil {
+			return "", perr
+		}
+		hasMore = more
 	}
 
 	if hasMore {
@@ -431,7 +467,9 @@ func (s *scopedOffloadStore) Search(ctx context.Context, ref, pattern string, ma
 
 	maxScanBytes := s.repo.effectiveMaxScanBytes()
 	maxLineBytes := s.repo.effectiveMaxLineBytes()
-	lr := &io.LimitedReader{R: rc, N: maxScanBytes + 1}
+	// 严格限制向底层拉取最多 maxScanBytes 字节；排空 bufio 缓冲后仅在 lr.N==0 时探测 1 字节判断是否截断，
+	// 避免 bufio 预读耗尽 lr.N 时提前跳出而漏扫缓冲区内最多 16 KiB 有效行。
+	lr := &io.LimitedReader{R: rc, N: maxScanBytes}
 	br := bufio.NewReaderSize(lr, searchStreamBufBytes)
 
 	var body strings.Builder
@@ -449,7 +487,11 @@ func (s *scopedOffloadStore) Search(ctx context.Context, ref, pattern string, ma
 		}
 		if eof {
 			if lr.N == 0 {
-				scanTruncated = true
+				more, perr := hasMoreBytes(rc)
+				if perr != nil {
+					return "", perr
+				}
+				scanTruncated = more
 			}
 			break
 		}
@@ -471,19 +513,23 @@ func (s *scopedOffloadStore) Search(ctx context.Context, ref, pattern string, ma
 				break
 			}
 			if matched >= maxMatches {
-				if _, peekErr := br.Peek(1); peekErr == nil {
+				_, peekErr := br.Peek(1)
+				switch {
+				case peekErr == nil:
 					stoppedEarly = true
-				} else if !errors.Is(peekErr, io.EOF) {
+				case errors.Is(peekErr, io.EOF):
+					if lr.N == 0 {
+						more, perr := hasMoreBytes(rc)
+						if perr != nil {
+							return "", perr
+						}
+						stoppedEarly = more
+					}
+				default:
 					return "", peekErr
 				}
 				break
 			}
-		}
-
-		// 读到第 maxScanBytes+1 字节即说明对象超出流式扫描上限，中止扫描避免慢连接或大对象打满带宽。
-		if lr.N == 0 {
-			scanTruncated = true
-			break
 		}
 	}
 

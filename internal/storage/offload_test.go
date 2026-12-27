@@ -319,9 +319,11 @@ func TestOffloadRepoCrossTenantAndTraversalDenied(t *testing.T) {
 	searcher := scoped.(session.OffloadSearcher)
 	rawReader := scoped.(session.OffloadRawReader)
 
-	// Save 时传入与绑定不匹配的 sessionID 必须拒绝。
-	if _, err := scoped.Save(ctx, "s2", "tc2", "data"); !errors.Is(err, ErrOffloadAccessDenied) {
-		t.Fatalf("Save mismatched sessionID = %v, want ErrOffloadAccessDenied", err)
+	// Save 时传入与绑定不匹配的 sessionID（含空白或控制字符）必须拒绝。
+	for _, badSession := range []string{"s2", "   ", " s1\n", "\ts1"} {
+		if _, err := scoped.Save(ctx, badSession, "tc2", "data"); !errors.Is(err, ErrOffloadAccessDenied) {
+			t.Fatalf("Save mismatched sessionID %q = %v, want ErrOffloadAccessDenied", badSession, err)
+		}
 	}
 
 	// 所有非法或越权 ref 必须在 Read / Search / ReadRaw 全部被拒绝。
@@ -356,13 +358,16 @@ func TestOffloadRepoCrossTenantAndTraversalDenied(t *testing.T) {
 		}
 	}
 
-	// 非法 scope（空、含斜杠、含 ..）同样 fail-closed。
+	// 非法 scope（空、含斜杠、含 ..、含首尾空白或控制字符）同样 fail-closed。
 	for _, badScope := range [][2]string{
 		{"", "s1"},
 		{"app-1", ""},
 		{"app/1", "s1"},
 		{"app-1", "../s2"},
 		{"..", "s1"},
+		{"app-1\n", "s1"},
+		{" app-1 ", "s1"},
+		{"app-1", "s1\t"},
 	} {
 		s := repo.ForSession(badScope[0], badScope[1])
 		if _, err := s.Save(ctx, badScope[1], "tc1", "data"); !errors.Is(err, ErrOffloadAccessDenied) {
@@ -453,8 +458,12 @@ func TestOffloadRepoLargeObjectProtectionsAndStreamingBounds(t *testing.T) {
 		t.Fatalf("Read did not stop early: read %d of %d bytes", tracker.bytesRead, len(lines50KB.String()))
 	}
 
-	// 5. Search 流式早停（达到 maxMatches）与 32 KiB 扫描字节上限截断提示。
-	fake.onGetBody = nil
+	// 5. Search 流式早停（达到 maxMatches）验证未读完整对象且关闭流，以及扫描上限不丢弃 bufio 预读缓冲内的有效行。
+	var searchTracker *trackingReadCloser
+	fake.onGetBody = func(_ string, data []byte) io.ReadCloser {
+		searchTracker = &trackingReadCloser{r: bytes.NewReader(data)}
+		return searchTracker
+	}
 	matchEarly, err := searcher.Search(ctx, refBig, "line-00", 3)
 	if err != nil {
 		t.Fatalf("Search early stop failed: %v", err)
@@ -462,6 +471,39 @@ func TestOffloadRepoLargeObjectProtectionsAndStreamingBounds(t *testing.T) {
 	if !strings.Contains(matchEarly, "[matches 1-3") || !strings.Contains(matchEarly, "more matches may exist") {
 		t.Fatalf("unexpected early search output:\n%s", matchEarly)
 	}
+	if searchTracker == nil || !searchTracker.closed {
+		t.Fatal("expected Search GetObject response body to be closed")
+	}
+	if searchTracker.bytesRead >= len(lines50KB.String()) {
+		t.Fatalf("Search did not stop early: read %d of %d bytes", searchTracker.bytesRead, len(lines50KB.String()))
+	}
+	fake.onGetBody = nil
+
+	// 回归测试：当 maxScanBytes (20 KiB) 非 16 KiB 缓冲整数倍且对象 > maxScanBytes 时，
+	// 落在 [maxScanBytes-16KiB, maxScanBytes] 区间（约 18 KiB 处）的匹配行绝不能因 bufio 预读耗尽 lr.N 而被丢弃。
+	repo.maxScanBytes = 20 << 10
+	var prefetchPayload strings.Builder
+	for prefetchPayload.Len() < 18<<10 {
+		prefetchPayload.WriteString("padding-row-0123456789abcdefghijklmnopqrstuvwxyz\n")
+	}
+	prefetchPayload.WriteString("MATCH_NEAR_SCAN_BOUNDARY=YES\n")
+	for prefetchPayload.Len() < 30<<10 {
+		prefetchPayload.WriteString("trailing-row-0123456789abcdefghijklmnopqrstuvwxyz\n")
+	}
+	refPrefetch, err := scoped.Save(ctx, "s1", "prefetch_boundary", prefetchPayload.String())
+	if err != nil {
+		t.Fatalf("Save prefetch_boundary failed: %v", err)
+	}
+	prefetchOut, err := searcher.Search(ctx, refPrefetch, "MATCH_NEAR_SCAN_BOUNDARY", 10)
+	if err != nil {
+		t.Fatalf("Search prefetch_boundary failed: %v", err)
+	}
+	if !strings.Contains(prefetchOut, "MATCH_NEAR_SCAN_BOUNDARY=YES") || !strings.Contains(prefetchOut, "scan truncated at byte limit") {
+		t.Fatalf("expected match near scan boundary plus truncation notice, got:\n%s", prefetchOut)
+	}
+
+	// 扫描满上限仍无匹配时应提示改用 stage_offload。
+	repo.maxScanBytes = 32 << 10
 	scanLimited, err := searcher.Search(ctx, refBig, "never-matches-anything", 10)
 	if err != nil {
 		t.Fatalf("Search scan limit failed: %v", err)
@@ -470,7 +512,32 @@ func TestOffloadRepoLargeObjectProtectionsAndStreamingBounds(t *testing.T) {
 		t.Fatalf("expected scan limit notice, got:\n%s", scanLimited)
 	}
 
-	// 6. 单次请求超时兜底生效。
+	// 6. Read / Search 触达 15,488 runes 字符预算时的截断、分页续读与早停。
+	repo.maxLineBytes = 32 << 10
+	var budgetPayload strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&budgetPayload, "budget-hit-%02d %s\n", i, strings.Repeat("b", 4000))
+	}
+	refBudget, err := scoped.Save(ctx, "s1", "budget_cap", budgetPayload.String())
+	if err != nil {
+		t.Fatalf("Save budget_cap failed: %v", err)
+	}
+	readBudgetOut, err := scoped.Read(ctx, refBudget, 1, 200)
+	if err != nil {
+		t.Fatalf("Read budget_cap failed: %v", err)
+	}
+	if !strings.Contains(readBudgetOut, "...(line truncated)") || !strings.Contains(readBudgetOut, "next_offset=") {
+		t.Fatalf("expected Read char-budget truncation and next_offset, got:\n%s", readBudgetOut)
+	}
+	searchBudgetOut, err := searcher.Search(ctx, refBudget, "budget-hit-", 50)
+	if err != nil {
+		t.Fatalf("Search budget_cap failed: %v", err)
+	}
+	if !strings.Contains(searchBudgetOut, "...(line truncated)") || !strings.Contains(searchBudgetOut, "more matches may exist") {
+		t.Fatalf("expected Search char-budget truncation and early stop notice, got:\n%s", searchBudgetOut)
+	}
+
+	// 7. 单次请求兜底超时与尊重上层更短 deadline。
 	timeoutRepo, err := NewOffloadRepo(fake, "offload", WithOffloadTimeout(40*time.Millisecond))
 	if err != nil {
 		t.Fatalf("NewOffloadRepo timeout failed: %v", err)
@@ -484,6 +551,21 @@ func TestOffloadRepoLargeObjectProtectionsAndStreamingBounds(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("timeout took too long: %s", elapsed)
+	}
+
+	longTimeoutRepo, err := NewOffloadRepo(fake, "offload", WithOffloadTimeout(5*time.Second))
+	if err != nil {
+		t.Fatalf("NewOffloadRepo long timeout failed: %v", err)
+	}
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelShort()
+	startShort := time.Now()
+	_, err = longTimeoutRepo.ForSession("app-1", "s1").Read(shortCtx, refBig, 1, 5)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected shorter caller deadline to win, got %v", err)
+	}
+	if elapsed := time.Since(startShort); elapsed > time.Second {
+		t.Fatalf("shorter caller deadline was not respected: %s", elapsed)
 	}
 }
 

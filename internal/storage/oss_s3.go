@@ -50,6 +50,9 @@ func NewS3ObjectClient(cfg config.OSSConfig, httpClient *http.Client) (*S3Object
 	if !validOSSEndpoint(endpoint) {
 		return nil, fmt.Errorf("%w: invalid oss endpoint", ErrInvalidInput)
 	}
+	if cfg.Region != "" && (strings.IndexFunc(cfg.Region, unicode.IsSpace) >= 0 || strings.IndexFunc(cfg.Region, unicode.IsControl) >= 0) {
+		return nil, fmt.Errorf("%w: invalid oss region", ErrInvalidInput)
+	}
 	if cfg.Timeout < 0 {
 		return nil, fmt.Errorf("%w: oss timeout must be non-negative", ErrInvalidInput)
 	}
@@ -58,9 +61,13 @@ func NewS3ObjectClient(cfg config.OSSConfig, httpClient *http.Client) (*S3Object
 		timeout = defaultOffloadRequestTimeout
 	}
 	if httpClient == nil {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.ResponseHeaderTimeout = timeout
-		httpClient = &http.Client{Transport: transport}
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			transport := base.Clone()
+			transport.ResponseHeaderTimeout = timeout
+			httpClient = &http.Client{Transport: transport}
+		} else {
+			httpClient = &http.Client{Transport: http.DefaultTransport}
+		}
 	}
 
 	// 显式构造静态凭据与自定义 Endpoint，不加载宿主机 AWS 环境变量或云元数据，恪守凭据边界。
@@ -90,14 +97,7 @@ func NewOSSOffloadRepo(cfg config.OSSConfig, httpClient *http.Client) (*OffloadR
 }
 
 func (c *S3ObjectClient) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	timeout := c.timeout
-	if timeout <= 0 {
-		timeout = defaultOffloadRequestTimeout
-	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, timeout)
+	return withFallbackTimeout(ctx, c.timeout)
 }
 
 func (c *S3ObjectClient) PutObject(ctx context.Context, key string, body io.Reader, size int64) error {

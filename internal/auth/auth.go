@@ -4,17 +4,18 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
-
-	"github.com/muxi-Infra/MAgent/internal/config"
 )
 
 const (
@@ -49,7 +50,14 @@ type AppRecord struct {
 }
 
 // AppLookupFunc 根据 app_token 的 SHA-256 哈希查询业务线激活状态。
-type AppLookupFunc func(ctx context.Context, tokenHash string) (AppRecord, error)
+// found == false 且 err == nil 表示令牌不存在；err != nil 表示底层存储异常。
+type AppLookupFunc func(ctx context.Context, tokenHash string) (rec AppRecord, found bool, err error)
+
+// HashAppToken 计算明文业务令牌的 SHA-256 摘要（64 位小写十六进制），供鉴权与令牌管理统一使用。
+func HashAppToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
 
 // WithPrincipal 将调用方身份写入 context。
 func WithPrincipal(ctx context.Context, p Principal) context.Context {
@@ -81,11 +89,26 @@ func newTraceID() string {
 	return fmt.Sprintf("tr_%016x", fallbackTraceSeq.Add(1))
 }
 
+// validSafeID 与存储层租户/追踪字段安全约束对齐，防止路径穿越、日志注入与列长度溢出。
+func validSafeID(value string, maxRunes int) bool {
+	if value == "" || value == "." || strings.Contains(value, "..") || strings.ContainsAny(value, "/\\") ||
+		!utf8.ValidString(value) || utf8.RuneCountInString(value) > maxRunes {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // TraceMiddleware 提取或自动生成 X-Trace-Id，并统一写回响应头与 context。
+// 外部传入非法值（超长、含空白/控制字符或路径分隔符）时丢弃并重新生成，避免污染日志与计量写库。
 func TraceMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		traceID := strings.TrimSpace(c.GetHeader(HeaderTraceID))
-		if traceID == "" {
+		if !validSafeID(traceID, 128) {
 			traceID = newTraceID()
 		}
 		c.Writer.Header().Set(HeaderTraceID, traceID)
@@ -96,52 +119,98 @@ func TraceMiddleware() gin.HandlerFunc {
 	}
 }
 
-func abortNotImplemented(c *gin.Context) {
-	c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{
+func abortAuthError(c *gin.Context, status int, code, message string) {
+	c.AbortWithStatusJSON(status, gin.H{
 		"error": gin.H{
-			"code":     "not_implemented",
-			"message":  ErrNotImplemented.Error(),
+			"code":     code,
+			"message":  message,
 			"trace_id": TraceIDFromContext(c.Request.Context(), c.Writer.Header()),
 		},
 	})
 }
 
 // AdminMiddleware 校验 /admin/v1/* 所需的 X-Admin-Token。
-func AdminMiddleware(_ string) gin.HandlerFunc {
-	return abortNotImplemented
+// 服务端未配置有效管理令牌时 fail-closed 拒绝全部请求；校验使用定长哈希常量时间比较消除长度时序泄露。
+func AdminMiddleware(adminToken string) gin.HandlerFunc {
+	enabled := strings.TrimSpace(adminToken) != ""
+	expectedHash := sha256.Sum256([]byte(adminToken))
+	return func(c *gin.Context) {
+		if !enabled {
+			abortAuthError(c, http.StatusUnauthorized, "unauthorized", "invalid admin token")
+			return
+		}
+		got := c.GetHeader(HeaderAdminToken)
+		if got == "" {
+			abortAuthError(c, http.StatusUnauthorized, "unauthorized", "missing admin token")
+			return
+		}
+		gotHash := sha256.Sum256([]byte(got))
+		if subtle.ConstantTimeCompare(expectedHash[:], gotHash[:]) != 1 {
+			abortAuthError(c, http.StatusUnauthorized, "unauthorized", "invalid admin token")
+			return
+		}
+		c.Next()
+	}
+}
+
+func parseBearerToken(header string) (string, bool) {
+	const prefix = "Bearer "
+	if !strings.HasPrefix(header, prefix) {
+		return "", false
+	}
+	token := header[len(prefix):]
+	if token == "" || strings.IndexFunc(token, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return "", false
+	}
+	return token, true
 }
 
 // AppMiddleware 校验 /v1/* 所需的 Bearer app_token 与业务激活态，按 requireUserID 控制是否强校验 X-User-Id。
-func AppMiddleware(_ AppLookupFunc, _ bool) gin.HandlerFunc {
-	return abortNotImplemented
-}
+func AppMiddleware(lookup AppLookupFunc, requireUserID bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		token, ok := parseBearerToken(c.GetHeader(HeaderAuthorization))
+		if !ok || lookup == nil {
+			abortAuthError(c, http.StatusUnauthorized, "unauthorized", "invalid app token")
+			return
+		}
+		rec, found, err := lookup(c.Request.Context(), HashAppToken(token))
+		if err != nil {
+			abortAuthError(c, http.StatusInternalServerError, "internal_error", "internal server error")
+			return
+		}
+		if !found {
+			abortAuthError(c, http.StatusUnauthorized, "unauthorized", "invalid app token")
+			return
+		}
+		if !rec.Active {
+			abortAuthError(c, http.StatusForbidden, "forbidden", "app is disabled")
+			return
+		}
+		if rec.AppID == "" {
+			abortAuthError(c, http.StatusInternalServerError, "internal_error", "internal server error")
+			return
+		}
 
-// EndpointValidator 对上游 LLM base_url 与业务 MCP url 执行出站 SSRF 校验。
-type EndpointValidator struct {
-	cfg config.SSRFConfig
-}
+		var userID string
+		if requireUserID {
+			rawUserID := c.GetHeader(HeaderUserID)
+			if strings.TrimSpace(rawUserID) == "" {
+				abortAuthError(c, http.StatusUnauthorized, "unauthorized", "missing X-User-Id")
+				return
+			}
+			if !validSafeID(rawUserID, 128) {
+				abortAuthError(c, http.StatusBadRequest, "invalid_argument", "invalid X-User-Id")
+				return
+			}
+			userID = rawUserID
+		}
 
-// NewEndpointValidator 根据 SSRF 白名单/黑名单配置构造端点校验器。
-func NewEndpointValidator(cfg config.SSRFConfig) (*EndpointValidator, error) {
-	return &EndpointValidator{cfg: cfg}, nil
-}
-
-// ValidateURL 校验单个出站 URL 格式与目标网段是否合法。
-func (v *EndpointValidator) ValidateURL(_ string) error {
-	return ErrNotImplemented
-}
-
-type unimplementedSSRFTransport struct{}
-
-func (unimplementedSSRFTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, ErrNotImplemented
-}
-
-// NewProtectedHTTPClient 返回带拨号期二次 IP 校验与重定向拦截的出站 HTTP 客户端。
-// 在 SSRF 拨号器实现落地前采用 fail-closed 占位传输层，避免在无保护状态下放行外部请求。
-func NewProtectedHTTPClient(_ config.SSRFConfig, timeout time.Duration) (*http.Client, error) {
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: unimplementedSSRFTransport{},
-	}, nil
+		p, _ := PrincipalFromContext(c.Request.Context())
+		p.AppID = rec.AppID
+		p.UserID = userID
+		c.Request = c.Request.WithContext(WithPrincipal(c.Request.Context(), p))
+		c.Next()
+	}
 }

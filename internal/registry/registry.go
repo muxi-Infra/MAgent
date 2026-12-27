@@ -264,18 +264,21 @@ func (r *AppRegistry) GetRuntime(_ string) (*runtime.Runtime, error) {
 }
 
 // LookupAppByTokenHash 供鉴权中间件按令牌哈希查询激活态。
-func (r *AppRegistry) LookupAppByTokenHash(ctx context.Context, tokenHash string) (auth.AppRecord, error) {
+func (r *AppRegistry) LookupAppByTokenHash(ctx context.Context, tokenHash string) (auth.AppRecord, bool, error) {
 	if r.deps.Store == nil {
-		return auth.AppRecord{}, ErrNotImplemented
+		return auth.AppRecord{}, false, ErrNotImplemented
 	}
 	app, err := r.deps.Store.GetAppByTokenHash(ctx, tokenHash)
 	if err != nil {
-		return auth.AppRecord{}, err
+		if errors.Is(err, storage.ErrNotFound) {
+			return auth.AppRecord{}, false, nil
+		}
+		return auth.AppRecord{}, false, err
 	}
 	return auth.AppRecord{
 		AppID:  app.AppID,
 		Active: app.Status == storage.AppStatusActive,
-	}, nil
+	}, true, nil
 }
 
 // Ready 检查控制面核心配置池是否完成冷启动初始化。

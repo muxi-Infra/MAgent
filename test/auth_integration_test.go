@@ -1,0 +1,199 @@
+package arch_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/muxi-Infra/MAgent/internal/auth"
+	"github.com/muxi-Infra/MAgent/internal/config"
+	"github.com/muxi-Infra/MAgent/internal/httpapi"
+	"github.com/muxi-Infra/MAgent/internal/registry"
+	"github.com/muxi-Infra/MAgent/internal/storage"
+	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/ai/providers/openai"
+)
+
+type fakeAuthStore struct {
+	storage.PlatformStore
+	apps map[string]storage.App
+	err  error
+}
+
+func (f *fakeAuthStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
+	if f.err != nil {
+		return storage.App{}, f.err
+	}
+	app, ok := f.apps[tokenHash]
+	if !ok {
+		return storage.App{}, storage.ErrNotFound
+	}
+	return app, nil
+}
+
+// TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration 验证 httpapi 路由分组、auth 双层中间件与 registry.LookupAppByTokenHash 的端到端衔接。
+func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		adminSecret   = "admin-secret-e2e"
+		activeToken   = "magent_app_live_token"
+		disabledToken = "magent_app_disabled_token"
+	)
+
+	store := &fakeAuthStore{
+		apps: map[string]storage.App{
+			auth.HashAppToken(activeToken):   {AppID: "after-sales", Status: storage.AppStatusActive},
+			auth.HashAppToken(disabledToken): {AppID: "frozen-app", Status: storage.AppStatusDisabled},
+		},
+	}
+	reg := registry.NewAppRegistry(registry.RegistryDependencies{Store: store})
+	handler := httpapi.NewHandler(httpapi.Dependencies{
+		Control:    reg,
+		AdminToken: adminSecret,
+		AppLookup:  reg.LookupAppByTokenHash,
+	})
+
+	do := func(method, path string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 健康探针免鉴权并始终回传 X-Trace-Id。
+	if rec := do(http.MethodGet, "/healthz", nil); rec.Code != http.StatusOK || rec.Header().Get(auth.HeaderTraceID) == "" {
+		t.Fatalf("/healthz status=%d trace=%q", rec.Code, rec.Header().Get(auth.HeaderTraceID))
+	}
+
+	// 管理端路由受 X-Admin-Token 保护；通过后进入尚未实现的 501 占位处理器。
+	if rec := do(http.MethodGet, "/admin/v1/apps", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing admin token status=%d, want 401", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/admin/v1/apps", map[string]string{auth.HeaderAdminToken: adminSecret}); rec.Code != http.StatusNotImplemented {
+		t.Fatalf("valid admin token status=%d, want 501 (passed auth middleware)", rec.Code)
+	}
+
+	// 配置与能力只读路由豁免 X-User-Id。
+	for _, path := range []string{"/v1/configs", "/v1/runtime/status", "/v1/agents", "/v1/skills", "/v1/tools"} {
+		rec := do(http.MethodGet, path, map[string]string{
+			auth.HeaderAuthorization: "Bearer " + activeToken,
+		})
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("exempt route %s status=%d, want 501 (passed auth middleware)", path, rec.Code)
+		}
+	}
+
+	// 会话与执行类路由强校验 X-User-Id。
+	for _, target := range [][2]string{{http.MethodPost, "/v1/runs"}, {http.MethodGet, "/v1/sessions"}} {
+		if rec := do(target[0], target[1], map[string]string{
+			auth.HeaderAuthorization: "Bearer " + activeToken,
+		}); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s missing X-User-Id status=%d, want 401", target[0], target[1], rec.Code)
+		}
+		if rec := do(target[0], target[1], map[string]string{
+			auth.HeaderAuthorization: "Bearer " + activeToken,
+			auth.HeaderUserID:        "../escape",
+		}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s %s invalid X-User-Id status=%d, want 400", target[0], target[1], rec.Code)
+		}
+		if rec := do(target[0], target[1], map[string]string{
+			auth.HeaderAuthorization: "Bearer " + activeToken,
+			auth.HeaderUserID:        "user-42",
+		}); rec.Code != http.StatusNotImplemented {
+			t.Fatalf("%s %s valid auth status=%d, want 501 (passed auth middleware)", target[0], target[1], rec.Code)
+		}
+	}
+
+	// 未知令牌（storage.ErrNotFound）返回 401；禁用业务返 403；底层存储故障返脱敏 500。
+	if rec := do(http.MethodGet, "/v1/agents", map[string]string{
+		auth.HeaderAuthorization: "Bearer unknown_token",
+	}); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown token status=%d, want 401", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/v1/agents", map[string]string{
+		auth.HeaderAuthorization: "Bearer " + disabledToken,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("disabled app status=%d, want 403", rec.Code)
+	}
+
+	store.err = errors.New("dial tcp 10.0.0.10:3306: secret failure")
+	rec := do(http.MethodGet, "/v1/agents", map[string]string{
+		auth.HeaderAuthorization: "Bearer " + activeToken,
+	})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("store error status=%d, want 500", rec.Code)
+	}
+	var errResp struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp.Error.Code != "internal_error" || strings.Contains(errResp.Error.Message, "secret") {
+		t.Fatalf("unexpected 500 error body: %+v", errResp)
+	}
+}
+
+type staticIPResolver struct {
+	ips []net.IPAddr
+}
+
+func (r staticIPResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	return r.ips, nil
+}
+
+// TestProtectedHTTPClientWithOpenAIProviderAndEffectiveSSRFIntegration 验证 EffectiveSSRF + 受保护客户端接入真实 OpenAI Provider 后，
+// 对中台基础设施 IP 与 DNS Rebinding 至内网/元数据 IP 的请求均在传输层被直接阻断。
+func TestProtectedHTTPClientWithOpenAIProviderAndEffectiveSSRFIntegration(t *testing.T) {
+	cfg := config.Default()
+	cfg.SSRF.AllowedDomains = []string{"llm.example.com"}
+	cfg.SSRF.AllowedCIDRs = []string{"10.20.0.0/16"}
+	cfg.MySQL.DSN = "root:pass@tcp(10.20.0.10:3306)/magent"
+
+	effective := cfg.EffectiveSSRF()
+	client, err := auth.NewProtectedHTTPClient(
+		effective,
+		0,
+		auth.WithResolver(staticIPResolver{ips: []net.IPAddr{{IP: net.ParseIP("10.20.0.10")}}}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	provider := openai.New(openai.WithHTTPClient(client))
+	zeroRetries := 0
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
+			ID:       "deepseek-chat",
+			Provider: "openai",
+			API:      ai.APIOpenAICompletions,
+			BaseURL:  "http://llm.example.com/v1",
+		},
+	}
+
+	stream := provider.Stream(model, ai.RequestContext{
+		Messages: []ai.Message{ai.NewUserText("hi")},
+	}, ai.StreamOptions{
+		Ctx:                 context.Background(),
+		APIKey:              "sk-test",
+		MaxTransportRetries: &zeroRetries,
+	})
+	_, err = stream.Result()
+	if err == nil || !errors.Is(err, auth.ErrInvalidEndpointURL) {
+		t.Fatalf("expected OpenAI provider call to blocked infra IP to fail with ErrInvalidEndpointURL, got %v", err)
+	}
+}

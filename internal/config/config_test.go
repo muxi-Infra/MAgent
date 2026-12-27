@@ -224,6 +224,39 @@ func TestValidatePlatformLimits(t *testing.T) {
 	}
 }
 
+func TestEffectiveSSRFMergesInfraIPs(t *testing.T) {
+	cfg := Default()
+	cfg.SSRF.AllowedDomains = []string{"api.openai.com"}
+	cfg.SSRF.AllowedCIDRs = []string{"10.0.0.0/8"}
+	cfg.SSRF.BlockedCIDRs = []string{"10.0.0.1/32"}
+	cfg.MySQL.DSN = "user:pass@tcp(10.0.0.10:3306)/magent?parseTime=true"
+	cfg.Nacos.ServerAddr = "10.0.0.20:8848, http://[fd12::34]:8848, nacos.internal:8848, 10.0.0.1/32"
+	cfg.ShellBerth.BaseURL = "http://10.0.0.30:8090"
+	cfg.OSS.Endpoint = "https://10.0.0.40:9000"
+
+	eff := cfg.EffectiveSSRF()
+	wantBlocked := map[string]bool{
+		"10.0.0.1/32":  true,
+		"10.0.0.10/32": true,
+		"10.0.0.20/32": true,
+		"fd12::34/128": true,
+		"10.0.0.30/32": true,
+		"10.0.0.40/32": true,
+	}
+	if len(eff.BlockedCIDRs) != len(wantBlocked) {
+		t.Fatalf("BlockedCIDRs=%v, want %d unique entries", eff.BlockedCIDRs, len(wantBlocked))
+	}
+	for _, cidr := range eff.BlockedCIDRs {
+		if !wantBlocked[cidr] {
+			t.Fatalf("unexpected blocked CIDR %q in %v", cidr, eff.BlockedCIDRs)
+		}
+	}
+	// 不得修改原配置切片。
+	if len(cfg.SSRF.BlockedCIDRs) != 1 {
+		t.Fatalf("original BlockedCIDRs mutated: %v", cfg.SSRF.BlockedCIDRs)
+	}
+}
+
 func TestResolveMasterKeysAndRedaction(t *testing.T) {
 	cfg := Default()
 	if _, _, err := cfg.Server.ResolveMasterKeys(); err == nil {

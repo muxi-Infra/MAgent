@@ -39,11 +39,13 @@ func (s *StatusTracker) Code() int {
 func WrapHTTPClient(base *http.Client, opts ai.StreamOptions, tracker *StatusTracker) *http.Client {
 	transport := http.DefaultTransport
 	var timeout time.Duration
+	var checkRedirect func(req *http.Request, via []*http.Request) error
 	if base != nil {
 		if base.Transport != nil {
 			transport = base.Transport
 		}
 		timeout = base.Timeout
+		checkRedirect = base.CheckRedirect
 	}
 
 	maxRetries := 2
@@ -56,7 +58,8 @@ func WrapHTTPClient(base *http.Client, opts ai.StreamOptions, tracker *StatusTra
 	}
 
 	return &http.Client{
-		Timeout: timeout,
+		Timeout:       timeout,
+		CheckRedirect: checkRedirect,
 		Transport: &observedTransport{
 			next:       transport,
 			opts:       opts,

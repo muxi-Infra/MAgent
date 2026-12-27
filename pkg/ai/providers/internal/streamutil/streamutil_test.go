@@ -2,7 +2,10 @@ package streamutil_test
 
 import (
 	"encoding/json"
+	"errors"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"testing"
@@ -93,5 +96,32 @@ func checkBlockIndices(t *testing.T, s *ai.AssistantMessageEventStream, want []a
 	msg, err := s.Result()
 	if err != nil || msg == nil || !reflect.DeepEqual(msg.Content, blocks) {
 		t.Fatalf("Result() = (%+v, %v), want content %#v", msg, err, blocks)
+	}
+}
+
+func TestWrapHTTPClientPreservesCheckRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sentinel := errors.New("redirect blocked")
+	base := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return sentinel
+		},
+	}
+
+	wrapped := streamutil.WrapHTTPClient(base, ai.StreamOptions{}, nil)
+	resp, err := wrapped.Get(srv.URL + "/redirect")
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("WrapHTTPClient dropped CheckRedirect: err=%v, want %v", err, sentinel)
 	}
 }

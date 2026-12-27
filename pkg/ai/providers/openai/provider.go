@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -139,5 +140,26 @@ func reasoningEffort(level ai.ThinkingLevel) (shared.ReasoningEffort, bool) {
 		return shared.ReasoningEffortHigh, true
 	default:
 		return "", false
+	}
+}
+
+// openaiErrorDetail 从 OpenAI SDK API 错误提取状态码、错误码、类型与消息，供共享溢出判定使用。
+func openaiErrorDetail(err error) streamutil.ErrorDetail {
+	var apiErr *sdk.Error
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return streamutil.ErrorDetail{}
+	}
+	msg := apiErr.Message
+	if msg == "" {
+		msg = apiErr.RawJSON()
+	}
+	if msg == "" {
+		msg = apiErr.Error()
+	}
+	return streamutil.ErrorDetail{
+		StatusCode:   apiErr.StatusCode,
+		ProviderCode: apiErr.Code,
+		ErrorType:    apiErr.Type,
+		Message:      msg,
 	}
 }

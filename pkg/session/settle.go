@@ -68,6 +68,9 @@ func (s *Session) settle(r *sessionRun, in *Input) *RunError {
 				}
 				compactRes, err := s.compactor.Compact(ctx, CompactionOverflow, a.system, s.opts.Compaction.CustomInstructions)
 				if err != nil {
+					if errors.Is(err, ErrInvalidState) {
+						return failure
+					}
 					return &RunError{Kind: RunErrorCompaction, Cause: err}
 				}
 				// 防抖动保护：若连续溢出压缩后体积仍未降至阈值以下且无实质缩减，中止重试。

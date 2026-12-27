@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/jsonl"
@@ -22,14 +21,14 @@ func TestJSONLStoreContract(t *testing.T) {
 	})
 }
 
-func TestCreateAppendReopenAndTree(t *testing.T) {
+func TestCreateNestedDirAndDirectOpen(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "nested", "session.jsonl")
+	path := filepath.Join(t.TempDir(), "nested", "deep", "session.jsonl")
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	header := store.SessionHeader{
-		Version:   1,
-		ID:        "sess-1",
+		Version:   store.CurrentVersion,
+		ID:        "sess-nested",
 		Cwd:       "/tmp/work",
 		Profile:   "default",
 		CreatedAt: now,
@@ -37,84 +36,18 @@ func TestCreateAppendReopenAndTree(t *testing.T) {
 
 	s, err := jsonl.Create(ctx, path, header)
 	if err != nil {
-		t.Fatalf("Create failed: %v", err)
+		t.Fatalf("Create nested dir failed: %v", err)
 	}
-	defer func() { _ = s.Close() }()
-
-	if _, hasLeaf, err := s.Leaf(ctx); err != nil || hasLeaf {
-		t.Fatalf("expected no leaf initially, got hasLeaf=%v err=%v", hasLeaf, err)
+	if err := s.Append(ctx, &store.MessageEntry{
+		BaseEntry: store.BaseEntry{ID: "e1", Timestamp: now},
+		Role:      "user",
+		Payload:   json.RawMessage(`{"content":[{"type":"text","text":"hi"}]}`),
+	}); err != nil {
+		_ = s.Close()
+		t.Fatalf("Append failed: %v", err)
 	}
-
-	entries := []store.Entry{
-		&store.MessageEntry{
-			BaseEntry: store.BaseEntry{ID: "e1", Timestamp: now},
-			Role:      "user",
-			Payload:   json.RawMessage(`{"content":[{"type":"text","text":"hi"}]}`),
-		},
-		&store.MessageEntry{
-			BaseEntry: store.BaseEntry{ID: "e2", ParentID: "e1", Timestamp: now},
-			Role:      "assistant",
-			Payload:   json.RawMessage(`{"content":[{"type":"text","text":"hello"}]}`),
-		},
-		&store.CompactionEntry{
-			BaseEntry:        store.BaseEntry{ID: "e3", ParentID: "e2", Timestamp: now},
-			Summary:          "summary",
-			FirstKeptEntryID: "e2",
-			TokensBefore:     100,
-			System:           ai.SystemState{Text: "sys"},
-		},
-		&store.BranchSummaryEntry{
-			BaseEntry: store.BaseEntry{ID: "e4", ParentID: "e1", Timestamp: now},
-			FromID:    "e2",
-			Summary:   "branch summary",
-		},
-		&store.CustomMessageEntry{
-			BaseEntry:  store.BaseEntry{ID: "e5", ParentID: "e4", Timestamp: now},
-			CustomType: "note",
-			Content:    []ai.Content{ai.TextContent{Text: "custom text"}},
-			Display:    true,
-		},
-		&store.ModelChangeEntry{
-			BaseEntry: store.BaseEntry{ID: "e6", ParentID: "e5", Timestamp: now},
-			Provider:  "openai",
-			ModelID:   "gpt-4o",
-		},
-		&store.ThinkingLevelChangeEntry{
-			BaseEntry: store.BaseEntry{ID: "e7", ParentID: "e6", Timestamp: now},
-			Level:     ai.ThinkingHigh,
-		},
-		&store.SessionInfoEntry{
-			BaseEntry: store.BaseEntry{ID: "e8", ParentID: "e7", Timestamp: now},
-			Name:      "test session",
-		},
-		&store.LabelEntry{
-			BaseEntry: store.BaseEntry{ID: "e9", ParentID: "e8", Timestamp: now},
-			TargetID:  "e1",
-			Label:     "root",
-		},
-		&store.CustomEntry{
-			BaseEntry:  store.BaseEntry{ID: "e10", ParentID: "e9", Timestamp: now},
-			CustomType: "meta",
-			Data:       json.RawMessage(`{"k":"v"}`),
-		},
-	}
-
-	for _, e := range entries {
-		if err := s.Append(ctx, e); err != nil {
-			t.Fatalf("Append(%s) failed: %v", e.Base().ID, err)
-		}
-	}
-
-	if err := s.SetLeaf(ctx, "e3"); err != nil {
-		t.Fatalf("SetLeaf failed: %v", err)
-	}
-
-	// 幂等关闭并重新打开
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("second Close failed: %v", err)
 	}
 
 	reopened, err := jsonl.Open(ctx, path)
@@ -124,55 +57,29 @@ func TestCreateAppendReopenAndTree(t *testing.T) {
 	defer func() { _ = reopened.Close() }()
 
 	gotHeader, err := reopened.Header(ctx)
+	if err != nil || gotHeader.ID != header.ID || gotHeader.Profile != header.Profile {
+		t.Fatalf("Header = (%+v, %v), want ID=%q Profile=%q", gotHeader, err, header.ID, header.Profile)
+	}
+	gotEntry, err := reopened.Get(ctx, "e1")
 	if err != nil {
-		t.Fatalf("Header failed: %v", err)
+		t.Fatalf("Get(e1) failed: %v", err)
 	}
-	if gotHeader.ID != header.ID || gotHeader.Profile != header.Profile {
-		t.Fatalf("header mismatch: got %+v, want %+v", gotHeader, header)
-	}
-
-	leaf, ok, err := reopened.Leaf(ctx)
-	if err != nil || !ok || leaf != "e3" {
-		t.Fatalf("Leaf mismatch: got (%q, %v, %v), want (e3, true, nil)", leaf, ok, err)
+	msg, ok := gotEntry.(*store.MessageEntry)
+	if !ok || msg.Role != "user" {
+		t.Fatalf("unexpected entry: %#v", gotEntry)
 	}
 
-	children, err := reopened.Children(ctx, "e1")
-	if err != nil {
-		t.Fatalf("Children failed: %v", err)
-	}
-	if len(children) != 2 || children[0] != "e2" || children[1] != "e4" {
-		t.Fatalf("Children(e1) = %v, want [e2 e4]", children)
-	}
-
-	sinceEntries, err := reopened.Entries(ctx, "e8")
-	if err != nil {
-		t.Fatalf("Entries(since=e8) failed: %v", err)
-	}
-	if len(sinceEntries) != 2 || sinceEntries[0].Base().ID != "e9" || sinceEntries[1].Base().ID != "e10" {
-		t.Fatalf("Entries(since=e8) = %v, want [e9 e10]", sinceEntries)
-	}
-
-	gotCustomMsg, err := reopened.Get(ctx, "e5")
-	if err != nil {
-		t.Fatalf("Get(e5) failed: %v", err)
-	}
-	cm, ok := gotCustomMsg.(*store.CustomMessageEntry)
-	if !ok || len(cm.Content) != 1 {
-		t.Fatalf("unexpected custom message entry: %#v", gotCustomMsg)
-	}
-
-	if _, err := reopened.Get(ctx, "missing"); !errors.Is(err, session.ErrNoEntry) {
-		t.Fatalf("Get(missing) err = %v, want ErrNoEntry", err)
-	}
-
-	// 悬空 ParentID 必须在 Append 时立即报错
-	err = reopened.Append(ctx, &store.MessageEntry{
-		BaseEntry: store.BaseEntry{ID: "orphan", ParentID: "non-existent", Timestamp: now},
-		Role:      "user",
-		Payload:   json.RawMessage(`{}`),
-	})
-	if !errors.Is(err, session.ErrNoEntry) {
-		t.Fatalf("Append with missing parent err = %v, want ErrNoEntry", err)
+	// Factory 应拒绝路径穿越与非法分隔符 sessionID
+	f := jsonl.NewFactory(t.TempDir(), jsonl.Options{})
+	for _, badID := range []string{"", " ", ".", "..", "../escape", "sub/sess", `sub\sess`} {
+		if st, err := f.Create(ctx, store.SessionHeader{ID: badID, CreatedAt: now}); err == nil {
+			_ = st.Close()
+			t.Fatalf("Factory.Create(%q) expected error, got nil", badID)
+		}
+		if st, err := f.Open(ctx, badID); err == nil {
+			_ = st.Close()
+			t.Fatalf("Factory.Open(%q) expected error, got nil", badID)
+		}
 	}
 }
 

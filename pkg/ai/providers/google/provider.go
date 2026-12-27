@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -93,7 +94,7 @@ func (t *Translator) runStream(ctx context.Context, emitter *streamutil.Emitter,
 
 	for resp, streamErr := range client.Models.GenerateContentStream(ctx, string(model.ID), contents, genCfg) {
 		if streamErr != nil {
-			emitter.Fail(ctx, streamErr, usage)
+			emitter.FailWithDetail(ctx, streamErr, googleErrorDetail(streamErr), usage)
 			return
 		}
 		if resp == nil {
@@ -457,4 +458,25 @@ func mapFinishReason(raw string, hasTools bool) ai.StopReason {
 		}
 		return ai.StopReasonStop
 	}
+}
+
+// googleErrorDetail 从 Google GenAI SDK 返回的值类型或指针类型 APIError 提取结构化元数据。
+func googleErrorDetail(err error) streamutil.ErrorDetail {
+	var apiErr genai.APIError
+	if errors.As(err, &apiErr) {
+		return streamutil.ErrorDetail{
+			StatusCode:   apiErr.Code,
+			ProviderCode: apiErr.Status,
+			Message:      apiErr.Message,
+		}
+	}
+	var apiErrPtr *genai.APIError
+	if errors.As(err, &apiErrPtr) && apiErrPtr != nil {
+		return streamutil.ErrorDetail{
+			StatusCode:   apiErrPtr.Code,
+			ProviderCode: apiErrPtr.Status,
+			Message:      apiErrPtr.Message,
+		}
+	}
+	return streamutil.ErrorDetail{}
 }

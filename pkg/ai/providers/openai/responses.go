@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -100,25 +101,17 @@ func streamResponses(
 		case "response.failed":
 			emitter.SetMeta(ev.Response.ID, ev.Response.Model)
 			usage = mapResponseUsage(ev.Response.Usage)
-			msg := ev.Response.Error.Message
-			if msg == "" {
-				msg = "response failed"
-			}
-			emitter.Fail(ctx, fmt.Errorf("openai responses: %s", msg), usage)
+			failResponseStream(ctx, emitter, string(ev.Response.Error.Code), ev.Response.Error.Message, "response failed", usage)
 			return
 
 		case "error":
-			msg := ev.Message
-			if msg == "" {
-				msg = "stream error"
-			}
-			emitter.Fail(ctx, fmt.Errorf("openai responses: %s", msg), usage)
+			failResponseStream(ctx, emitter, ev.Code, ev.Message, "stream error", usage)
 			return
 		}
 	}
 
 	if err := stream.Err(); err != nil {
-		emitter.Fail(ctx, err, usage)
+		emitter.FailWithDetail(ctx, err, openaiErrorDetail(err), usage)
 		return
 	}
 	if ctx.Err() != nil {
@@ -134,6 +127,20 @@ func streamResponses(
 		}
 	}
 	emitter.Done(stop, rawReason, usage)
+}
+
+func failResponseStream(ctx context.Context, emitter *streamutil.Emitter, code, msg, fallback string, usage ai.Usage) {
+	if msg == "" {
+		msg = fallback
+	}
+	errText := fmt.Sprintf("openai responses: %s", msg)
+	if code != "" {
+		errText = fmt.Sprintf("openai responses (%s): %s", code, msg)
+	}
+	emitter.FailWithDetail(ctx, errors.New(errText), streamutil.ErrorDetail{
+		ProviderCode: code,
+		Message:      msg,
+	}, usage)
 }
 
 func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) (responses.ResponseNewParams, []option.RequestOption, error) {

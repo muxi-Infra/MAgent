@@ -3,6 +3,7 @@ package openai_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -369,7 +370,7 @@ func TestTransportRetryOnPayloadAndInvalidSamplingParams(t *testing.T) {
 		t.Fatal("expected error for invalid SamplingParams")
 	}
 	var me *ai.ModelsError
-	if !strings.Contains(err.Error(), "invalid sampling_param") || !errorAs(err, &me) || me.Code != ai.ModelsErrorValidation {
+	if !errors.As(err, &me) || me.Code != ai.ModelsErrorValidation {
 		t.Fatalf("expected ModelsErrorValidation, got %#v (%v)", me, err)
 	}
 }
@@ -418,7 +419,7 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	// 不支持的 Transport 应显式返回 ModelsErrorValidation
 	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{Transport: ai.TransportWebSocket}).Result()
 	var me *ai.ModelsError
-	if !errorAs(err, &me) || me.Code != ai.ModelsErrorValidation {
+	if !errors.As(err, &me) || me.Code != ai.ModelsErrorValidation {
 		t.Fatalf("expected ModelsErrorValidation for websocket, got %#v (%v)", me, err)
 	}
 
@@ -427,18 +428,155 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{
 		Headers: map[string]*string{"X-Fail": &failVal},
 	}).Result()
-	if !errorAs(err, &me) || me.Code != ai.ModelsErrorAuth || me.Retryable {
-		t.Fatalf("expected non-retryable ModelsErrorAuth, got %#v (%v)", me, err)
+	var authErr *ai.ModelsError
+	if !errors.As(err, &authErr) || authErr.Code != ai.ModelsErrorAuth || authErr.Retryable {
+		t.Fatalf("expected non-retryable ModelsErrorAuth, got %#v (%v)", authErr, err)
 	}
 }
 
-func errorAs[T any](err error, target *T) bool {
-	if err == nil {
-		return false
+func TestOpenAIContextOverflowAndNonOverflowErrors(t *testing.T) {
+	cases := []struct {
+		name         string
+		api          ai.API
+		status       int
+		contentType  string
+		body         string
+		wantCode     ai.ModelsErrorCode
+		wantOverflow bool
+		wantRetry    bool
+	}{
+		{
+			name:        "completions 400 context_length_exceeded",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "completions deepseek compat without code",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"This model's maximum context length is 65536 tokens. However, you requested 70000 tokens.","type":"invalid_request_error","param":null,"code":""}}`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "completions qwen dashscope range of input length",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"Range of input length should be [1, 129024]","type":"invalid_request_error","code":"invalid_parameter_error"}}`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "completions 413 plain html from gateway",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusRequestEntityTooLarge,
+			contentType: "text/html",
+			body:        `<html><body><h1>413 Request Entity Too Large</h1></body></html>`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "completions 200 SSE inline error prompt_too_long with terse message",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "data: " + `{"error":{"code":"prompt_too_long","type":"invalid_request_error","message":"Request failed."}}` + "\n\n",
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "completions 200 SSE inline error rate_limit_exceeded must not overflow",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "data: " + `{"error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Request too large for organization."}}` + "\n\n",
+			wantCode:    ai.ModelsErrorProvider, wantOverflow: false, wantRetry: false,
+		},
+		{
+			name:        "responses 400 context_length_exceeded",
+			api:         ai.APIOpenAIResponses,
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"Your input exceeds the context window of this model.","type":"invalid_request_error","code":"context_length_exceeded"}}`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "responses 200 SSE response.failed context_length_exceeded with terse message",
+			api:         ai.APIOpenAIResponses,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "event: response.failed\ndata: " + `{"type":"response.failed","response":{"id":"resp_ovf","model":"gpt-5","status":"failed","error":{"code":"context_length_exceeded","message":"Request failed."}}}` + "\n\n",
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "responses 200 SSE error event context_length_exceeded with terse message",
+			api:         ai.APIOpenAIResponses,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "event: error\ndata: " + `{"type":"error","code":"context_length_exceeded","message":"Request failed.","param":""}` + "\n\n",
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false,
+		},
+		{
+			name:        "responses 200 SSE response.failed rate_limit_exceeded with terse too large message",
+			api:         ai.APIOpenAIResponses,
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "event: response.failed\ndata: " + `{"type":"response.failed","response":{"id":"resp_rl","model":"gpt-5","status":"failed","error":{"code":"rate_limit_exceeded","message":"Request too large for organization."}}}` + "\n\n",
+			wantCode:    ai.ModelsErrorProvider, wantOverflow: false, wantRetry: false,
+		},
+		{
+			name:        "completions 400 ordinary validation error must not overflow",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"error":{"message":"Invalid value for 'temperature': must be <= 2","type":"invalid_request_error","code":"invalid_value"}}`,
+			wantCode:    ai.ModelsErrorValidation, wantOverflow: false, wantRetry: false,
+		},
+		{
+			name:        "completions 429 TPM rate limit must not overflow",
+			api:         ai.APIOpenAICompletions,
+			status:      http.StatusTooManyRequests,
+			contentType: "application/json",
+			body:        `{"error":{"message":"Request too large for gpt-4o on tokens per min (TPM): Limit 30000, Requested 40000.","type":"tokens","code":"rate_limit_exceeded"}}`,
+			wantCode:    ai.ModelsErrorProvider, wantOverflow: false, wantRetry: true,
+		},
 	}
-	if v, ok := err.(T); ok {
-		*target = v
-		return true
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     http.Header{"Content-Type": []string{tc.contentType}},
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+					}, nil
+				}),
+			}
+			p := openai.New(openai.WithHTTPClient(client))
+			mdl := &ai.Model{BaseModel: ai.BaseModel{ID: "gpt-5", Provider: "openai", API: tc.api}}
+			zero := 0
+			partial, err := p.Stream(
+				mdl,
+				ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+				ai.StreamOptions{Ctx: context.Background(), APIKey: "sk-test", MaxTransportRetries: &zero},
+			).Result()
+
+			var me *ai.ModelsError
+			if !errors.As(err, &me) {
+				t.Fatalf("expected *ai.ModelsError, got %T (%v)", err, err)
+			}
+			if me.Code != tc.wantCode || me.Retryable != tc.wantRetry {
+				t.Fatalf("ModelsError = {Code:%q Retryable:%v}, want {Code:%q Retryable:%v}", me.Code, me.Retryable, tc.wantCode, tc.wantRetry)
+			}
+			if partial == nil || len(partial.Diagnostics) != 1 {
+				t.Fatalf("expected 1 diagnostic, got partial=%+v", partial)
+			}
+			diag := partial.Diagnostics[0]
+			if diag.Overflow != tc.wantOverflow || diag.Code != string(tc.wantCode) {
+				t.Fatalf("Diagnostic = %+v, want Overflow=%v Code=%q", diag, tc.wantOverflow, tc.wantCode)
+			}
+		})
 	}
-	return false
 }

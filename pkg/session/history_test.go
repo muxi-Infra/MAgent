@@ -225,6 +225,67 @@ func TestContinueActiveBranch(t *testing.T) {
 	}
 }
 
+func TestContinuePairedToolResult(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	s := openSession(t, opts)
+
+	call := &ai.AssistantMessage{
+		StopReason: ai.StopReasonToolUse,
+		Content:    []ai.Content{ai.ToolCall{ID: "t1", Name: "lookup", Arguments: json.RawMessage("{}")}},
+	}
+	toolRes := &ai.ToolResultMessage{
+		ToolCallID: "t1",
+		ToolName:   "lookup",
+		Content:    []ai.Content{ai.TextContent{Text: "tool output"}},
+	}
+
+	// 首轮产出已配对的 ToolCall + ToolResultMessage 后停止，模拟续跑前状态。
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		return playEvents(ctx, req,
+			agent.AgentStart{},
+			agent.MessageEnd{Message: agent.WrapMessage(call)},
+			agent.MessageEnd{Message: agent.WrapMessage(toolRes)},
+			agent.AgentEnd{},
+		)
+	}
+	if _, err := s.Prompt(ctx, Input{Text: "run tool"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WaitForIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 已配对 ToolCall + ToolResultMessage 允许调用 Continue 续跑。
+	continued := false
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		continued = true
+		msgs := req.ConvertToLlm(req.Messages)
+		if len(msgs) != 3 {
+			t.Errorf("expected 3 replayed messages (user, toolCall, toolResult), got %d", len(msgs))
+		} else if tr, ok := msgs[2].(*ai.ToolResultMessage); !ok || tr.ToolCallID != "t1" {
+			t.Errorf("expected last replayed message to be paired ToolResultMessage t1, got %T %+v", msgs[2], msgs[2])
+		}
+		return playEvents(ctx, req,
+			agent.AgentStart{},
+			agent.MessageEnd{Message: agent.WrapMessage(reply("done"))},
+			agent.AgentEnd{},
+		)
+	}
+	if d, err := s.Continue(ctx); err != nil || d != DispositionStarted {
+		t.Fatalf("Continue after paired tool result = (%v, %v), want (started, nil)", d, err)
+	}
+	if err := s.WaitForIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !continued {
+		t.Fatal("expected Continue to invoke runAgent")
+	}
+	if _, err := s.Continue(ctx); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("Continue after final stop = %v, want ErrInvalidState", err)
+	}
+}
+
 func TestOpenUnavailableModel(t *testing.T) {
 	ctx := t.Context()
 	opts, _ := sessionOptions(t)

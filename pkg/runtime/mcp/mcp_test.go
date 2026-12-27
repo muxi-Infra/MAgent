@@ -250,6 +250,11 @@ func TestManager_OptionalServerBackgroundConnect(t *testing.T) {
 	defer cancel()
 
 	var attempts atomic.Int32
+	allowReconnect := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseReconnect := func() {
+		releaseOnce.Do(func() { close(allowReconnect) })
+	}
 	readyCh := make(chan string, 2)
 
 	mgr, err := NewManager(ctx, map[string]ServerConfig{
@@ -258,8 +263,8 @@ func TestManager_OptionalServerBackgroundConnect(t *testing.T) {
 			Command:   "in-memory",
 			Optional:  true,
 			Reconnect: &ReconnectPolicy{
-				InitialDelay: 20 * time.Millisecond,
-				MaxDelay:     40 * time.Millisecond,
+				InitialDelay: 5 * time.Millisecond,
+				MaxDelay:     10 * time.Millisecond,
 			},
 		},
 	}, ManagerOptions{
@@ -267,6 +272,12 @@ func TestManager_OptionalServerBackgroundConnect(t *testing.T) {
 		transportFactory: func(_ string, _ ServerConfig) (sdkmcp.Transport, error) {
 			if attempts.Add(1) == 1 {
 				return nil, errors.New("temporary startup failure")
+			}
+			// 第 2 次建连在屏障上阻塞，确保主协程先完成 !ServerReady 断言再放行重连。
+			select {
+			case <-allowReconnect:
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 			s1, s2 := sdkmcp.NewInMemoryTransports()
 			srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "opt", Version: "v1"}, nil)
@@ -284,10 +295,13 @@ func TestManager_OptionalServerBackgroundConnect(t *testing.T) {
 		t.Fatalf("optional server should not fail NewManager: %v", err)
 	}
 	defer func() { _ = mgr.Close(context.Background()) }()
+	defer releaseReconnect()
 
 	if mgr.ServerReady("opt") {
-		t.Fatal("expected opt server not ready immediately")
+		t.Fatal("expected opt server not ready before reconnect is released")
 	}
+
+	releaseReconnect()
 
 	select {
 	case name := <-readyCh:
@@ -529,10 +543,12 @@ func TestStaticTools_LazyConnectProbeAndReadyReset(t *testing.T) {
 		t.Fatalf("ProbeAll failed: %+v", errs)
 	}
 
-	// 断线清理后 ready 置回 false
-	_ = mgr.servers["static"].closeSession()
+	// 关闭 Manager 清理会话后 ready 应置回 false
+	if err := mgr.Close(ctx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
 	if mgr.ServerReady("static") {
-		t.Fatal("expected ServerReady=false after closeSession")
+		t.Fatal("expected ServerReady=false after Close")
 	}
 }
 
@@ -696,13 +712,16 @@ func TestHTTPTransport_PostSSELimit_404PassThrough_LargeRequestNotTruncated(t *t
 }
 
 func TestStaticTools_ProbeFailTriggersReconnectAndConcurrentSafety(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "static-srv", Version: "v1"}, nil)
 	srv.AddTool(&sdkmcp.Tool{Name: "echo", Description: "echo", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "ok"}}}, nil
 	})
 
 	var allowConnect atomic.Bool
+	changedCh := make(chan string, 4)
 	mgr, err := NewManager(ctx, map[string]ServerConfig{
 		"static": {
 			Transport: TransportHTTP,
@@ -713,6 +732,9 @@ func TestStaticTools_ProbeFailTriggersReconnectAndConcurrentSafety(t *testing.T)
 			Reconnect: &ReconnectPolicy{InitialDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond},
 		},
 	}, ManagerOptions{
+		OnToolsChanged: func(name string) {
+			changedCh <- name
+		},
 		transportFactory: func(_ string, _ ServerConfig) (sdkmcp.Transport, error) {
 			if !allowConnect.Load() {
 				return nil, errors.New("server temporarily unreachable")
@@ -735,12 +757,52 @@ func TestStaticTools_ProbeFailTriggersReconnectAndConcurrentSafety(t *testing.T)
 	}
 	allowConnect.Store(true)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !mgr.ServerReady("static") && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case name := <-changedCh:
+		if name != "static" {
+			t.Fatalf("OnToolsChanged = %q, want static", name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for background reconnect notification")
 	}
 	if !mgr.ServerReady("static") {
 		t.Fatal("expected background reconnect triggered after probe failure to mark server ready")
+	}
+
+	// 并发执行 Probe、ServerReady 与工具调用，验证静态工具与连接管理在 -race 下的并发安全。
+	tools, ok := mgr.ServerTools("static")
+	if !ok || len(tools) != 1 {
+		t.Fatalf("ServerTools(static) = (%v, %v), want 1 tool", tools, ok)
+	}
+	const workers = 8
+	const iters = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters*2)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iters; j++ {
+				if err := mgr.Probe(ctx, "static"); err != nil {
+					errCh <- err
+					return
+				}
+				if !mgr.ServerReady("static") {
+					errCh <- errors.New("expected server ready during concurrent calls")
+					return
+				}
+				res, err := tools[0].Execute(ctx, agent.ToolCall{ID: "c", Name: "static__echo", Arguments: json.RawMessage(`{}`)}, nil)
+				if err != nil || res.IsError || len(res.Content) != 1 || res.Content[0].(ai.TextContent).Text != "ok" {
+					errCh <- errors.New("unexpected concurrent tool execute result")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent Probe/Execute failed: %v", err)
 	}
 }
 

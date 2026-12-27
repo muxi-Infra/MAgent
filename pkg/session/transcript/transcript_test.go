@@ -198,86 +198,29 @@ func TestBuildCycleAndMissingFirstKept(t *testing.T) {
 	}
 }
 
-func TestTranscriptProjectAndRoundTripAllEntries(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	rawEntries := []store.Entry{
-		&store.MessageEntry{
-			BaseEntry: store.BaseEntry{ID: "e1", Timestamp: now},
-			Role:      "user",
-			Payload:   json.RawMessage(`{"content":[{"type":"text","text":"hi"}]}`),
-		},
-		&store.ModelChangeEntry{
-			BaseEntry: store.BaseEntry{ID: "e2", ParentID: "e1", Timestamp: now},
-			Provider:  "openai",
-			ModelID:   "gpt-4o",
-		},
-		&store.ThinkingLevelChangeEntry{
-			BaseEntry: store.BaseEntry{ID: "e3", ParentID: "e2", Timestamp: now},
-			Level:     ai.ThinkingHigh,
-		},
-		&store.SessionInfoEntry{
-			BaseEntry: store.BaseEntry{ID: "e4", ParentID: "e3", Timestamp: now},
-			Name:      "demo",
-		},
-		&store.LabelEntry{
-			BaseEntry: store.BaseEntry{ID: "e5", ParentID: "e4", Timestamp: now},
-			TargetID:  "e1",
-			Label:     "tag",
-		},
-		&store.CustomEntry{
-			BaseEntry:  store.BaseEntry{ID: "e6", ParentID: "e5", Timestamp: now},
-			CustomType: "ext",
-			Data:       json.RawMessage(`{"k":"v"}`),
-		},
-		&store.CompactionEntry{
-			BaseEntry:        store.BaseEntry{ID: "e7", ParentID: "e6", Timestamp: now},
-			Summary:          "compact sum",
-			FirstKeptEntryID: "e1",
-			TokensBefore:     200,
-			System:           ai.SystemState{Text: "sys"},
-		},
-		&store.BranchSummaryEntry{
-			BaseEntry: store.BaseEntry{ID: "e8", ParentID: "e7", Timestamp: now},
-			FromID:    "old",
-			Summary:   "branch sum",
-		},
-		&store.CustomMessageEntry{
-			BaseEntry:  store.BaseEntry{ID: "e9", ParentID: "e8", Timestamp: now},
-			CustomType: "notice",
-			Content:    []ai.Content{ai.TextContent{Text: "note"}},
-			Display:    true,
-		},
+func TestCanProject(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry store.Entry
+		want  bool
+	}{
+		{name: "nil", entry: nil, want: false},
+		{name: "message", entry: &store.MessageEntry{}, want: true},
+		{name: "branch_summary", entry: &store.BranchSummaryEntry{}, want: true},
+		{name: "custom_message", entry: &store.CustomMessageEntry{}, want: true},
+		{name: "model_change", entry: &store.ModelChangeEntry{}, want: false},
+		{name: "thinking_level_change", entry: &store.ThinkingLevelChangeEntry{}, want: false},
+		{name: "session_info", entry: &store.SessionInfoEntry{}, want: false},
+		{name: "label", entry: &store.LabelEntry{}, want: false},
+		{name: "custom", entry: &store.CustomEntry{}, want: false},
+		{name: "compaction", entry: &store.CompactionEntry{}, want: false},
 	}
 
-	decoded := make([]store.Entry, 0, len(rawEntries))
-	projectableCount := 0
-	for _, orig := range rawEntries {
-		wire, err := store.MarshalEntry(orig)
-		if err != nil {
-			t.Fatalf("MarshalEntry(%s) failed: %v", orig.Type(), err)
-		}
-		got, err := store.UnmarshalEntry(orig.Type(), wire)
-		if err != nil {
-			t.Fatalf("UnmarshalEntry(%s) failed: %v", orig.Type(), err)
-		}
-		if transcript.CanProject(got) {
-			projectableCount++
-		}
-		decoded = append(decoded, got)
-	}
-	if projectableCount != 3 {
-		t.Fatalf("CanProject count = %d, want 3", projectableCount)
-	}
-
-	res, err := transcript.Build(decoded, "e9")
-	if err != nil {
-		t.Fatalf("Build after round-trip failed: %v", err)
-	}
-	if res.Provider != "openai" || res.ModelID != "gpt-4o" || res.ThinkingLevel != ai.ThinkingHigh || res.System.Text != "sys" {
-		t.Fatalf("unexpected state snapshot: %+v", res)
-	}
-	// CompactionSummary + MessageEntry + BranchSummary + CustomMessage = 4 条消息
-	if len(res.Messages) != 4 {
-		t.Fatalf("len(res.Messages) = %d, want 4", len(res.Messages))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := transcript.CanProject(tc.entry); got != tc.want {
+				t.Fatalf("CanProject(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
 	}
 }

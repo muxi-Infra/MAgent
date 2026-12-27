@@ -11,11 +11,12 @@ import (
 type ModelsErrorCode string
 
 const (
-	ModelsErrorSource     ModelsErrorCode = "model_source"
-	ModelsErrorValidation ModelsErrorCode = "model_validation"
-	ModelsErrorProvider   ModelsErrorCode = "provider"
-	ModelsErrorStream     ModelsErrorCode = "stream"
-	ModelsErrorAuth       ModelsErrorCode = "auth"
+	ModelsErrorSource          ModelsErrorCode = "model_source"
+	ModelsErrorValidation      ModelsErrorCode = "model_validation"
+	ModelsErrorProvider        ModelsErrorCode = "provider"
+	ModelsErrorStream          ModelsErrorCode = "stream"
+	ModelsErrorAuth            ModelsErrorCode = "auth"
+	ModelsErrorContextOverflow ModelsErrorCode = "context_overflow"
 )
 
 // ModelsError 是模型层向调用方返回的结构化错误，携带重试判定与根因。

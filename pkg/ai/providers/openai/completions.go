@@ -82,7 +82,7 @@ func streamCompletions(
 	}
 
 	if err := stream.Err(); err != nil {
-		emitter.Fail(ctx, err, usage)
+		emitter.FailWithDetail(ctx, err, openaiErrorDetail(err), usage)
 		return
 	}
 	if ctx.Err() != nil {

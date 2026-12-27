@@ -415,3 +415,95 @@ func TestCompactionEnd_PreservesUsageOnEmptySummaryError(t *testing.T) {
 		t.Fatalf("expected usage and model preserved on error, got %+v", gotEnd)
 	}
 }
+
+func TestCompact_EmptyHistoryAndSummarizerPanic(t *testing.T) {
+	t.Run("empty history returns ErrInvalidState", func(t *testing.T) {
+		ctx := t.Context()
+		opts, _ := sessionOptions(t)
+		s := openSession(t, opts)
+		if _, err := s.Compact(ctx, CompactOptions{}); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("Compact(empty) = %v, want ErrInvalidState", err)
+		}
+		if !s.extCtx.IsIdle() {
+			t.Fatal("expected session to return to idle after empty compact error")
+		}
+	})
+
+	t.Run("summarizer panic is recovered as error", func(t *testing.T) {
+		ctx := t.Context()
+		opts, _ := sessionOptions(t)
+		opts.Compaction = &CompactionPolicy{KeepRecentTokens: 1}
+		opts.Summarizer = summaryFunc(func(context.Context, compaction.SummaryInput) (compaction.Summary, error) {
+			panic("boom")
+		})
+		s := openSession(t, opts)
+		addTurn(t, s, "first", "ok")
+		leaf := s.State().LeafID
+
+		var gotEnd *CompactionEnd
+		s.Subscribe(func(_ context.Context, event Event) {
+			if e, ok := event.(CompactionEnd); ok {
+				cp := e
+				gotEnd = &cp
+			}
+		})
+
+		_, err := s.Compact(ctx, CompactOptions{})
+		if err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("Compact panic error = %v, want panicked error", err)
+		}
+		if s.State().LeafID != leaf || !s.extCtx.IsIdle() {
+			t.Fatalf("session state corrupted after summarizer panic: leaf=%q idle=%v", s.State().LeafID, s.extCtx.IsIdle())
+		}
+		if gotEnd == nil || !strings.Contains(gotEnd.Error, "panicked") {
+			t.Fatalf("expected CompactionEnd with panicked error, got %+v", gotEnd)
+		}
+	})
+}
+
+func TestRewindBeforeFirstCommittedAssistantResetsCommitted(t *testing.T) {
+	ctx := t.Context()
+	opts, _ := sessionOptions(t)
+	opts.Models = ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{catalog{}}})
+	s := openSession(t, opts)
+
+	// 提交首轮完整对话后，配置变更会立即落盘持久化。
+	addTurn(t, s, "u1", "a1")
+	entries, err := s.ActivePath(ctx)
+	if err != nil || len(entries.Items) != 2 {
+		t.Fatalf("ActivePath = %+v, %v", entries, err)
+	}
+	userEntryID := entries.Items[0].Base().ID
+
+	newModel := catalog{}.ChatModels()[0]
+	if err := s.SetModel(ctx, newModel); err != nil {
+		t.Fatal(err)
+	}
+	beforeRewind, err := opts.Store.Entries(ctx, "")
+	if err != nil || len(beforeRewind) != 3 {
+		t.Fatalf("expected 3 entries before rewind, got %d (%v)", len(beforeRewind), err)
+	}
+
+	// 回退到首条已提交 assistant 之前的用户消息节点，应重置 committed=false。
+	if err := s.Rewind(ctx, userEntryID, RewindOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if state := s.State(); state.LeafID != userEntryID || state.Model.ID != "test" || state.ThinkingLevel != ai.ThinkingOff {
+		t.Fatalf("unexpected state after rewind: %+v", state)
+	}
+
+	// committed=false 时切换模型与思考等级只更新内存状态，不应提前落盘持久化。
+	if err := s.SetModel(ctx, newModel); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetThinkingLevel(ctx, ai.ThinkingHigh); err != nil {
+		t.Fatal(err)
+	}
+	if state := s.State(); state.Model.ID != "new" || state.ThinkingLevel != ai.ThinkingHigh || state.LeafID != userEntryID {
+		t.Fatalf("unexpected in-memory config after rewind: %+v", state)
+	}
+	afterConfig, err := opts.Store.Entries(ctx, "")
+	if err != nil || len(afterConfig) != len(beforeRewind) {
+		t.Fatalf("expected no persisted config entries while uncommitted, before=%d after=%d err=%v", len(beforeRewind), len(afterConfig), err)
+	}
+}

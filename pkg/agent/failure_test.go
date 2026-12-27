@@ -29,50 +29,42 @@ func TestStreamTerminals(t *testing.T) {
 		{"done error", ai.StreamDoneEvent{Message: assistant(ai.StopReasonError, calls()...)}, RunErrorModel, ai.StopReasonError, nil, ""},
 		{"done aborted", ai.StreamDoneEvent{Message: assistant(ai.StopReasonAborted, calls()...)}, RunErrorAborted, ai.StopReasonAborted, ErrAborted, ""},
 	} {
-		for _, hookPanic := range []bool{false, true} {
-			t.Run(fmt.Sprint(tc.name, "/", hookPanic), func(t *testing.T) {
-				req := requestFor(t)
-				var stream *ai.AssistantMessageEventStream
-				req.StreamFn = func(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
-					events := []ai.AssistantMessageEvent{ai.TextDeltaEvent{Index: 4, Delta: "snapshot"}}
-					if tc.end != nil {
-						events = append(events, tc.end)
-					}
-					stream = eventStream(events...)
-					return stream
+		t.Run(tc.name, func(t *testing.T) {
+			req := requestFor(t)
+			var stream *ai.AssistantMessageEventStream
+			req.StreamFn = func(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
+				events := []ai.AssistantMessageEvent{ai.TextDeltaEvent{Index: 4, Delta: "snapshot"}}
+				if tc.end != nil {
+					events = append(events, tc.end)
 				}
-				finish := 0
-				req.FinishTurn = func(_ context.Context, s TurnSnapshot) (TurnDecision, error) {
-					finish++
-					equal(t, s.Message.StopReason, tc.reason)
-					equal(t, s.ToolResults, []ToolResult(nil))
-					if hookPanic {
-						panic("ignored")
-					}
-					return TurnDecision{Action: TurnActionContinue}, errors.New("ignored")
-				}
-				req.PollFollowUp = func() []AgentMessage { t.Fatal("polled after error"); return nil }
-				r, events, err := recordedRun(t, t.Context(), req)
-				requireKind(t, err, tc.kind)
-				equal(t, finish, 0)
-				equal(t, r.Aborted, false)
-				if tc.cause != nil && !errors.Is(err, tc.cause) {
-					t.Fatal(err)
-				}
-				if tc.text != "" {
-					equal(t, r.FinalAssistant.Content[0], ai.Content(ai.TextContent{Text: tc.text}))
-					equal(t, r.FinalAssistant.ErrorMessage, tc.cause.Error())
-				}
-				if slices.Contains(eventTypes(events), EventToolExecutionStart) {
-					t.Fatal(events)
-				}
-				select {
-				case <-stream.Closed():
-				default:
-					t.Fatal("stream left open")
-				}
-			})
-		}
+				stream = eventStream(events...)
+				return stream
+			}
+			req.FinishTurn = func(context.Context, TurnSnapshot) (TurnDecision, error) {
+				t.Fatal("FinishTurn called after stream error")
+				return TurnDecision{}, nil
+			}
+			req.PollFollowUp = func() []AgentMessage { t.Fatal("polled after error"); return nil }
+			r, events, err := recordedRun(t, t.Context(), req)
+			requireKind(t, err, tc.kind)
+			equal(t, r.Aborted, false)
+			equal(t, r.FinalAssistant.StopReason, tc.reason)
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatal(err)
+			}
+			if tc.text != "" {
+				equal(t, r.FinalAssistant.Content[0], ai.Content(ai.TextContent{Text: tc.text}))
+				equal(t, r.FinalAssistant.ErrorMessage, tc.cause.Error())
+			}
+			if slices.Contains(eventTypes(events), EventToolExecutionStart) {
+				t.Fatal(events)
+			}
+			select {
+			case <-stream.Closed():
+			default:
+				t.Fatal("stream left open")
+			}
+		})
 	}
 }
 

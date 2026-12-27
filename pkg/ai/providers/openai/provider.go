@@ -2,6 +2,8 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -140,4 +142,68 @@ func reasoningEffort(level ai.ThinkingLevel) (shared.ReasoningEffort, bool) {
 	default:
 		return "", false
 	}
+}
+
+// openaiErrorDetail 从 OpenAI SDK API 错误或 SSE 流内错误帧提取状态码、错误码、类型与消息，供共享溢出判定使用。
+func openaiErrorDetail(err error) streamutil.ErrorDetail {
+	var apiErr *sdk.Error
+	if errors.As(err, &apiErr) && apiErr != nil {
+		msg := apiErr.Message
+		if msg == "" {
+			msg = apiErr.RawJSON()
+		}
+		if msg == "" {
+			msg = apiErr.Error()
+		}
+		return streamutil.ErrorDetail{
+			StatusCode:   apiErr.StatusCode,
+			ProviderCode: apiErr.Code,
+			ErrorType:    apiErr.Type,
+			Message:      msg,
+		}
+	}
+	if err == nil {
+		return streamutil.ErrorDetail{}
+	}
+	// openai-go 在 HTTP 200 SSE 流内遇到 {"error":{...}} 时返回
+	// "received error while streaming: <json>" 普通错误，此处兜底提取结构化字段。
+	rawMsg := err.Error()
+	idx := strings.IndexByte(rawMsg, '{')
+	if idx < 0 {
+		return streamutil.ErrorDetail{Message: rawMsg}
+	}
+	rawJSON := rawMsg[idx:]
+	var payload struct {
+		Code    string `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Error   *struct {
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(rawJSON), &payload) != nil {
+		return streamutil.ErrorDetail{Message: rawMsg}
+	}
+	detail := streamutil.ErrorDetail{
+		ProviderCode: payload.Code,
+		ErrorType:    payload.Type,
+		Message:      payload.Message,
+	}
+	if payload.Error != nil {
+		if detail.ProviderCode == "" {
+			detail.ProviderCode = payload.Error.Code
+		}
+		if detail.ErrorType == "" {
+			detail.ErrorType = payload.Error.Type
+		}
+		if detail.Message == "" {
+			detail.Message = payload.Error.Message
+		}
+	}
+	if detail.Message == "" {
+		detail.Message = rawMsg
+	}
+	return detail
 }

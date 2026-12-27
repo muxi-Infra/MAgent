@@ -310,6 +310,12 @@ func (e *Emitter) StatusTracker() *StatusTracker {
 
 // Fail 关闭已产出块并按契约发送 StreamErrorEvent，同时将错误归一化为 *ai.ModelsError。
 func (e *Emitter) Fail(ctx context.Context, err error, usage ai.Usage) {
+	e.FailWithDetail(ctx, err, ErrorDetail{}, usage)
+}
+
+// FailWithDetail 关闭已产出块并结合 Provider 结构化错误元数据发送 StreamErrorEvent，
+// 统一写入单条 Diagnostic（溢出时设置 Overflow=true）。
+func (e *Emitter) FailWithDetail(ctx context.Context, err error, detail ErrorDetail, usage ai.Usage) {
 	if e.stopped {
 		return
 	}
@@ -320,12 +326,16 @@ func (e *Emitter) Fail(ctx context.Context, err error, usage ai.Usage) {
 	} else {
 		e.partial.StopReason = ai.StopReasonError
 	}
-	wrapped := WrapError(ctx, err, e.statusTracker.Code())
+	if detail.StatusCode == 0 {
+		detail.StatusCode = e.statusTracker.Code()
+	}
+	wrapped := WrapErrorWithDetail(ctx, err, detail)
 	if wrapped != nil {
 		e.partial.ErrorMessage = wrapped.Error()
 		e.partial.Diagnostics = append(e.partial.Diagnostics, ai.Diagnostic{
-			Code:    string(wrapped.Code),
-			Message: wrapped.Error(),
+			Code:     string(wrapped.Code),
+			Message:  wrapped.Error(),
+			Overflow: wrapped.Code == ai.ModelsErrorContextOverflow,
 		})
 	}
 	if e.model != nil {

@@ -3,11 +3,14 @@ package anthropic_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/anthropic"
@@ -170,5 +173,137 @@ func TestAnthropicMidStreamErrorPreservesPartialAndCost(t *testing.T) {
 	}
 	if partial.Usage.Cost.Input <= 0 {
 		t.Fatalf("expected computed cost on mid-stream error, got cost=%+v usage=%+v err=%v", partial.Usage.Cost, partial.Usage, err)
+	}
+}
+
+func TestAnthropicContextOverflowAndNonOverflowErrors(t *testing.T) {
+	longPad := strings.Repeat("x", 1500)
+	cases := []struct {
+		name         string
+		status       int
+		contentType  string
+		body         string
+		wantCode     ai.ModelsErrorCode
+		wantOverflow bool
+		wantRetry    bool
+		wantOnResp   bool
+	}{
+		{
+			name:        "400 prompt is too long",
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 205000 tokens > 200000 maximum"}}`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false, wantOnResp: true,
+		},
+		{
+			name:        "413 request_too_large with huge json body",
+			status:      http.StatusRequestEntityTooLarge,
+			contentType: "application/json",
+			body:        `{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size: ` + longPad + `"}}`,
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false, wantOnResp: true,
+		},
+		{
+			name:        "200 SSE event error prompt too long",
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "event: error\ndata: " + `{"type":"error","error":{"type":"invalid_request_error","message":"input length and max_tokens exceed context limit: 198000 + 8192 > 200000"}}` + "\n\n",
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false, wantOnResp: false,
+		},
+		{
+			name:        "200 SSE event error request_too_large with terse message",
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "event: error\ndata: " + `{"type":"error","error":{"type":"request_too_large","message":"Request rejected"}}` + "\n\n",
+			wantCode:    ai.ModelsErrorContextOverflow, wantOverflow: true, wantRetry: false, wantOnResp: false,
+		},
+		{
+			name:        "200 SSE event error rate_limit_error with too many tokens message must not overflow",
+			status:      http.StatusOK,
+			contentType: "text/event-stream",
+			body:        "event: error\ndata: " + `{"type":"error","error":{"type":"rate_limit_error","message":"Too many tokens in current minute window"}}` + "\n\n",
+			wantCode:    ai.ModelsErrorProvider, wantOverflow: false, wantRetry: false, wantOnResp: false,
+		},
+		{
+			name:        "400 ordinary invalid_request_error must not overflow",
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 999999 > 8192, which is the maximum allowed number of output tokens"}}`,
+			wantCode:    ai.ModelsErrorValidation, wantOverflow: false, wantRetry: false, wantOnResp: true,
+		},
+		{
+			name:        "401 auth error must not overflow",
+			status:      http.StatusUnauthorized,
+			contentType: "application/json",
+			body:        `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`,
+			wantCode:    ai.ModelsErrorAuth, wantOverflow: false, wantRetry: false, wantOnResp: true,
+		},
+		{
+			name:        "429 rate limit must not overflow",
+			status:      http.StatusTooManyRequests,
+			contentType: "application/json",
+			body:        `{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}`,
+			wantCode:    ai.ModelsErrorProvider, wantOverflow: false, wantRetry: true, wantOnResp: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     http.Header{"Content-Type": []string{tc.contentType}},
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    r,
+					}, nil
+				}),
+			}
+			p := anthropic.New(anthropic.WithHTTPClient(client))
+			model := &ai.Model{BaseModel: ai.BaseModel{ID: "claude-sonnet-4-20250514", Provider: "anthropic", API: ai.APIAnthropicMessages}}
+			zero := 0
+			var mu sync.Mutex
+			var gotResp json.RawMessage
+			partial, err := p.Stream(
+				model,
+				ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+				ai.StreamOptions{
+					Ctx:                 context.Background(),
+					APIKey:              "sk-ant-test",
+					MaxTransportRetries: &zero,
+					OnResponse: func(raw json.RawMessage) {
+						mu.Lock()
+						gotResp = raw
+						mu.Unlock()
+					},
+				},
+			).Result()
+
+			var me *ai.ModelsError
+			if !errors.As(err, &me) {
+				t.Fatalf("expected *ai.ModelsError, got %T (%v)", err, err)
+			}
+			if me.Code != tc.wantCode || me.Retryable != tc.wantRetry {
+				t.Fatalf("ModelsError = {Code:%q Retryable:%v}, want {Code:%q Retryable:%v}", me.Code, me.Retryable, tc.wantCode, tc.wantRetry)
+			}
+			if partial == nil || len(partial.Diagnostics) != 1 {
+				t.Fatalf("expected 1 diagnostic, got partial=%+v", partial)
+			}
+			diag := partial.Diagnostics[0]
+			if diag.Overflow != tc.wantOverflow || diag.Code != string(tc.wantCode) {
+				t.Fatalf("Diagnostic = %+v, want Overflow=%v Code=%q", diag, tc.wantOverflow, tc.wantCode)
+			}
+			if utf8.RuneCountInString(diag.Message) > 1024 || utf8.RuneCountInString(partial.ErrorMessage) > 1024 {
+				t.Fatalf("expected truncated messages <= 1024 runes, got diag=%d errMsg=%d", utf8.RuneCountInString(diag.Message), utf8.RuneCountInString(partial.ErrorMessage))
+			}
+			mu.Lock()
+			respCopy := gotResp
+			mu.Unlock()
+			if tc.wantOnResp && len(respCopy) == 0 {
+				t.Fatalf("expected OnResponse to capture full JSON response")
+			}
+			if strings.Contains(tc.name, "huge json body") && !strings.Contains(string(respCopy), longPad) {
+				t.Fatalf("expected OnResponse to preserve untruncated body, got len=%d", len(respCopy))
+			}
+		})
 	}
 }

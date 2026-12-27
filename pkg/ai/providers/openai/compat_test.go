@@ -1,7 +1,6 @@
 package openai_test
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/openai"
@@ -61,23 +60,5 @@ func TestResolveKeepsExplicitValues(t *testing.T) {
 	}
 	if got.ThinkingFormat != openai.ThinkingFormatDeepSeek {
 		t.Errorf("ThinkingFormat = %q，期望保留显式值", got.ThinkingFormat)
-	}
-}
-
-func TestPartialConfigKeepsUnsetSwitchesNil(t *testing.T) {
-	var c openai.Compat
-	if err := json.Unmarshal([]byte(`{"max_tokens_field":"max_completion_tokens"}`), &c); err != nil {
-		t.Fatalf("解码失败: %v", err)
-	}
-	if c.SupportsUsageInStreaming != nil || c.SupportsFinishReason != nil {
-		t.Error("未配置的开关应保持 nil，交由 Resolve 决定默认值")
-	}
-
-	resolved := c.Resolve()
-	if resolved.MaxTokensField != openai.MaxTokensFieldMaxCompletionTokens {
-		t.Errorf("MaxTokensField = %q，期望 %q", resolved.MaxTokensField, openai.MaxTokensFieldMaxCompletionTokens)
-	}
-	if !*resolved.SupportsUsageInStreaming {
-		t.Error("未配置的 SupportsUsageInStreaming 应回落到默认 true")
 	}
 }

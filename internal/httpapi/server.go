@@ -176,6 +176,7 @@ var domainErrorTable = []mappedError{
 	{target: service.ErrMCPUnavailable, status: http.StatusServiceUnavailable, code: "mcp_unavailable"},
 	{target: service.ErrServiceDraining, status: http.StatusServiceUnavailable, code: "service_unavailable"},
 	{target: storage.ErrNotFound, status: http.StatusNotFound, code: "not_found"},
+	{target: storage.ErrForbidden, status: http.StatusForbidden, code: "forbidden"},
 	{target: storage.ErrAlreadyExists, status: http.StatusConflict, code: "conflict"},
 	{target: storage.ErrInvalidInput, status: http.StatusBadRequest, code: "invalid_argument"},
 }

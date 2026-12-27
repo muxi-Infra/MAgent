@@ -5,7 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
-	"strings"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/muxi-Infra/MAgent/pkg/agent"
@@ -38,38 +39,184 @@ func TestTransformChain(t *testing.T) {
 	}
 }
 
-func TestExtensionErrorLogs(t *testing.T) {
-	var logs strings.Builder
-	previous := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+type capturedLog struct {
+	level   slog.Level
+	message string
+	attrs   map[string]any
+}
+
+type recordHandler struct {
+	mu      *sync.Mutex
+	records *[]capturedLog
+	attrs   []slog.Attr
+	groups  []string
+}
+
+func newRecordHandler() *recordHandler {
+	return &recordHandler{
+		mu:      &sync.Mutex{},
+		records: &[]capturedLog{},
+	}
+}
+
+func (h *recordHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *recordHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	prefix := ""
+	for _, g := range h.groups {
+		prefix += g + "."
+	}
+	for _, a := range h.attrs {
+		attrs[prefix+a.Key] = a.Value.Any()
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[prefix+a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	*h.records = append(*h.records, capturedLog{
+		level:   r.Level,
+		message: r.Message,
+		attrs:   attrs,
+	})
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *recordHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &recordHandler{
+		mu:      h.mu,
+		records: h.records,
+		attrs:   append(slices.Clone(h.attrs), attrs...),
+		groups:  slices.Clone(h.groups),
+	}
+}
+
+func (h *recordHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	return &recordHandler{
+		mu:      h.mu,
+		records: h.records,
+		attrs:   slices.Clone(h.attrs),
+		groups:  append(slices.Clone(h.groups), name),
+	}
+}
+
+func (h *recordHandler) Records() []capturedLog {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(*h.records)
+}
+
+func TestToolCallErrorBlocksWithoutLeakingReason(t *testing.T) {
 	var r Registry
-	r.OnInput(func(context.Context, ExtensionContext, InputEvent) (InputEvent, error) {
-		return InputEvent{}, errors.New("input unavailable")
-	})
-	r.OnAgentStart(func(context.Context, ExtensionContext, StartEvent) error {
-		return errors.New("startup unavailable")
-	})
-	failure := errors.New("policy unavailable")
+	failure := errors.New("policy backend internal secret")
+	secondToolCalled := false
+
 	r.OnToolCall(func(context.Context, ExtensionContext, ToolCallEvent) (ToolCallDecision, error) {
 		return ToolCallDecision{Reason: failure.Error()}, failure
 	})
+	r.OnToolCall(func(context.Context, ExtensionContext, ToolCallEvent) (ToolCallDecision, error) {
+		secondToolCalled = true
+		return ToolCallDecision{}, nil
+	})
+
+	// OnInput / OnAgentStart 的错误或 panic 应被隔离，不阻断后续处理器执行。
+	r.OnInput(func(context.Context, ExtensionContext, InputEvent) (InputEvent, error) {
+		return InputEvent{Text: "corrupted"}, errors.New("input unavailable")
+	})
+	r.OnInput(func(_ context.Context, _ ExtensionContext, ev InputEvent) (InputEvent, error) {
+		ev.Text += ":ok"
+		return ev, nil
+	})
+
+	startCalledAfterError := false
+	r.OnAgentStart(func(context.Context, ExtensionContext, StartEvent) error {
+		return errors.New("startup unavailable")
+	})
+	r.OnAgentStart(func(context.Context, ExtensionContext, StartEvent) error {
+		panic("startup panic")
+	})
+	r.OnAgentStart(func(context.Context, ExtensionContext, StartEvent) error {
+		startCalledAfterError = true
+		return nil
+	})
+
+	ctx, ec := t.Context(), stubContext{}
+	decision, err := r.ToolCall(ctx, ec, ToolCallEvent{ToolName: "bash"})
+	if !decision.Block || decision.Reason != "" || !errors.Is(err, failure) {
+		t.Fatalf("OnToolCall 错误应拦截且不泄露原因: decision=%+v err=%v", decision, err)
+	}
+	if secondToolCalled {
+		t.Fatal("首个 OnToolCall 报错后不应继续执行后续处理器")
+	}
+
+	gotInput := r.Input(ctx, ec, InputEvent{Text: "hello"})
+	if gotInput.Text != "hello:ok" {
+		t.Fatalf("OnInput 错误隔离失败: got %q, want %q", gotInput.Text, "hello:ok")
+	}
+
+	r.AgentStart(ctx, ec, StartEvent{Prompt: true})
+	if !startCalledAfterError {
+		t.Fatal("OnAgentStart 错误或 panic 不应阻断后续处理器")
+	}
+}
+
+func TestExtensionErrorLogs(t *testing.T) {
+	handler := newRecordHandler()
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(handler))
+
+	inputErr := errors.New("input unavailable")
+	startErr := errors.New("startup unavailable")
+	toolErr := errors.New("policy unavailable")
+
+	var r Registry
+	r.OnInput(func(context.Context, ExtensionContext, InputEvent) (InputEvent, error) {
+		return InputEvent{}, inputErr
+	})
+	r.OnAgentStart(func(context.Context, ExtensionContext, StartEvent) error {
+		return startErr
+	})
+	r.OnToolCall(func(context.Context, ExtensionContext, ToolCallEvent) (ToolCallDecision, error) {
+		return ToolCallDecision{Reason: toolErr.Error()}, toolErr
+	})
+
 	ctx, ec := t.Context(), stubContext{}
 	r.Input(ctx, ec, InputEvent{})
 	r.AgentStart(ctx, ec, StartEvent{})
-	decision, err := r.ToolCall(ctx, ec, ToolCallEvent{})
-	if !decision.Block || decision.Reason != "" || !errors.Is(err, failure) {
-		t.Fatalf("拦截错误应与拒绝理由分离: %+v, %v", decision, err)
+	_, _ = r.ToolCall(ctx, ec, ToolCallEvent{})
+
+	records := handler.Records()
+	want := []struct {
+		hook string
+		err  error
+	}{
+		{hook: "OnInput", err: inputErr},
+		{hook: "OnAgentStart", err: startErr},
+		{hook: "OnToolCall", err: toolErr},
 	}
-	if strings.Count(logs.String(), "handler=0") != 3 {
-		t.Fatalf("每条扩展错误日志都应标明处理器索引: %s", logs.String())
+	if len(records) != len(want) {
+		t.Fatalf("捕获错误日志条数 = %d, want %d: %+v", len(records), len(want), records)
 	}
-	for _, field := range []string{
-		"hook=OnInput", "hook=OnAgentStart", "hook=OnToolCall",
-		"input unavailable", "startup unavailable", "policy unavailable",
-	} {
-		if !strings.Contains(logs.String(), field) {
-			t.Errorf("扩展错误日志缺少 %q: %s", field, logs.String())
+	for i, w := range want {
+		rec := records[i]
+		if rec.level != slog.LevelError {
+			t.Errorf("record[%d] level = %v, want ERROR", i, rec.level)
+		}
+		if gotHook, _ := rec.attrs["hook"].(string); gotHook != w.hook {
+			t.Errorf("record[%d] hook = %v, want %q", i, rec.attrs["hook"], w.hook)
+		}
+		if gotIdx, ok := rec.attrs["handler"].(int64); !ok || gotIdx != 0 {
+			t.Errorf("record[%d] handler = %#v, want int64(0)", i, rec.attrs["handler"])
+		}
+		gotErr, ok := rec.attrs["error"].(error)
+		if !ok || !errors.Is(gotErr, w.err) {
+			t.Errorf("record[%d] error = %#v, want %v", i, rec.attrs["error"], w.err)
 		}
 	}
 }

@@ -40,6 +40,11 @@ func TestPackageDependencyBoundaries(t *testing.T) {
 
 	rules := []dependencyRule{
 		{
+			// SDK 不依赖中台业务包或命令入口。
+			sourcePrefix:    modulePrefix,
+			forbiddenPrefix: []string{internalPrefix, cmdPrefix},
+		},
+		{
 			// pkg/schema 是共用基础包，不允许依赖任何其他兄弟包。
 			sourcePrefix: modulePrefix + "schema",
 			forbiddenPrefix: []string{
@@ -98,12 +103,7 @@ func TestInternalDependencyBoundaries(t *testing.T) {
 		{
 			sourcePrefix: internalPrefix + "config",
 			forbiddenPrefix: []string{
-				internalPrefix + "storage",
-				internalPrefix + "auth",
-				internalPrefix + "sandbox",
-				internalPrefix + "registry",
-				internalPrefix + "service",
-				internalPrefix + "httpapi",
+				internalPrefix,
 				modulePrefix,
 				cmdPrefix,
 			},

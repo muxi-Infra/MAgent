@@ -2,18 +2,60 @@ server:
   addr: ":8080"
   shutdownTimeout: 30s
   adminToken: "${MAGENT_ADMIN_TOKEN}"
+  timezone: Asia/Shanghai
+  # 32 字节随机密钥，使用标准 Base64 或 64 位十六进制编码。
+  masterKey: "${MAGENT_MASTER_KEY}"
+  activeKeyVersion: v1
+  # 轮换时改为 v2 并配置完整密钥表，旧数据迁移完成前保留 v1。
+  # masterKeys:
+  #   v1: "${MAGENT_MASTER_KEY}"
+  #   v2: "${MAGENT_MASTER_KEY_V2}"
 
 mysql:
-  dsn: "${MAGENT_MYSQL_DSN}" # MySQL 连接串（Phase 1 平台表与底层会话持久化共用）
+  # SDK 与平台表共用连接池。请设置 parseTime=true&loc=UTC，可选 clientFoundRows=true 减少重复写入后的查询。
+  dsn: "${MAGENT_MYSQL_DSN}"
 
 nacos:
-  serverAddr: "" # 可选：Nacos 服务地址（如 nacos.internal:8848）
+  serverAddr: "${NACOS_SERVER_ADDR}"
+  namespace: "${NACOS_NAMESPACE}"
+  username: "${NACOS_USERNAME}"
+  password: "${NACOS_PASSWORD}"
+  accessKey: "${NACOS_ACCESS_KEY}"
+  secretKey: "${NACOS_SECRET_KEY}"
+  cacheDir: "./data/nacos"
+  skillTTL: 5m
+
+oss:
+  endpoint: "${OSS_ENDPOINT}"
+  bucket: "${OSS_BUCKET}"
+  accessKeyId: "${OSS_ACCESS_KEY_ID}"
+  accessKeySecret: "${OSS_ACCESS_KEY_SECRET}"
+  prefix: "offload"
+
+shellBerth:
+  baseUrl: "${SHELLBERTH_BASE_URL}"
+  adminKey: "${SHELLBERTH_ADMIN_KEY}"
+  timeout: 30s
+  idleAccountDays: 30
+
+ssrf:
+  allowedDomains: [api.openai.com, api.deepseek.com]
+  allowedCidrs: []
+  blockedCidrs: [127.0.0.0/8, 169.254.0.0/16, "::1/128", "fe80::/10"]
 
 limits:
+  # 推荐示例值。maxTurns 和 maxToolCalls 分别设为 0 时不设对应的全局硬上限。
   maxTurns: 24
   maxToolCalls: 48
-  approvalTimeout: 300s
+  approvalTimeout: 120s
   sseHeartbeatInterval: 15s
+  mcpToolTimeout: 30s
+  maxMcpToolTimeout: 60s
+  maxMcpResponseBytes: 5242880
+  runEventBufferSize: 256
+  defaultUserConcurrentRuns: 3
+  userSandboxConcurrentRuns: 1
 
+modelsFile: configs/models.yaml
 defaultProvider: openai
 defaultModel: gpt-4o-mini

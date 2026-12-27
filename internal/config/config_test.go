@@ -1,10 +1,18 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v4"
 )
 
 func TestDefaultAndValidate(t *testing.T) {
@@ -59,5 +67,396 @@ func TestLoadExpandsEnvAfterYAMLParseAndValidates(t *testing.T) {
 	}
 	if cfg.Server.MasterKey != "k:special#value\nline2" {
 		t.Fatalf("MasterKey 未按值展开: %q", cfg.Server.MasterKey)
+	}
+}
+
+func configFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestServerDefaultsAndExample(t *testing.T) {
+	const path = "../../configs/server.example.yaml"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	decoder.KnownFields(true)
+	var example Config
+	if err := decoder.Decode(&example); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MAGENT_MASTER_KEY", "example-secret")
+	for _, key := range []string{"OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET", "NACOS_USERNAME", "NACOS_PASSWORD",
+		"NACOS_ACCESS_KEY", "NACOS_SECRET_KEY", "SHELLBERTH_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.MasterKey != "example-secret" || cfg.DefaultProvider != "openai" || cfg.DefaultModel != "gpt-4o-mini" ||
+		cfg.Limits.MaxTurns != 24 || cfg.Limits.MaxToolCalls != 48 {
+		t.Fatal("missing example settings")
+	}
+	for _, c := range []Config{Default(), cfg} {
+		if c.Server.Timezone != "Asia/Shanghai" || c.Server.ActiveKeyVersion != "v1" ||
+			c.Nacos.SkillTTL != 5*time.Minute || c.ShellBerth.Timeout != 30*time.Second || c.ShellBerth.IdleAccountDays != 30 ||
+			c.Limits.MCPToolTimeout != 30*time.Second || c.Limits.MaxMCPToolTimeout != time.Minute ||
+			c.Limits.MaxMCPResponseBytes != 5<<20 || c.Limits.ApprovalTimeout != 2*time.Minute ||
+			c.Limits.SSEHeartbeatInterval != 15*time.Second || c.Limits.RunEventBufferSize != 256 ||
+			c.Limits.DefaultUserConcurrentRuns != 3 || c.Limits.UserSandboxConcurrentRuns != 1 ||
+			c.ModelsFile != "configs/models.yaml" {
+			t.Fatal("unexpected platform defaults")
+		}
+	}
+	catalog, err := LoadModelCatalog("../../configs/models.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ provider, id, url, other string }{
+		{cfg.DefaultProvider, cfg.DefaultModel, "https://api.openai.com/v1", "deepseek"},
+		{"deepseek", "deepseek-chat", "https://api.deepseek.com/v1", "openai"},
+		{"deepseek", "deepseek-reasoner", "https://api.deepseek.com/v1", "openai"},
+	} {
+		model, ok := catalog.Find(tc.provider, tc.id)
+		if !ok || model.API != "openai-completions" || model.BaseURL != tc.url {
+			t.Errorf("incorrect model endpoint for %s/%s", tc.provider, tc.id)
+		}
+		if _, ok := catalog.Find(tc.other, tc.id); ok {
+			t.Errorf("cross-provider lookup for %s/%s", tc.other, tc.id)
+		}
+	}
+}
+
+func TestLoadStrictYAML(t *testing.T) {
+	for _, raw := range []string{"", "# defaults\n", "limits: {maxTurns: 0, maxToolCalls: 0}\n...\n"} {
+		cfg, err := Load(configFile(t, raw))
+		if err != nil || !reflect.DeepEqual(cfg, Default()) {
+			t.Fatalf("server defaults not preserved: %v", err)
+		}
+	}
+	for _, raw := range []string{
+		"unknown: secret", "server: {unknown: secret}", "limits: {maxTurns: secret}", "server: [secret",
+		"server: {adminToken: secret}\n---\n{}", "{}\n---", "{}\n---\n[secret",
+	} {
+		if _, err := Load(configFile(t, raw)); err == nil || err.Error() != "config: invalid server YAML" {
+			t.Errorf("expected sanitized server YAML error, got %v", err)
+		}
+	}
+}
+
+func TestOptionalDependenciesAndLimits(t *testing.T) {
+	for _, raw := range []string{
+		"limits: {maxTurns: -1}", "limits: {maxToolCalls: -1}", "modelsFile: ''", "modelsFile: '  '",
+		"oss: {accessKeyId: sensitive-value}", "oss: {accessKeySecret: sensitive-value}",
+		"nacos: {username: sensitive-value}", "nacos: {password: sensitive-value}",
+		"nacos: {accessKey: sensitive-value}", "nacos: {secretKey: sensitive-value}", "nacos: {username: '  ', password: sensitive-value}",
+	} {
+		if _, err := Load(configFile(t, raw)); err == nil || strings.Contains(err.Error(), "sensitive-value") {
+			t.Errorf("unexpected validation result for %q: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"ftp://example.com", "https:///path", "https://:443", "http://user:secret@host",
+		"https://host/\nsecret", " https://host", "https://host/\u0080", "https://host/%xxsecret"} {
+		t.Setenv("TEST_SHELL_URL", raw)
+		_, err := Load(configFile(t, "shellBerth: {baseUrl: \"$TEST_SHELL_URL\"}"))
+		if err == nil || err.Error() != "config: invalid shellBerth.baseUrl" {
+			t.Errorf("expected sanitized endpoint error, got %v", err)
+		}
+	}
+	for _, raw := range []string{"https://shell.example.com/v1", "http://localhost:8080"} {
+		if _, err := Load(configFile(t, "shellBerth: {baseUrl: "+raw+"}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestValidatePlatformLimits(t *testing.T) {
+	cases := map[string]func(*Config){
+		"local":        func(c *Config) { c.Server.Timezone = "Local" },
+		"tool cap":     func(c *Config) { c.Limits.MaxMCPToolTimeout = time.Minute + 1 },
+		"response cap": func(c *Config) { c.Limits.MaxMCPResponseBytes = 5<<20 + 1 },
+		"timeout":      func(c *Config) { c.ShellBerth.Timeout = 0 },
+		"idle":         func(c *Config) { c.ShellBerth.IdleAccountDays = -1 },
+		"ttl":          func(c *Config) { c.Nacos.SkillTTL = 0 },
+		"allowed":      func(c *Config) { c.SSRF.AllowedCIDRs = []string{"10.0.0.0/8", "bad"} },
+		"blocked":      func(c *Config) { c.SSRF.BlockedCIDRs = []string{"::/129"} },
+		"active":       func(c *Config) { c.Server.ActiveKeyVersion = "v2" },
+		"empty":        func(c *Config) { c.Server.ActiveKeyVersion = "" },
+		"unknown":      func(c *Config) { c.Server.MasterKeys = map[string]string{"v2": "key"} },
+		"colon":        func(c *Config) { c.Server.MasterKeys = map[string]string{"v1": "key", "v:2": "old"} },
+		"space":        func(c *Config) { c.Server.ActiveKeyVersion = "v 1" },
+		"empty key":    func(c *Config) { c.Server.MasterKeys = map[string]string{"v1": "  "} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := Default()
+			mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+	for _, bad := range []string{"", "*", "*.", "*.com", "*.127.0.0.1", "a.*.b.com", "a..b", "-abc.org", "x-.org", "/path", "a:443", "https://host", " a.com", "127.0.0.1", strings.Repeat("x", 64)} {
+		cfg := Default()
+		cfg.SSRF.AllowedDomains = []string{bad}
+		if cfg.Validate() == nil {
+			t.Errorf("domain %q accepted", bad)
+		}
+	}
+	for _, good := range []string{"api.openai.com", "*.openai.com", "order-mcp.internal"} {
+		cfg := Default()
+		cfg.SSRF.AllowedDomains = []string{good}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("valid domain %q rejected: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"nacos: {skillTTL: -5s}", "shellBerth: {timeout: 0s}", "shellBerth: {idleAccountDays: -1}", "limits: {maxMcpToolTimeout: 61s}"} {
+		if _, err := Load(configFile(t, bad)); err == nil {
+			t.Errorf("invalid YAML accepted: %s", bad)
+		}
+	}
+}
+
+func TestResolveMasterKeysAndRedaction(t *testing.T) {
+	cfg := Default()
+	if _, _, err := cfg.Server.ResolveMasterKeys(); err == nil {
+		t.Fatal("missing master key accepted")
+	}
+	cfg.Server.MasterKey = "legacy"
+	active, keys, err := cfg.Server.ResolveMasterKeys()
+	if err != nil || active != "v1" || keys["v1"] != "legacy" {
+		t.Fatal("legacy resolution failed")
+	}
+	t.Setenv("TEST_NEXT_KEY", "secret: #next\nline2")
+	// 同时配置 masterKey 与 masterKeys 必须报错，避免轮换时静默忽略旧配置。
+	if _, err := Load(configFile(t, `server:
+  activeKeyVersion: v2
+  masterKey: secret-conflict
+  masterKeys:
+    v1: secret-first
+    v2: ${TEST_NEXT_KEY}`)); err == nil {
+		t.Fatal("masterKey + masterKeys conflict accepted")
+	}
+	cfg, err = Load(configFile(t, `server:
+  activeKeyVersion: v2
+  masterKeys:
+    v1: secret-first
+    v2: ${TEST_NEXT_KEY}
+  adminToken: secret-admin
+mysql: {dsn: secret-dsn}
+nacos: {username: user, password: secret-password, accessKey: secret-access, secretKey: secret-nacos}
+oss: {accessKeyId: secret-id, accessKeySecret: secret-oss}
+shellBerth: {adminKey: secret-shell}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, keys, err = cfg.Server.ResolveMasterKeys()
+	if err != nil || active != "v2" || keys["v2"] != os.Getenv("TEST_NEXT_KEY") || keys["v1"] != "secret-first" {
+		t.Fatal("keyring resolution failed")
+	}
+	clear(keys)
+	if len(cfg.Server.MasterKeys) != 2 {
+		t.Fatal("keyring was aliased")
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil || cfg.Nacos.AccessKey != "secret-access" || bytes.Contains(data, []byte("secret")) || bytes.Contains(data, []byte(`"AccessKey"`)) {
+		t.Fatal("JSON redaction failed")
+	}
+	cfg.Server.ActiveKeyVersion = "v3"
+	if _, _, err := cfg.Server.ResolveMasterKeys(); err == nil {
+		t.Fatal("missing active version accepted")
+	}
+}
+
+func TestModelCatalogCopy(t *testing.T) {
+	t.Setenv("DO_NOT_EXPAND", "unexpected")
+	catalog, err := LoadModelCatalog(configFile(t, `models:
+  - {provider: q, id: m, api: openai-completions, contextWindow: 10, maxTokens: 1}
+  - provider: p
+    id: m
+    name: Model
+    api: openai-completions
+    baseUrl: https://example.com
+    headers: {X-Test: "${DO_NOT_EXPAND}"}
+    input: [text, image]
+    cost:
+      input: 1.2
+      tiers: [{inputTokensAbove: 20, cacheWrite: 2}]
+    contextWindow: 100
+    maxTokens: 25
+    reasoning: true
+    thinkingLevelMap: {high: full, low: null}
+    promptCache: {short: 5m, long: 1h}
+    samplingParams: {temperature: 0.3, opts: {flags: [true]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := catalog.Find("p", "m")
+	if !ok || !m.Reasoning || m.PromptCache.Long != time.Hour || m.Cost.Input != 1.2 || m.BaseURL != "https://example.com" ||
+		string(m.SamplingParams["opts"]) != `{"flags":[true]}` {
+		t.Fatal("model metadata missing")
+	}
+	m.Headers["X-Test"] = "changed"
+	m.Input[0] = "changed"
+	*m.ThinkingLevelMap["high"] = "changed"
+	m.Cost.Tiers[0].CacheWrite = 99
+	m.SamplingParams["temperature"][0] = '9'
+	again, _ := catalog.Find("p", "m")
+	if again.Headers["X-Test"] != "${DO_NOT_EXPAND}" || again.Input[0] != "text" || *again.ThinkingLevelMap["high"] != "full" ||
+		again.ThinkingLevelMap["low"] != nil || again.Cost.Tiers[0].CacheWrite != 2 || string(again.SamplingParams["temperature"]) != "0.3" {
+		t.Fatal("catalog mutated or expanded environment variable")
+	}
+}
+
+func TestInvalidCatalog(t *testing.T) {
+	const fields = "provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 5"
+	cases := []string{"models: []", "models: [", "models: [{" + fields + "}, {" + fields + "}]"}
+	for _, bad := range []string{"provider: p", "id: m", "api: openai-completions", "contextWindow: 10", "maxTokens: 5"} {
+		cases = append(cases, "models: [{"+strings.Replace(fields, bad, strings.Split(bad, ":")[0]+": null", 1)+"}]")
+	}
+	for _, cost := range []string{"input: -1", "cacheRead: -.inf", "output: .nan", "tiers: [{cacheWrite: -1}]", "tiers: [{inputTokensAbove: -2}]"} {
+		cases = append(cases, "models: [{"+fields+", cost: {"+cost+"}}]")
+	}
+	for _, bad := range cases {
+		if _, err := LoadModelCatalog(configFile(t, bad)); err == nil {
+			t.Errorf("accepted invalid catalog %s", bad)
+		}
+	}
+}
+
+func TestCatalogStrictYAML(t *testing.T) {
+	const valid = "models: [{provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 5}]"
+	for _, raw := range []string{
+		valid + "\n---\n" + valid, valid + "\n---", valid + "\n---\n[secret", valid + "\nunknown: secret",
+		strings.Replace(valid, "maxTokens: 5", "maxTokens: secret-value", 1),
+		strings.Replace(valid, "maxTokens: 5", "apiKey: secret", 1),
+	} {
+		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil || err.Error() != "config: invalid model catalog YAML" {
+			t.Errorf("expected sanitized catalog YAML error, got %v", err)
+		}
+	}
+}
+
+func TestModelEndpointAndHeaders(t *testing.T) {
+	const model = "models:\n  - provider: p\n    id: m\n    api: openai-completions\n    contextWindow: 10\n    maxTokens: 5\n    "
+	var invalid []string
+	for _, raw := range []string{"https://user:secret@host", "https://host?key=secret", "https://host#secret",
+		"https://host?", "https://host#", "ftp://host", "http:///path", "http://:80", "https://host/%zzsecret", " https://host"} {
+		invalid = append(invalid, fmt.Sprintf("baseUrl: %q", raw))
+	}
+	for _, key := range []string{"Authorization", "pRoXy-AuThOrIzAtIoN", "X-API-KEY", "api-key", "X-Auth-Token",
+		"", " ", " Authorization", "X-\rTest", "X-\u0080"} {
+		invalid = append(invalid, fmt.Sprintf("headers: {%q: secret}", key))
+	}
+	invalid = append(invalid, `headers: {X-Test: "secret\nnext"}`, `headers: {X-Test: "secret\t"}`, `headers: {X-Foo: secret, x-foo: other}`)
+	for _, field := range invalid {
+		if _, err := LoadModelCatalog(configFile(t, model+field)); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("expected safe rejection of %q, got %v", field, err)
+		}
+	}
+}
+
+func TestModelCatalogMetadata(t *testing.T) {
+	const model = "models: [{provider: p, id: m, api: %q, contextWindow: 1, maxTokens: 1, %s}]"
+	for _, api := range []string{"openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"} {
+		raw := fmt.Sprintf(model, api, "name: 中文 Model, input: [image, text]")
+		if _, err := LoadModelCatalog(configFile(t, raw)); err != nil {
+			t.Errorf("valid protocol %q: %v", api, err)
+		}
+	}
+	for _, api := range []string{"unknown", " openai-completions", "openai-completions ", "openai-\nresponses", strings.Repeat("a", 65)} {
+		if _, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, api, "name: Model"))); err == nil {
+			t.Errorf("accepted invalid protocol %q", api)
+		}
+	}
+	for _, field := range []string{
+		"input: [audio]", "input: [text, text]", "input: [image, text, image]",
+		"name: ' leading'", "name: 'trailing '", "name: \"a\\nb\"", "name: \"a\\x00b\"",
+		"name: " + strings.Repeat("模", 129), "name: a\xff",
+		"promptCache: {short: -1s}", "promptCache: {long: -1m}",
+	} {
+		raw := fmt.Sprintf(model, "openai-completions", field)
+		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil {
+			t.Errorf("accepted invalid model field %q", field)
+		}
+	}
+}
+
+func TestModelIdentifierBounds(t *testing.T) {
+	provider, id := strings.Repeat("源", 64), strings.Repeat("模", 128)
+	const model = "models: [{provider: %q, id: %q, api: openai-completions, contextWindow: 1, maxTokens: 1}]"
+	for _, pair := range [][2]string{{provider, id}, {"alice@example.com", "gpt-4.1"}, {"v1.0:beta", "anthropic.claude:0"}} {
+		catalog, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, pair[0], pair[1])))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := catalog.Find(pair[0], pair[1]); !ok {
+			t.Fatalf("missing valid model %q", pair)
+		}
+	}
+	invalid := [][2]string{{provider + "x", id}, {provider, id + "x"}}
+	for _, bad := range []string{" a", "b ", "a b", "a\u3000b", "a\nb", "a\rb", "a\tb", "a\x00b", "a/b", "a\\b", "a..b", "..", "."} {
+		invalid = append(invalid, [2]string{bad, "m"}, [2]string{"p", bad})
+	}
+	for _, pair := range invalid {
+		if _, err := LoadModelCatalog(configFile(t, fmt.Sprintf(model, pair[0], pair[1]))); err == nil {
+			t.Errorf("accepted invalid model identifiers %q", pair)
+		}
+	}
+}
+
+func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
+	validKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	cfg := Default()
+	if err := cfg.ValidateForServe(); err == nil {
+		t.Fatal("default config without secrets should fail ValidateForServe")
+	}
+
+	cfg.Server.AdminToken = "adm-token"
+	cfg.Server.MasterKey = validKey
+	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+	if err := cfg.ValidateForServe(); err != nil {
+		t.Fatalf("valid serve config failed: %v", err)
+	}
+
+	badKey := cfg
+	badKey.Server.MasterKey = "SECRET_WEAK_KEY"
+	if err := badKey.ValidateForServe(); err == nil || strings.Contains(err.Error(), "SECRET_WEAK_KEY") {
+		t.Fatalf("expected redacted bad master key error, got: %v", err)
+	}
+
+	emptyDB := cfg
+	emptyDB.MySQL.DSN = "root:SECRET_DB_PASS@tcp(127.0.0.1:3306)/"
+	if err := emptyDB.ValidateForServe(); err == nil || strings.Contains(err.Error(), "SECRET_DB_PASS") {
+		t.Fatalf("expected redacted empty DBName error, got: %v", err)
+	}
+
+	halfOSS := cfg
+	halfOSS.OSS.Endpoint = "https://oss.example.com"
+	if err := halfOSS.ValidateForServe(); err == nil {
+		t.Fatal("incomplete OSS config should fail ValidateForServe")
+	}
+
+	halfSB := cfg
+	halfSB.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	if err := halfSB.ValidateForServe(); err == nil {
+		t.Fatal("incomplete ShellBerth config should fail ValidateForServe")
+	}
+
+	// 模型目录：maxTokens > contextWindow 与非法 thinkingLevelMap key 必须拒绝。
+	for _, raw := range []string{
+		"models: [{provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 20}]",
+		"models: [{provider: p, id: m, api: openai-completions, contextWindow: 10, maxTokens: 5, thinkingLevelMap: {superhigh: high}}]",
+	} {
+		if _, err := LoadModelCatalog(configFile(t, raw)); err == nil {
+			t.Errorf("expected rejection of %s", raw)
+		}
 	}
 }

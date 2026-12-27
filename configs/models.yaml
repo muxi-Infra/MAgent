@@ -1,0 +1,56 @@
+# 模型元数据示例。上线前按实际网关校准容量与能力，凭据由业务档案托管。
+# provider 标识业务凭据域，对应 provider_configs.<provider>，其中 base_url 可覆盖默认地址。
+# api 表示底层模型协议。不同供应商的域名即使使用相同协议也应分设 provider，避免密钥错发。
+models:
+  - provider: deepseek
+    id: deepseek-chat
+    name: DeepSeek Chat
+    api: openai-completions
+    baseUrl: https://api.deepseek.com/v1
+    input: [text]
+    contextWindow: 65536
+    maxTokens: 8192
+    reasoning: false
+
+  - provider: deepseek
+    id: deepseek-reasoner
+    name: DeepSeek Reasoner
+    api: openai-completions
+    baseUrl: https://api.deepseek.com/v1
+    input: [text]
+    contextWindow: 65536
+    maxTokens: 8192
+    reasoning: true
+
+  - provider: openai
+    id: gpt-4o-mini
+    name: GPT-4o mini
+    api: openai-completions
+    baseUrl: https://api.openai.com/v1
+    input: [text, image]
+    contextWindow: 128000
+    maxTokens: 16384
+    reasoning: false
+
+  - provider: anthropic
+    id: claude-sonnet-4-5
+    name: Claude Sonnet 4.5
+    api: anthropic-messages
+    baseUrl: https://api.anthropic.com
+    input: [text, image]
+    contextWindow: 200000
+    maxTokens: 16384
+    reasoning: true
+    promptCache:
+      short: 5m
+      long: 1h
+
+  - provider: google
+    id: gemini-2.5-flash
+    name: Gemini 2.5 Flash
+    api: google-generative-ai
+    baseUrl: https://generativelanguage.googleapis.com
+    input: [text, image]
+    contextWindow: 1048576
+    maxTokens: 65536
+    reasoning: true

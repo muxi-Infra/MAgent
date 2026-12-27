@@ -134,7 +134,6 @@ type App struct {
 type AppView struct {
 	AppID           string                            `json:"app_id"`
 	Name            string                            `json:"name"`
-	AllowedModels   []string                          `json:"allowed_models"`
 	ProviderConfigs map[string]ProviderCredentialView `json:"provider_configs"`
 	MCPConfigs      map[string]MCPCredentialView      `json:"mcp_configs"`
 	AppPolicy
@@ -298,6 +297,7 @@ type PlatformStore interface {
 	CreateApp(ctx context.Context, app App) (AppView, error)
 	GetApp(ctx context.Context, appID string) (App, error)
 	GetAppByTokenHash(ctx context.Context, tokenHash string) (App, error)
+	ListActiveApps(ctx context.Context) ([]App, error)
 	ListApps(ctx context.Context, filter AppFilter) ([]AppView, int, error)
 	PatchApp(ctx context.Context, appID string, patch AppPatch) (AppView, error)
 	RotateAppToken(ctx context.Context, appID, newTokenHash string, rotatedAt time.Time) error

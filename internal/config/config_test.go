@@ -626,3 +626,13 @@ func TestSandboxConfigEnvExpansion(t *testing.T) {
 		t.Fatalf("unexpected sandbox config: %+v", cfg.Sandbox)
 	}
 }
+
+func TestSandboxLocalRootDirValidation(t *testing.T) {
+	for _, bad := range []string{"   ", "/tmp/bad\x00dir"} {
+		cfg := Default()
+		cfg.Sandbox.Local.RootDir = bad
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate() should reject invalid sandbox.local.rootDir %q", bad)
+		}
+	}
+}

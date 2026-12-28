@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -479,15 +477,9 @@ func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps
 		if err != nil {
 			return nil, nil, fmt.Errorf("init local sandbox provider: %w", err)
 		}
-		rootDir := cfg.Sandbox.Local.RootDir
-		if rootDir == "" {
-			rootDir = filepath.Join(os.TempDir(), "magent-sandbox")
-		} else if abs, absErr := filepath.Abs(filepath.Clean(rootDir)); absErr == nil {
-			rootDir = abs
-		}
 		logger.Warn(
 			"local sandbox enabled without container isolation; intended for development and testing only",
-			"root_dir", rootDir,
+			"root_dir", wsProvider.RootDir(),
 		)
 		return wsProvider, nil, nil
 	case config.SandboxProviderShellBerth:

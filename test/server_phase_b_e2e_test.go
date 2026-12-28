@@ -2,13 +2,9 @@ package arch_test
 
 import (
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/md5"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +32,6 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
-	"github.com/muxi-Infra/MAgent/pkg/session/store"
-	"github.com/muxi-Infra/MAgent/pkg/session/store/memory"
 )
 
 const (
@@ -97,10 +90,8 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 
 	sandboxRootDir := filepath.Join(t.TempDir(), "sandbox-root")
 
-	// 2. 启动外部基础设施 httptest 桩：S3 对象存储、Nacos 3.x Skill 仓库、OpenAI SSE 模型服务。
-	s3Stub := newPhaseBFakeS3Server("phase-b-bucket")
-	s3HTTP := httptest.NewServer(s3Stub.handler())
-	defer s3HTTP.Close()
+	// 2. 启动外部基础设施 httptest 桩：S3 对象存储（复用 offload_integration_test.go）、Nacos 3.x Skill 仓库、OpenAI SSE 模型服务。
+	s3Stub, s3HTTP := newIntegrationS3Server(t, "phase-b-bucket")
 
 	skillStub := newPhaseBNacosSkillServer(t)
 	skillStub.Put(phaseBSkillName, "v1.0.0", map[string]string{
@@ -158,7 +149,7 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 		t.Fatalf("NewLocalWorkspaceProvider: %v", err)
 	}
 
-	platStore := newPhaseBPlatformStore()
+	platStore := newE2EPlatformStore()
 	nacosCfg := newPhaseBNacosConfigClient()
 
 	// newStack 基于同一持久化存储与真实组件装配完整 HTTP/SSE 服务实例（含真实 http.Server 便于验证优雅停机）。
@@ -428,7 +419,7 @@ profiles:
 		auth.HeaderAuthorization: "Bearer " + appToken,
 		auth.HeaderUserID:        "user-hot",
 	}
-	run1Done := make(chan []phaseBSSEFrame, 1)
+	run1Done := make(chan []parsedSSEFrame, 1)
 	run1Err := make(chan error, 1)
 	go func() {
 		r, err := stack1.doReqErr(http.MethodPost, "/v1/runs", `{"agent_id":"coder","ephemeral":true,"input":{"text":"hot-reload-v1"}}`, hotUserHdrs)
@@ -441,7 +432,7 @@ profiles:
 			run1Err <- fmt.Errorf("run1 status=%d", r.StatusCode)
 			return
 		}
-		frames, err := phaseBReadAllSSE(r.Body)
+		frames, err := readAllSSEFrames(r.Body)
 		if err != nil {
 			run1Err <- err
 			return
@@ -485,7 +476,7 @@ profiles:
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("run2 status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
 	}
-	run2Frames, err := phaseBReadAllSSE(resp.Body)
+	run2Frames, err := readAllSSEFrames(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
 		t.Fatalf("read run2 SSE: %v", err)
@@ -519,7 +510,7 @@ profiles:
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("snapshot POST /v1/runs status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
 	}
-	snapFrames, err := phaseBReadAllSSE(resp.Body)
+	snapFrames, err := readAllSSEFrames(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
 		t.Fatalf("read snapshot run SSE: %v", err)
@@ -566,9 +557,9 @@ profiles:
 	}
 
 	// 4.2 Client 1 持续读取 SSE 直至收到 bash 高风险工具的 approval_required，随后主动断开连接模拟断线。
-	reader1 := newPhaseBSSEReader(runResp.Body)
-	var preFrames []phaseBSSEFrame
-	var approvalFrame phaseBSSEFrame
+	reader1 := newSSEStreamReader(runResp.Body)
+	var preFrames []parsedSSEFrame
+	var approvalFrame parsedSSEFrame
 	for {
 		f, ok, err := reader1.Next()
 		if err != nil {
@@ -627,7 +618,7 @@ profiles:
 	}
 
 	llmStub.releaseSandboxFinal()
-	reconnFrames, err := phaseBReadAllSSE(reconnResp.Body)
+	reconnFrames, err := readAllSSEFrames(reconnResp.Body)
 	_ = reconnResp.Body.Close()
 	if err != nil {
 		t.Fatalf("read reconnected SSE: %v", err)
@@ -706,7 +697,7 @@ profiles:
 	}
 
 	// 4.7 优雅停机排空（svc.Drain + srv.Shutdown + reg.CloseAll）：在途 HTTP/SSE Run 须完整结算后再退出。
-	drainRunFramesCh := make(chan []phaseBSSEFrame, 1)
+	drainRunFramesCh := make(chan []parsedSSEFrame, 1)
 	drainRunErrCh := make(chan error, 1)
 	go func() {
 		r, err := stack3.doReqErr(http.MethodPost, "/v1/runs", `{"agent_id":"coder","ephemeral":true,"input":{"text":"drain-in-flight"}}`, userHdrs)
@@ -719,7 +710,7 @@ profiles:
 			drainRunErrCh <- fmt.Errorf("drain run status=%d", r.StatusCode)
 			return
 		}
-		frames, err := phaseBReadAllSSE(r.Body)
+		frames, err := readAllSSEFrames(r.Body)
 		if err != nil {
 			drainRunErrCh <- err
 			return
@@ -855,67 +846,7 @@ func (s *phaseBServerStack) doReq(t *testing.T, method, path, body string, hdrs 
 	return resp
 }
 
-type phaseBSSEFrame struct {
-	ID    int64
-	Event string
-	Data  string
-}
-
-type phaseBSSEReader struct {
-	sc *bufio.Scanner
-}
-
-func newPhaseBSSEReader(r io.Reader) *phaseBSSEReader {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-	return &phaseBSSEReader{sc: sc}
-}
-
-func (r *phaseBSSEReader) Next() (phaseBSSEFrame, bool, error) {
-	var cur phaseBSSEFrame
-	for r.sc.Scan() {
-		line := r.sc.Text()
-		switch {
-		case line == "":
-			if cur.Event != "" {
-				return cur, true, nil
-			}
-		case strings.HasPrefix(line, ":"):
-			// 心跳帧不计入业务帧。
-		case strings.HasPrefix(line, "id: "):
-			id, err := strconv.ParseInt(strings.TrimPrefix(line, "id: "), 10, 64)
-			if err != nil {
-				return phaseBSSEFrame{}, false, fmt.Errorf("invalid SSE id %q: %w", line, err)
-			}
-			cur.ID = id
-		case strings.HasPrefix(line, "event: "):
-			cur.Event = strings.TrimPrefix(line, "event: ")
-		case strings.HasPrefix(line, "data: "):
-			cur.Data = strings.TrimPrefix(line, "data: ")
-		}
-	}
-	if err := r.sc.Err(); err != nil {
-		return phaseBSSEFrame{}, false, err
-	}
-	return phaseBSSEFrame{}, false, nil
-}
-
-func phaseBReadAllSSE(r io.Reader) ([]phaseBSSEFrame, error) {
-	reader := newPhaseBSSEReader(r)
-	var out []phaseBSSEFrame
-	for {
-		f, ok, err := reader.Next()
-		if err != nil {
-			return out, err
-		}
-		if !ok {
-			return out, nil
-		}
-		out = append(out, f)
-	}
-}
-
-func phaseBAssertSettledOK(t *testing.T, frames []phaseBSSEFrame, wantText string) {
+func phaseBAssertSettledOK(t *testing.T, frames []parsedSSEFrame, wantText string) {
 	t.Helper()
 	if len(frames) == 0 {
 		t.Fatal("empty SSE frame stream")
@@ -1390,158 +1321,6 @@ func (s *phaseBNacosSkillServer) handler() http.Handler {
 	})
 }
 
-// ---- httptest S3 兼容对象存储桩（Path-Style PUT / GET / ListObjectsV2 / DeleteObjects） ----
-
-type phaseBFakeS3Server struct {
-	mu          sync.Mutex
-	bucket      string
-	objects     map[string][]byte
-	putCalls    atomic.Int32
-	getCalls    atomic.Int32
-	deleteCalls atomic.Int32
-}
-
-func newPhaseBFakeS3Server(bucket string) *phaseBFakeS3Server {
-	return &phaseBFakeS3Server{
-		bucket:  bucket,
-		objects: make(map[string][]byte),
-	}
-}
-
-func (s *phaseBFakeS3Server) object(key string) ([]byte, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, ok := s.objects[key]
-	if !ok {
-		return nil, false
-	}
-	return bytes.Clone(v), true
-}
-
-func (s *phaseBFakeS3Server) keys() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]string, 0, len(s.objects))
-	for k := range s.objects {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func (s *phaseBFakeS3Server) handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/")
-		var key string
-		switch {
-		case path == s.bucket:
-			key = ""
-		case strings.HasPrefix(path, s.bucket+"/"):
-			key = strings.TrimPrefix(path, s.bucket+"/")
-		default:
-			http.Error(w, "bucket not found", http.StatusNotFound)
-			return
-		}
-
-		switch {
-		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
-			s.handleListV2(w, r)
-		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
-			s.handleDeleteObjects(w, r)
-		case r.Method == http.MethodPut:
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			s.putCalls.Add(1)
-			s.mu.Lock()
-			s.objects[key] = body
-			s.mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodGet:
-			s.getCalls.Add(1)
-			s.mu.Lock()
-			data, ok := s.objects[key]
-			s.mu.Unlock()
-			if !ok {
-				w.Header().Set("Content-Type", "application/xml")
-				w.WriteHeader(http.StatusNotFound)
-				_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
-				return
-			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	})
-}
-
-func (s *phaseBFakeS3Server) handleListV2(w http.ResponseWriter, r *http.Request) {
-	prefix := r.URL.Query().Get("prefix")
-	s.mu.Lock()
-	var keys []string
-	sizes := make(map[string]int)
-	for k, v := range s.objects {
-		if strings.HasPrefix(k, prefix) {
-			keys = append(keys, k)
-			sizes[k] = len(v)
-		}
-	}
-	s.mu.Unlock()
-	sort.Strings(keys)
-
-	var buf bytes.Buffer
-	buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
-	fmt.Fprintf(&buf, `<Name>%s</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>`,
-		s.bucket, prefix, len(keys))
-	for _, k := range keys {
-		fmt.Fprintf(&buf, `<Contents><Key>%s</Key><Size>%d</Size></Contents>`, k, sizes[k])
-	}
-	buf.WriteString(`</ListBucketResult>`)
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
-}
-
-func (s *phaseBFakeS3Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	// 强校验 Content-MD5，确保生产适配器兼容七牛云/MinIO/OSS 批量删除协议。
-	sum := md5.Sum(raw)
-	if r.Header.Get("Content-MD5") != base64.StdEncoding.EncodeToString(sum[:]) {
-		http.Error(w, "bad Content-MD5", http.StatusBadRequest)
-		return
-	}
-	var req struct {
-		Objects []struct {
-			Key string `xml:"Key"`
-		} `xml:"Object"`
-	}
-	if err := xml.Unmarshal(raw, &req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	s.deleteCalls.Add(1)
-	var buf bytes.Buffer
-	buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
-	s.mu.Lock()
-	for _, obj := range req.Objects {
-		delete(s.objects, obj.Key)
-		fmt.Fprintf(&buf, `<Deleted><Key>%s</Key></Deleted>`, obj.Key)
-	}
-	s.mu.Unlock()
-	buf.WriteString(`</DeleteResult>`)
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
-}
-
 // ---- Nacos Config 内存客户端桩（支持热推与冷启动故障注入） ----
 
 type phaseBNacosConfigClient struct {
@@ -1607,414 +1386,5 @@ func (c *phaseBNacosConfigClient) CancelListenConfig(_ context.Context, ns, g, d
 	c.mu.Lock()
 	delete(c.listeners, c.key(ns, g, d))
 	c.mu.Unlock()
-	return nil
-}
-
-// ---- 全功能内存 PlatformStore（支撑跨重启持久化快照、业务/配置/会话/审批闭环） ----
-
-type phaseBPlatformStore struct {
-	mu           sync.Mutex
-	apps         map[string]storage.App
-	configs      map[string]map[int64]storage.AppConfig
-	snapshots    map[string]storage.AppSnapshot
-	sessions     map[string]storage.SessionRecord
-	runs         map[string]storage.RunRecord
-	dailyUsage   map[string]int64
-	usageLogs    []storage.UsageLog
-	approvalLogs []storage.ApprovalLog
-	nextConfigID int64
-	sessionMem   store.Factory
-}
-
-func newPhaseBPlatformStore() *phaseBPlatformStore {
-	return &phaseBPlatformStore{
-		apps:       make(map[string]storage.App),
-		configs:    make(map[string]map[int64]storage.AppConfig),
-		snapshots:  make(map[string]storage.AppSnapshot),
-		sessions:   make(map[string]storage.SessionRecord),
-		runs:       make(map[string]storage.RunRecord),
-		dailyUsage: make(map[string]int64),
-		sessionMem: memory.NewFactory(),
-	}
-}
-
-func (s *phaseBPlatformStore) sessionStoreProvider() storage.SessionStoreProvider {
-	return phaseBSessionStoreProvider{persistent: s.sessionMem}
-}
-
-type phaseBSessionStoreProvider struct {
-	persistent store.Factory
-}
-
-func (p phaseBSessionStoreProvider) ForRun(ephemeral bool) store.Factory {
-	if ephemeral {
-		return memory.NewFactory()
-	}
-	return p.persistent
-}
-
-func (s *phaseBPlatformStore) hasApprovalDecision(toolCallID string, decision storage.ApprovalDecision) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, entry := range s.approvalLogs {
-		if entry.ToolCallID == toolCallID && entry.Decision == decision {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *phaseBPlatformStore) Ping(context.Context) error { return nil }
-func (s *phaseBPlatformStore) Close() error               { return nil }
-
-func (s *phaseBPlatformStore) CreateApp(_ context.Context, app storage.App) (storage.AppView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.apps[app.AppID]; exists {
-		return storage.AppView{}, storage.ErrAlreadyExists
-	}
-	s.apps[app.AppID] = app
-	return storage.BuildAppView(app), nil
-}
-
-func (s *phaseBPlatformStore) GetApp(_ context.Context, appID string) (storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-
-func (s *phaseBPlatformStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, app := range s.apps {
-		if app.TokenHash == tokenHash {
-			return app, nil
-		}
-	}
-	return storage.App{}, storage.ErrNotFound
-}
-
-func (s *phaseBPlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []storage.App
-	for _, app := range s.apps {
-		if app.Status == storage.AppStatusActive {
-			out = append(out, app)
-		}
-	}
-	return out, nil
-}
-
-func (s *phaseBPlatformStore) ListApps(_ context.Context, filter storage.AppFilter) ([]storage.AppView, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var matched []storage.App
-	for _, app := range s.apps {
-		if filter.Status != nil && app.Status != *filter.Status {
-			continue
-		}
-		matched = append(matched, app)
-	}
-	sort.Slice(matched, func(i, j int) bool { return matched[i].AppID < matched[j].AppID })
-	total := len(matched)
-	page, pageSize := filter.Page, filter.PageSize
-	if page <= 0 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []storage.AppView{}, total, nil
-	}
-	end := min(start+pageSize, total)
-	out := make([]storage.AppView, 0, end-start)
-	for _, app := range matched[start:end] {
-		out = append(out, storage.BuildAppView(app))
-	}
-	return out, total, nil
-}
-
-func (s *phaseBPlatformStore) PatchApp(_ context.Context, appID string, patch storage.AppPatch) (storage.AppView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.AppView{}, storage.ErrNotFound
-	}
-	if patch.Status != nil {
-		app.Status = *patch.Status
-	}
-	app.UpdatedAt = patch.UpdatedAt
-	s.apps[appID] = app
-	return storage.BuildAppView(app), nil
-}
-
-func (s *phaseBPlatformStore) RotateAppToken(_ context.Context, appID, newHash string, at time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	app.TokenHash = newHash
-	app.UpdatedAt = at
-	s.apps[appID] = app
-	return nil
-}
-
-func (s *phaseBPlatformStore) CreateConfig(_ context.Context, cfg storage.AppConfig) (storage.AppConfigSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextConfigID++
-	cfg.ID = s.nextConfigID
-	if s.configs[cfg.AppID] == nil {
-		s.configs[cfg.AppID] = make(map[int64]storage.AppConfig)
-	}
-	s.configs[cfg.AppID][cfg.ID] = cfg
-	return storage.AppConfigSummary{
-		ID:             cfg.ID,
-		Name:           cfg.Name,
-		ConfigMode:     cfg.ConfigMode,
-		NacosNamespace: cfg.NacosNamespace,
-		NacosGroup:     cfg.NacosGroup,
-		NacosDataID:    cfg.NacosDataID,
-		CreatedAt:      cfg.CreatedAt,
-	}, nil
-}
-
-func (s *phaseBPlatformStore) GetConfig(_ context.Context, appID string, id int64) (storage.AppConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cfg, ok := s.configs[appID][id]
-	if !ok {
-		return storage.AppConfig{}, storage.ErrNotFound
-	}
-	return cfg, nil
-}
-
-func (s *phaseBPlatformStore) ListConfigs(_ context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var list []storage.AppConfig
-	for _, cfg := range s.configs[appID] {
-		list = append(list, cfg)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID > list[j].ID })
-	total := len(list)
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []storage.AppConfigSummary{}, total, nil
-	}
-	end := min(start+pageSize, total)
-	out := make([]storage.AppConfigSummary, 0, end-start)
-	for _, cfg := range list[start:end] {
-		out = append(out, storage.AppConfigSummary{
-			ID:             cfg.ID,
-			Name:           cfg.Name,
-			ConfigMode:     cfg.ConfigMode,
-			NacosNamespace: cfg.NacosNamespace,
-			NacosGroup:     cfg.NacosGroup,
-			NacosDataID:    cfg.NacosDataID,
-			CreatedAt:      cfg.CreatedAt,
-		})
-	}
-	return out, total, nil
-}
-
-func (s *phaseBPlatformStore) SetActiveConfig(_ context.Context, appID string, id int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	v := id
-	app.ActiveConfigID = &v
-	s.apps[appID] = app
-	return nil
-}
-
-func (s *phaseBPlatformStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	snap, ok := s.snapshots[appID]
-	if !ok {
-		return storage.AppSnapshot{}, storage.ErrNotFound
-	}
-	return snap, nil
-}
-
-func (s *phaseBPlatformStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snapshots[snap.AppID] = snap
-	return nil
-}
-
-func (s *phaseBPlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
-	return storage.SandboxAccount{}, storage.ErrNotImplemented
-}
-func (s *phaseBPlatformStore) TouchSandboxAccount(context.Context, string, time.Time) error {
-	return nil
-}
-func (s *phaseBPlatformStore) ListStaleSandboxAccounts(context.Context, time.Time) ([]storage.SandboxAccount, error) {
-	return nil, nil
-}
-func (s *phaseBPlatformStore) DeleteSandboxAccount(context.Context, string) error { return nil }
-
-func (s *phaseBPlatformStore) CreatePersistentSession(ctx context.Context, rec storage.SessionRecord, header store.SessionHeader) (storage.SessionView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	st, err := s.sessionMem.Create(ctx, header)
-	if err != nil {
-		return storage.SessionView{}, err
-	}
-	_ = st.Close()
-	s.sessions[rec.SessionID] = rec
-	u := rec.UpdatedAt
-	return storage.SessionView{
-		SessionID: rec.SessionID,
-		AgentID:   rec.AgentID,
-		Title:     rec.Title,
-		Status:    rec.Status,
-		CreatedAt: rec.CreatedAt,
-		UpdatedAt: &u,
-	}, nil
-}
-
-func (s *phaseBPlatformStore) GetSession(_ context.Context, appID, userID, sessionID string) (storage.SessionRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec, ok := s.sessions[sessionID]
-	if !ok {
-		return storage.SessionRecord{}, storage.ErrNotFound
-	}
-	if rec.AppID != appID || rec.UserID != userID {
-		return storage.SessionRecord{}, storage.ErrForbidden
-	}
-	return rec, nil
-}
-
-func (s *phaseBPlatformStore) ListSessions(_ context.Context, appID, userID string, status storage.SessionStatus, page, pageSize int) ([]storage.SessionView, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var matched []storage.SessionRecord
-	for _, rec := range s.sessions {
-		if rec.AppID == appID && rec.UserID == userID && rec.Status == status {
-			matched = append(matched, rec)
-		}
-	}
-	sort.Slice(matched, func(i, j int) bool { return matched[i].UpdatedAt.After(matched[j].UpdatedAt) })
-	total := len(matched)
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []storage.SessionView{}, total, nil
-	}
-	end := min(start+pageSize, total)
-	out := make([]storage.SessionView, 0, end-start)
-	for _, r := range matched[start:end] {
-		u := r.UpdatedAt
-		out = append(out, storage.SessionView{
-			SessionID: r.SessionID,
-			AgentID:   r.AgentID,
-			Title:     r.Title,
-			Status:    r.Status,
-			CreatedAt: r.CreatedAt,
-			UpdatedAt: &u,
-		})
-	}
-	return out, total, nil
-}
-
-func (s *phaseBPlatformStore) ArchiveSession(_ context.Context, appID, userID, sessionID string, at time.Time) (storage.SessionView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec, ok := s.sessions[sessionID]
-	if !ok {
-		return storage.SessionView{}, storage.ErrNotFound
-	}
-	if rec.AppID != appID || rec.UserID != userID {
-		return storage.SessionView{}, storage.ErrForbidden
-	}
-	rec.Status = storage.SessionStatusArchived
-	rec.UpdatedAt = at
-	s.sessions[sessionID] = rec
-	u := rec.UpdatedAt
-	return storage.SessionView{
-		SessionID: rec.SessionID,
-		AgentID:   rec.AgentID,
-		Title:     rec.Title,
-		Status:    rec.Status,
-		CreatedAt: rec.CreatedAt,
-		UpdatedAt: &u,
-	}, nil
-}
-
-func (s *phaseBPlatformStore) TouchSession(_ context.Context, sessionID string, at time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if rec, ok := s.sessions[sessionID]; ok {
-		rec.UpdatedAt = at
-		s.sessions[sessionID] = rec
-	}
-	return nil
-}
-
-func (s *phaseBPlatformStore) CreateRun(_ context.Context, run storage.RunRecord) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.runs[run.RunID] = run
-	return nil
-}
-
-func (s *phaseBPlatformStore) FinishRun(_ context.Context, runID string, fin storage.RunFinish) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rec := s.runs[runID]
-	rec.Status = fin.Status
-	rec.StopReason = fin.StopReason
-	rec.ErrorMessage = fin.ErrorMessage
-	rec.TokenUsage = fin.TokenUsage
-	rec.SettledAt = &fin.SettledAt
-	s.runs[runID] = rec
-	return nil
-}
-
-func (s *phaseBPlatformStore) ConvergeStaleRuns(context.Context, string, time.Time) (int64, error) {
-	return 0, nil
-}
-
-func (s *phaseBPlatformStore) GetDailyUsage(_ context.Context, appID, statDate string) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dailyUsage[appID+"|"+statDate], nil
-}
-
-func (s *phaseBPlatformStore) AddDailyUsage(_ context.Context, appID, statDate string, delta int64, _ time.Time) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key := appID + "|" + statDate
-	s.dailyUsage[key] += delta
-	return s.dailyUsage[key], nil
-}
-
-func (s *phaseBPlatformStore) AppendUsageLog(_ context.Context, log storage.UsageLog) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.usageLogs = append(s.usageLogs, log)
-	return nil
-}
-
-func (s *phaseBPlatformStore) AppendApprovalLog(_ context.Context, log storage.ApprovalLog) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.approvalLogs = append(s.approvalLogs, log)
 	return nil
 }

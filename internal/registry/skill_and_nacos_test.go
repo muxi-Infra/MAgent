@@ -328,4 +328,12 @@ func TestParseNacosServerConfigs(t *testing.T) {
 	if _, err := parseNacosServerConfigs(""); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("empty serverAddr err = %v, want ErrInvalidArgument", err)
 	}
+	// gRPC 客户端仍受 port+1000 <= 65535 限制，但纯 HTTP 的 Skill 客户端须兼容高临时端口（如 macOS 64536..65535）。
+	if _, err := parseNacosServerConfigs("http://127.0.0.1:65000/nacos"); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("gRPC port overflow err = %v, want ErrInvalidArgument", err)
+	}
+	urls, err := parseNacosHTTPBaseURLs("http://127.0.0.1:65000/nacos")
+	if err != nil || len(urls) != 1 || urls[0] != "http://127.0.0.1:65000/nacos" {
+		t.Fatalf("parseNacosHTTPBaseURLs high port = (%v, %v)", urls, err)
+	}
 }

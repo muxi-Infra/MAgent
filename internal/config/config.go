@@ -260,6 +260,9 @@ func (c *Config) Validate() error {
 	if c.Sandbox.ShellBerth.BaseURL != "" && !validHTTPURL(c.Sandbox.ShellBerth.BaseURL) {
 		return fmt.Errorf("config: invalid sandbox.shellBerth.baseUrl")
 	}
+	if c.Sandbox.Local.RootDir != "" && (strings.TrimSpace(c.Sandbox.Local.RootDir) == "" || strings.ContainsRune(c.Sandbox.Local.RootDir, 0)) {
+		return fmt.Errorf("config: invalid sandbox.local.rootDir")
+	}
 	if c.OSS.Endpoint != "" && !validHTTPURL(c.OSS.Endpoint) {
 		return fmt.Errorf("config: invalid oss.endpoint")
 	}

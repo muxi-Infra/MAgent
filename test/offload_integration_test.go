@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,9 +32,33 @@ import (
 )
 
 type integrationS3 struct {
-	mu      sync.Mutex
-	bucket  string
-	objects map[string][]byte
+	mu          sync.Mutex
+	bucket      string
+	objects     map[string][]byte
+	putCalls    atomic.Int32
+	getCalls    atomic.Int32
+	deleteCalls atomic.Int32
+}
+
+func (s *integrationS3) object(key string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.objects[key]
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(v), true
+}
+
+func (s *integrationS3) keys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.objects))
+	for k := range s.objects {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func newIntegrationS3Server(t *testing.T, bucket string) (*integrationS3, *httptest.Server) {
@@ -83,22 +108,29 @@ func newIntegrationS3Server(t *testing.T, bucket string) (*integrationS3, *httpt
 				} `xml:"Object"`
 			}
 			_ = xml.Unmarshal(raw, &req)
+			s.deleteCalls.Add(1)
+			var delBuf bytes.Buffer
+			delBuf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
 			s.mu.Lock()
 			for _, obj := range req.Objects {
 				delete(s.objects, obj.Key)
+				fmt.Fprintf(&delBuf, `<Deleted><Key>%s</Key></Deleted>`, obj.Key)
 			}
 			s.mu.Unlock()
+			delBuf.WriteString(`</DeleteResult>`)
 			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+			_, _ = w.Write(delBuf.Bytes())
 
 		case r.Method == http.MethodPut:
 			data, _ := io.ReadAll(r.Body)
+			s.putCalls.Add(1)
 			s.mu.Lock()
 			s.objects[key] = data
 			s.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 
 		case r.Method == http.MethodGet:
+			s.getCalls.Add(1)
 			s.mu.Lock()
 			data, ok := s.objects[key]
 			s.mu.Unlock()

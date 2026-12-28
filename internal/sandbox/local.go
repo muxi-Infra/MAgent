@@ -82,6 +82,11 @@ func NewLocalWorkspaceProvider(cfg config.LocalSandboxConfig) (*LocalWorkspacePr
 	}, nil
 }
 
+// RootDir 返回解析后的本地沙箱隔离根目录。
+func (p *LocalWorkspaceProvider) RootDir() string {
+	return p.rootDir
+}
+
 // pathMapping 描述沙箱内虚拟目录到宿主隔离目录的映射关系。
 type pathMapping struct {
 	virtualPath string
@@ -243,7 +248,8 @@ func (w *localWorkspace) ReadFile(ctx context.Context, rawPath string) ([]byte, 
 		return nil, fmt.Errorf("sandbox: path %q escapes allowed root via symlink", rawPath)
 	}
 
-	f, err := os.Open(resolved)
+	// 以 O_NONBLOCK 打开避免命中命名管道（FIFO）时永久阻塞并锁死读锁，再经 f.Stat 严格校验常规文件。
+	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: open %q: %w", rawPath, err)
 	}
@@ -296,10 +302,7 @@ func (w *localWorkspace) WriteFile(ctx context.Context, rawPath string, data []b
 	if !ok {
 		return fmt.Errorf("sandbox: write path %q is outside /workspace", rawPath)
 	}
-	if mapping.readOnly {
-		return fmt.Errorf("sandbox: cannot write to read-only mount %q", mapping.virtualPath)
-	}
-	if mapping.virtualPath != virtualWorkspaceRoot && !strings.HasPrefix(mapping.virtualPath, virtualWorkspaceRoot+"/") {
+	if mapping.readOnly || mapping.virtualPath != virtualWorkspaceRoot {
 		return fmt.Errorf("sandbox: write path %q is outside /workspace", rawPath)
 	}
 	if rel == "" {
@@ -435,7 +438,7 @@ func (w *localWorkspace) Exec(ctx context.Context, req runtime.ExecRequest) (run
 	return res, err
 }
 
-// Clean 清空 /workspace 内全部文件并保留空目录与只读挂载。
+// Clean 清空 /workspace 内全部文件并保留空目录与只读挂载，在等待在途 Exec 结束后再执行清场。
 func (w *localWorkspace) Clean(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -444,6 +447,9 @@ func (w *localWorkspace) Clean(ctx context.Context) error {
 	defer w.mu.Unlock()
 	if w.closed {
 		return errLocalWorkspaceClosed
+	}
+	if err := w.waitInFlight(ctx); err != nil {
+		return err
 	}
 
 	_ = os.Chmod(w.workspaceDir, 0o700)
@@ -475,6 +481,20 @@ func (w *localWorkspace) Close() error {
 
 	w.inFlight.Wait()
 	return removeAllForce(w.runDir)
+}
+
+func (w *localWorkspace) waitInFlight(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		w.inFlight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (w *localWorkspace) execEnv() []string {
@@ -515,7 +535,7 @@ func normalizeMountPath(raw string) (string, error) {
 		return "", fmt.Errorf("must not contain '..'")
 	}
 	cleaned := posixpath.Clean(raw)
-	if cleaned == "/" || cleaned == virtualWorkspaceRoot {
+	if cleaned == "/" || cleaned == virtualWorkspaceRoot || strings.HasPrefix(cleaned, virtualWorkspaceRoot+"/") {
 		return "", fmt.Errorf("cannot mount at %q", cleaned)
 	}
 	return cleaned, nil
@@ -726,13 +746,20 @@ func removeAllForce(root string) error {
 	return os.RemoveAll(root)
 }
 
-// rewriteVirtualPaths 仅在路径 token 边界处把虚拟挂载前缀重写为本地隔离目录，避免误伤 URL 等普通子串。
+// rewriteVirtualPaths 仅在路径 token 边界处把虚拟挂载前缀重写为本地隔离目录，
+// 并根据当前单/双引号上下文转义含空白或特殊字符的宿主路径，避免断词或误伤 URL 子串。
 func rewriteVirtualPaths(cmd string, mappings []pathMapping) string {
 	if len(mappings) == 0 || cmd == "" {
 		return cmd
 	}
+	const (
+		quoteNone   = 0
+		quoteSingle = 1
+		quoteDouble = 2
+	)
 	var out strings.Builder
 	out.Grow(len(cmd))
+	quote := quoteNone
 	for i := 0; i < len(cmd); {
 		if i == 0 || isPathBoundaryBefore(cmd[i-1]) {
 			matched := false
@@ -740,7 +767,7 @@ func rewriteVirtualPaths(cmd string, mappings []pathMapping) string {
 				if strings.HasPrefix(cmd[i:], m.virtualPath) {
 					end := i + len(m.virtualPath)
 					if end == len(cmd) || isPathBoundaryAfter(cmd[end]) {
-						out.WriteString(m.hostDir)
+						out.WriteString(formatHostDirForShell(m.hostDir, quote))
 						i = end
 						matched = true
 						break
@@ -751,10 +778,83 @@ func rewriteVirtualPaths(cmd string, mappings []pathMapping) string {
 				continue
 			}
 		}
-		out.WriteByte(cmd[i])
+
+		ch := cmd[i]
+		switch quote {
+		case quoteNone:
+			if ch == '\\' && i+1 < len(cmd) {
+				out.WriteByte(ch)
+				out.WriteByte(cmd[i+1])
+				i += 2
+				continue
+			}
+			switch ch {
+			case '\'':
+				quote = quoteSingle
+			case '"':
+				quote = quoteDouble
+			}
+		case quoteSingle:
+			if ch == '\'' {
+				quote = quoteNone
+			}
+		case quoteDouble:
+			if ch == '\\' && i+1 < len(cmd) {
+				out.WriteByte(ch)
+				out.WriteByte(cmd[i+1])
+				i += 2
+				continue
+			}
+			if ch == '"' {
+				quote = quoteNone
+			}
+		}
+		out.WriteByte(ch)
 		i++
 	}
 	return out.String()
+}
+
+func formatHostDirForShell(hostDir string, quote int) string {
+	switch quote {
+	case 1: // 单引号内部仅需转义单引号本身。
+		return strings.ReplaceAll(hostDir, "'", `'\''`)
+	case 2: // 双引号内部转义可能被 shell 展开的元字符。
+		var b strings.Builder
+		b.Grow(len(hostDir))
+		for i := 0; i < len(hostDir); i++ {
+			switch hostDir[i] {
+			case '\\', '"', '$', '`':
+				b.WriteByte('\\')
+			}
+			b.WriteByte(hostDir[i])
+		}
+		return b.String()
+	default:
+		if isShellSafeUnquoted(hostDir) {
+			return hostDir
+		}
+		return "'" + strings.ReplaceAll(hostDir, "'", `'\''`) + "'"
+	}
+}
+
+func isShellSafeUnquoted(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '/', '.', '_', '-', '+', '@', ':':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func isPathBoundaryBefore(b byte) bool {

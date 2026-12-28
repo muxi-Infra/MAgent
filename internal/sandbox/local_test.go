@@ -3,10 +3,12 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -228,17 +230,19 @@ func TestLocalWorkspaceMountsIsolationReadOnlyAndCleanPreservation(t *testing.T)
 		t.Fatal("expected missing HostPath to fail Open")
 	}
 
-	// 非法或重叠 MountPath 必须报错。
+	// 非法或重叠 MountPath 必须报错（包括嵌套在 /workspace 下的路径，保证相对/绝对路径语义一致）。
 	for _, badMounts := range [][]runtime.WorkspaceMount{
 		{{HostPath: skillsHost, MountPath: "/../skills", ReadOnly: true}},
 		{{HostPath: skillsHost, MountPath: "skills", ReadOnly: true}},
 		{{HostPath: skillsHost, MountPath: "/workspace", ReadOnly: true}},
+		{{HostPath: nestedHost, MountPath: "/workspace/.skills", ReadOnly: true}},
 		{
 			{HostPath: skillsHost, MountPath: "/skills", ReadOnly: true},
 			{HostPath: nestedHost, MountPath: "/skills/sub", ReadOnly: true},
 		},
 	} {
-		if _, err := p.Open(ctx, runtime.WorkspaceOpenRequest{Mounts: badMounts}); err == nil {
+		if badWS, err := p.Open(ctx, runtime.WorkspaceOpenRequest{Mounts: badMounts}); err == nil {
+			_ = badWS.Close()
 			t.Errorf("expected invalid mounts %+v to fail Open", badMounts)
 		}
 	}
@@ -246,7 +250,7 @@ func TestLocalWorkspaceMountsIsolationReadOnlyAndCleanPreservation(t *testing.T)
 	ws, err := p.Open(ctx, runtime.WorkspaceOpenRequest{
 		Mounts: []runtime.WorkspaceMount{
 			{HostPath: skillsHost, MountPath: "/skills", ReadOnly: true},
-			{HostPath: nestedHost, MountPath: "/workspace/.skills", ReadOnly: true},
+			{HostPath: nestedHost, MountPath: "/official", ReadOnly: true},
 		},
 	})
 	if err != nil {
@@ -262,21 +266,21 @@ func TestLocalWorkspaceMountsIsolationReadOnlyAndCleanPreservation(t *testing.T)
 	if _, err := ws.ReadFile(ctx, "/skills/escape.txt"); err == nil {
 		t.Fatal("expected escaping symlink inside mount to be skipped")
 	}
-	gotNested, err := ws.ReadFile(ctx, "/workspace/.skills/guide.txt")
-	if err != nil || string(gotNested) != "nested-guide" {
-		t.Fatalf("ReadFile(/workspace/.skills/guide.txt) = (%q, %v)", gotNested, err)
+	gotOfficial, err := ws.ReadFile(ctx, "/official/guide.txt")
+	if err != nil || string(gotOfficial) != "nested-guide" {
+		t.Fatalf("ReadFile(/official/guide.txt) = (%q, %v)", gotOfficial, err)
 	}
 
-	// 2) WriteFile 拒绝写入只读挂载（包括嵌套在 /workspace 下的只读挂载）。
+	// 2) WriteFile 拒绝写入只读挂载。
 	if err := ws.WriteFile(ctx, "/skills/demo/SKILL.md", []byte("tampered")); err == nil {
 		t.Fatal("WriteFile into /skills should fail")
 	}
-	if err := ws.WriteFile(ctx, "/workspace/.skills/guide.txt", []byte("tampered")); err == nil {
-		t.Fatal("WriteFile into /workspace/.skills should fail")
+	if err := ws.WriteFile(ctx, "/official/guide.txt", []byte("tampered")); err == nil {
+		t.Fatal("WriteFile into /official should fail")
 	}
 
 	// 3) Exec 可通过虚拟路径与 SKILLS_DIR 访问挂载，且无法修改宿主目录。
-	res, err := ws.Exec(ctx, runtime.ExecRequest{Command: `cat /skills/demo/SKILL.md && echo "" && test -f "$SKILLS_DIR/demo/SKILL.md" && cat /workspace/.skills/guide.txt`})
+	res, err := ws.Exec(ctx, runtime.ExecRequest{Command: `cat /skills/demo/SKILL.md && echo "" && test -f "$SKILLS_DIR/demo/SKILL.md" && cat /official/guide.txt`})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Exec reading mounts failed: res=%+v err=%v", res, err)
 	}
@@ -304,8 +308,8 @@ func TestLocalWorkspaceMountsIsolationReadOnlyAndCleanPreservation(t *testing.T)
 	if gotAfter, err := ws.ReadFile(ctx, "/skills/demo/SKILL.md"); err != nil || string(gotAfter) != "# Demo Skill" {
 		t.Fatalf("Clean should preserve /skills mount, got=(%q, %v)", gotAfter, err)
 	}
-	if gotNestedAfter, err := ws.ReadFile(ctx, "/workspace/.skills/guide.txt"); err != nil || string(gotNestedAfter) != "nested-guide" {
-		t.Fatalf("Clean should preserve /workspace/.skills mount, got=(%q, %v)", gotNestedAfter, err)
+	if gotOfficialAfter, err := ws.ReadFile(ctx, "/official/guide.txt"); err != nil || string(gotOfficialAfter) != "nested-guide" {
+		t.Fatalf("Clean should preserve /official mount, got=(%q, %v)", gotOfficialAfter, err)
 	}
 }
 
@@ -431,8 +435,8 @@ func TestLocalWorkspaceConcurrentCloseCancelsInFlightExec(t *testing.T) {
 
 func TestRewriteVirtualPathsBoundaries(t *testing.T) {
 	mappings := []pathMapping{
-		{virtualPath: "/workspace/.skills", hostDir: "/tmp/run/mounts/m0"},
 		{virtualPath: "/workspace", hostDir: "/tmp/run/workspace"},
+		{virtualPath: "/official", hostDir: "/tmp/run/mounts/m0"},
 		{virtualPath: "/skills", hostDir: "/tmp/run/mounts/m1"},
 	}
 
@@ -449,7 +453,7 @@ func TestRewriteVirtualPathsBoundaries(t *testing.T) {
 			want: "cat '/tmp/run/workspace/a.part.0' > '/tmp/run/workspace/a'",
 		},
 		{
-			in:   "cat /workspace/.skills/guide.md",
+			in:   "cat /official/guide.md",
 			want: "cat /tmp/run/mounts/m0/guide.md",
 		},
 		{
@@ -468,6 +472,13 @@ func TestRewriteVirtualPathsBoundaries(t *testing.T) {
 			t.Errorf("rewriteVirtualPaths(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
 		}
 	}
+
+	spaced := []pathMapping{
+		{virtualPath: "/workspace", hostDir: "/tmp/my sandbox/workspace"},
+	}
+	if got := rewriteVirtualPaths(`cat /workspace/a.txt '/workspace/b.txt' "/workspace/c.txt"`, spaced); got != `cat '/tmp/my sandbox/workspace'/a.txt '/tmp/my sandbox/workspace/b.txt' "/tmp/my sandbox/workspace/c.txt"` {
+		t.Fatalf("unexpected spaced rewrite: %q", got)
+	}
 }
 
 func TestCappedBufferExactBoundary(t *testing.T) {
@@ -484,5 +495,146 @@ func TestCappedBufferExactBoundary(t *testing.T) {
 	}
 	if len(buf.String()) > 64 || !strings.HasSuffix(buf.String(), execOutputTruncSuffix) {
 		t.Fatalf("overflow output not capped cleanly: %q", buf.String())
+	}
+}
+
+func TestLocalWorkspaceReadFileRejectsFIFOWithoutBlocking(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewLocalWorkspaceProvider(config.LocalSandboxConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := p.Open(ctx, runtime.WorkspaceOpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+
+	fifoPath := filepath.Join(ws.(*localWorkspace).workspaceDir, "pipe")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo failed: %v", err)
+	}
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, err := ws.ReadFile(ctx, "/workspace/pipe")
+		readErrCh <- err
+	}()
+
+	select {
+	case err := <-readErrCh:
+		if err == nil {
+			t.Fatal("expected ReadFile on FIFO to return error")
+		}
+	case <-time.After(1 * time.Second):
+		// 解除可能卡住的阻塞 open 以便测试进程退出。
+		f, _ := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatal("ReadFile blocked on FIFO instead of rejecting immediately")
+	}
+}
+
+func TestLocalWorkspaceExecWithSpacedRootDir(t *testing.T) {
+	ctx := context.Background()
+	spacedRoot := filepath.Join(t.TempDir(), "my sandbox root")
+	skillsHost := filepath.Join(t.TempDir(), "my skills host")
+	if err := os.MkdirAll(filepath.Join(skillsHost, "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillsHost, "demo", "SKILL.md"), []byte("spaced-skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := NewLocalWorkspaceProvider(config.LocalSandboxConfig{RootDir: spacedRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := p.Open(ctx, runtime.WorkspaceOpenRequest{
+		Mounts: []runtime.WorkspaceMount{{HostPath: skillsHost, MountPath: "/skills", ReadOnly: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+
+	if err := ws.WriteFile(ctx, "/workspace/a.txt", []byte("spaced-ws")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 同时验证无引号、单引号与双引号三种上下文均不会因 rootDir 含空格断词。
+	cmd := `cat /workspace/a.txt && echo "" && cat '/workspace/a.txt' && echo "" && cat "/workspace/a.txt" && echo "" && cat /skills/demo/SKILL.md`
+	res, err := ws.Exec(ctx, runtime.ExecRequest{Command: cmd})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("Exec with spaced rootDir failed: res=%+v err=%v", res, err)
+	}
+	if strings.Count(res.Stdout, "spaced-ws") != 3 || !strings.Contains(res.Stdout, "spaced-skill") {
+		t.Fatalf("unexpected stdout with spaced rootDir: %q", res.Stdout)
+	}
+}
+
+func TestLocalWorkspaceCleanWaitsForInFlightExec(t *testing.T) {
+	ctx := context.Background()
+	p, err := NewLocalWorkspaceProvider(config.LocalSandboxConfig{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := p.Open(ctx, runtime.WorkspaceOpenRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+
+	startedPath := filepath.Join(ws.(*localWorkspace).workspaceDir, "started")
+	execDone := make(chan runtime.ExecResult, 1)
+	execErrCh := make(chan error, 1)
+	go func() {
+		res, err := ws.Exec(ctx, runtime.ExecRequest{
+			Command: "echo running > /workspace/started && sleep 0.25 && test -f /workspace/started && echo ok > /workspace/finished",
+			Timeout: 5 * time.Second,
+		})
+		if err != nil {
+			execErrCh <- err
+			return
+		}
+		execDone <- res
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(startedPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(startedPath); err != nil {
+		t.Fatalf("exec did not create started marker in time: %v", err)
+	}
+
+	// 带超时的 Clean 应响应取消；正常 Clean 应等待在途 Exec 完成后再清场。
+	cancelCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	if err := ws.(runtime.WorkspaceCleaner).Clean(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected Clean with short timeout to return DeadlineExceeded while Exec runs, got %v", err)
+	}
+
+	if err := ws.(runtime.WorkspaceCleaner).Clean(ctx); err != nil {
+		t.Fatalf("Clean after waiting for Exec failed: %v", err)
+	}
+
+	select {
+	case err := <-execErrCh:
+		t.Fatalf("in-flight Exec errored during Clean: %v", err)
+	case res := <-execDone:
+		if res.ExitCode != 0 {
+			t.Fatalf("in-flight Exec lost its workspace file during Clean: res=%+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Exec did not complete before Clean returned")
+	}
+
+	if _, err := ws.ReadFile(ctx, "/workspace/finished"); err == nil {
+		t.Fatal("expected /workspace/finished to be removed by Clean")
 	}
 }

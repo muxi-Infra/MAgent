@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -16,13 +17,14 @@ import (
 
 const runtimeDrainCloseTimeout = 5 * time.Second
 
-type watchKind string
+type watchKind uint8
 
 const (
-	watchKindMain   watchKind = "main"
-	watchKindPrompt watchKind = "prompt"
-	watchKindSchema watchKind = "schema"
-	watchKindSkill  watchKind = "skill"
+	watchKindMain watchKind = iota
+	watchKindPrompt
+	watchKindSchema
+	watchKindSkill
+	watchKindCount
 )
 
 type listenKey struct {
@@ -84,6 +86,11 @@ func (e *runtimeEntry) tryAcquire() bool {
 	return true
 }
 
+func (e *runtimeEntry) finishClose(onClose func(*runtimeEntry)) {
+	onClose(e)
+	close(e.drainedCh)
+}
+
 func (e *runtimeEntry) release(onClose func(*runtimeEntry)) {
 	e.leaseMu.Lock()
 	if e.refs > 0 {
@@ -94,10 +101,8 @@ func (e *runtimeEntry) release(onClose func(*runtimeEntry)) {
 		e.closed = true
 	}
 	e.leaseMu.Unlock()
-
 	if shouldClose {
-		onClose(e)
-		close(e.drainedCh)
+		e.finishClose(onClose)
 	}
 }
 
@@ -109,13 +114,10 @@ func (e *runtimeEntry) retire(onClose func(*runtimeEntry)) bool {
 		e.closed = true
 	}
 	e.leaseMu.Unlock()
-
 	if shouldClose {
-		onClose(e)
-		close(e.drainedCh)
-		return true
+		e.finishClose(onClose)
 	}
-	return false
+	return shouldClose
 }
 
 // appSlot 持有单个业务线的串行操作锁、单调递增提交代际号、当前激活实例与同步错误信息。
@@ -127,23 +129,18 @@ type appSlot struct {
 	viewSeq atomic.Uint64
 
 	// stateMu 仅保护内存指针、epoch 与状态字段读写，持锁期间不做任何网络或磁盘 I/O。
-	stateMu         sync.RWMutex
-	epoch           uint64
-	active          *runtimeEntry
-	activeConfigID  int64
-	lastReloadError string
-	promptSyncError string
-	schemaSyncError string
-	skillSyncError  string
-	watched         []listenKey
-	lastSkillCheck  time.Time
+	stateMu        sync.RWMutex
+	epoch          uint64
+	active         *runtimeEntry
+	activeConfigID int64
+	syncErrors     [watchKindCount]string
+	watched        []listenKey
+	lastSkillCheck time.Time
 
 	skillChecking atomic.Bool
 }
 
-func (s *appSlot) nextViewID() uint64 {
-	return s.viewSeq.Add(1)
-}
+func (s *appSlot) nextViewID() uint64 { return s.viewSeq.Add(1) }
 
 func (s *appSlot) currentEpoch() uint64 {
 	s.stateMu.RLock()
@@ -155,28 +152,16 @@ func (s *appSlot) currentEpoch() uint64 {
 func (s *appSlot) setReloadFailure(configID int64, msg string) {
 	s.stateMu.Lock()
 	s.activeConfigID = configID
-	s.lastReloadError = msg
-	s.stateMu.Unlock()
-}
-
-func (s *appSlot) setLastReloadError(msg string) {
-	s.stateMu.Lock()
-	s.lastReloadError = msg
+	s.syncErrors[watchKindMain] = msg
 	s.stateMu.Unlock()
 }
 
 func (s *appSlot) setSyncError(kind watchKind, msg string) {
-	s.stateMu.Lock()
-	switch kind {
-	case watchKindPrompt:
-		s.promptSyncError = msg
-	case watchKindSchema:
-		s.schemaSyncError = msg
-	case watchKindSkill:
-		s.skillSyncError = msg
-	default:
-		s.lastReloadError = msg
+	if kind >= watchKindCount {
+		kind = watchKindMain
 	}
+	s.stateMu.Lock()
+	s.syncErrors[kind] = msg
 	s.stateMu.Unlock()
 }
 
@@ -188,18 +173,16 @@ func (r *AppRegistry) getSlot(appID string) *appSlot {
 }
 
 func (r *AppRegistry) getOrCreateSlot(appID string) *appSlot {
-	r.mu.RLock()
-	slot := r.apps[appID]
-	r.mu.RUnlock()
-	if slot != nil {
+	if slot := r.getSlot(appID); slot != nil {
 		return slot
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if slot = r.apps[appID]; slot == nil {
-		slot = &appSlot{}
-		r.apps[appID] = slot
+	if slot := r.apps[appID]; slot != nil {
+		return slot
 	}
+	slot := &appSlot{}
+	r.apps[appID] = slot
 	return slot
 }
 
@@ -216,12 +199,7 @@ func (r *AppRegistry) acquireEntry(appID string) (*runtimeEntry, func(), error) 
 		return nil, nil, fmt.Errorf("%w: app %q has no active runtime", ErrNotReady, appID)
 	}
 	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			entry.release(r.closeRuntimeEntry)
-		})
-	}
-	return entry, release, nil
+	return entry, func() { once.Do(func() { entry.release(r.closeRuntimeEntry) }) }, nil
 }
 
 type builtRuntime struct {
@@ -244,7 +222,6 @@ type commitOptions struct {
 
 // commitBuiltRuntimeLocked 在调用方持有 slot.opMu 的前提下统一执行：
 // 关闭检查 -> 最新业务态/代际校验 -> 写库 SetActiveConfig -> 落快照 -> 原子替换指针 -> 同步监听 -> 排空旧实例。
-// 任意前置校验未通过时立即丢弃 candidate，绝不污染快照、DB active_config_id 或 Nacos 监听。
 func (r *AppRegistry) commitBuiltRuntimeLocked(
 	ctx context.Context,
 	slot *appSlot,
@@ -306,10 +283,7 @@ func (r *AppRegistry) commitBuiltRuntimeLocked(
 	oldEntry := slot.active
 	slot.active = built.entry
 	slot.activeConfigID = built.entry.configID
-	slot.lastReloadError = ""
-	slot.promptSyncError = ""
-	slot.schemaSyncError = ""
-	slot.skillSyncError = ""
+	slot.syncErrors = [watchKindCount]string{}
 	slot.lastSkillCheck = r.now().UTC()
 	slot.stateMu.Unlock()
 
@@ -328,28 +302,25 @@ func (r *AppRegistry) detachActiveRuntimeLocked(slot *appSlot) {
 	oldEntry := slot.active
 	slot.active = nil
 	slot.stateMu.Unlock()
-
 	if oldEntry != nil {
 		r.retireEntry(oldEntry)
 	}
 }
 
 func (r *AppRegistry) discardBuiltRuntime(built *builtRuntime) {
-	if built == nil || built.entry == nil {
-		return
+	if built != nil && built.entry != nil {
+		r.closeRuntimeEntry(built.entry)
 	}
-	r.closeRuntimeEntry(built.entry)
 }
 
 func (r *AppRegistry) retireEntry(entry *runtimeEntry) {
 	if entry == nil {
 		return
 	}
-	// 先登记进 r.retired 再调 retire，消除 retire 解锁后与最后一次 release 并发关闭导致条目永久残留的竞态。
+	// 先登记进 r.retired 再调 retire，消除并发最后一次 release 导致条目残留的竞态。
 	r.mu.Lock()
 	r.retired[entry] = struct{}{}
 	r.mu.Unlock()
-
 	entry.retire(r.closeRuntimeEntry)
 }
 
@@ -368,17 +339,13 @@ func (r *AppRegistry) closeRuntimeEntry(entry *runtimeEntry) {
 	if len(entry.skillCacheDirs) > 0 {
 		r.skillCache.releaseCacheDirs(entry.skillCacheDirs)
 	}
-
 	r.mu.Lock()
 	delete(r.retired, entry)
 	r.mu.Unlock()
 }
 
 func (r *AppRegistry) forceCloseEntry(ctx context.Context, entry *runtimeEntry) {
-	if entry == nil {
-		return
-	}
-	if entry.retire(r.closeRuntimeEntry) {
+	if entry == nil || entry.retire(r.closeRuntimeEntry) {
 		return
 	}
 	select {
@@ -386,16 +353,14 @@ func (r *AppRegistry) forceCloseEntry(ctx context.Context, entry *runtimeEntry) 
 		return
 	case <-ctx.Done():
 	}
-
 	entry.leaseMu.Lock()
-	alreadyClosed := entry.closed
-	if !alreadyClosed {
+	shouldClose := !entry.closed
+	if shouldClose {
 		entry.closed = true
 	}
 	entry.leaseMu.Unlock()
-	if !alreadyClosed {
-		r.closeRuntimeEntry(entry)
-		close(entry.drainedCh)
+	if shouldClose {
+		entry.finishClose(r.closeRuntimeEntry)
 	}
 }
 
@@ -407,11 +372,10 @@ func (r *AppRegistry) syncListenersForSlot(appID string, slot *appSlot, targets 
 	desired := make(map[listenKey]watchKind, len(targets))
 	newKeys := make([]listenKey, 0, len(targets))
 	for _, t := range targets {
-		if _, dup := desired[t.key]; dup {
-			continue
+		if _, dup := desired[t.key]; !dup {
+			desired[t.key] = t.kind
+			newKeys = append(newKeys, t.key)
 		}
-		desired[t.key] = t.kind
-		newKeys = append(newKeys, t.key)
 	}
 
 	for _, oldKey := range oldKeys {
@@ -419,13 +383,13 @@ func (r *AppRegistry) syncListenersForSlot(appID string, slot *appSlot, targets 
 			r.hub.unsubscribe(oldKey, appID)
 		}
 	}
-	for _, t := range targets {
-		kind := desired[t.key]
-		if err := r.hub.subscribe(t.key, appID, func(_ string) {
+	for _, key := range newKeys {
+		kind := desired[key]
+		if err := r.hub.subscribe(key, appID, func(_ string) {
 			r.triggerAsyncReload(appID, kind)
 		}); err != nil {
 			slog.Warn("registry: subscribe nacos config failed",
-				"app_id", appID, "namespace", t.key.Namespace, "group", t.key.Group, "data_id", t.key.DataID, "error", err)
+				"app_id", appID, "namespace", key.Namespace, "group", key.Group, "data_id", key.DataID, "error", err)
 			slot.setSyncError(kind, err.Error())
 		}
 	}
@@ -435,22 +399,29 @@ func (r *AppRegistry) syncListenersForSlot(appID string, slot *appSlot, targets 
 	slot.stateMu.Unlock()
 }
 
-func (r *AppRegistry) triggerAsyncReload(appID string, kind watchKind) {
-	// 必须在 r.mu.RLock 内确认 !r.closed 并立即 bgWG.Add(1)，防止与 CloseAll 的 bgWG.Wait() 形成竞态。
+// spawnBg 在 r.mu.RLock 下统一检查 !r.closed、执行可选前置守卫并登记 bgWG，消除与 CloseAll 的竞态。
+func (r *AppRegistry) spawnBg(timeout time.Duration, guard func() bool, fn func(ctx context.Context)) bool {
 	r.mu.RLock()
-	if r.closed {
+	if r.closed || (guard != nil && !guard()) {
 		r.mu.RUnlock()
-		return
+		return false
 	}
 	r.bgWG.Add(1)
 	r.mu.RUnlock()
 
 	go func() {
 		defer r.bgWG.Done()
-		ctx, cancel := context.WithTimeout(r.bgCtx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.bgCtx, timeout)
 		defer cancel()
-		r.reloadActiveConfig(ctx, appID, kind, false)
+		fn(ctx)
 	}()
+	return true
+}
+
+func (r *AppRegistry) triggerAsyncReload(appID string, kind watchKind) {
+	r.spawnBg(30*time.Second, nil, func(ctx context.Context) {
+		r.reloadActiveConfig(ctx, appID, kind, false)
+	})
 }
 
 // reloadActiveConfig 执行锁外预编译与探针、锁内校验 epoch/状态并原子热切换，失败保留旧 Runtime。
@@ -475,14 +446,12 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 		return
 	}
 
-	// 锁外完成新 Runtime 编译与全部 optional: false MCP 探针，绝不在持锁期阻塞 I/O。
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: false,
-		probeRequiredMCPs:    true,
-		allowSkillFetch:      true,
-		forceSkillRefresh:    forceSkillRefresh,
-		viewID:               slot.nextViewID(),
-		configSource:         configSourceLive,
+		probeRequiredMCPs: true,
+		allowSkillFetch:   true,
+		forceSkillRefresh: forceSkillRefresh,
+		viewID:            slot.nextViewID(),
+		configSource:      configSourceLive,
 	})
 	if err != nil {
 		slot.setSyncError(kind, err.Error())
@@ -491,7 +460,6 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 
 	slot.opMu.Lock()
 	defer slot.opMu.Unlock()
-
 	_, _ = r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
 		persistSnapshot:     true,
 		syncListeners:       true,
@@ -502,55 +470,40 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 }
 
 func (r *AppRegistry) maybeTriggerSkillTTL(appID string) {
-	if r.deps.SkillClient == nil {
-		return
-	}
 	ttl := r.deps.Config.Nacos.SkillTTL
-	if ttl <= 0 {
+	if r.deps.SkillClient == nil || ttl <= 0 {
 		return
 	}
 
-	// 在同一把 r.mu.RLock 内检查 closed、读取 slot 并登记 bgWG，彻底消除与 CloseAll 的 WaitGroup 竞态。
-	r.mu.RLock()
-	if r.closed {
-		r.mu.RUnlock()
-		return
-	}
-	slot := r.apps[appID]
-	if slot == nil {
-		r.mu.RUnlock()
-		return
-	}
-	now := r.now().UTC()
-	slot.stateMu.RLock()
-	entry := slot.active
-	lastCheck := slot.lastSkillCheck
-	slot.stateMu.RUnlock()
-	if entry == nil || len(entry.skillRefs) == 0 || (!lastCheck.IsZero() && now.Sub(lastCheck) < ttl) {
-		r.mu.RUnlock()
-		return
-	}
-	if !slot.skillChecking.CompareAndSwap(false, true) {
-		r.mu.RUnlock()
-		return
-	}
-	r.bgWG.Add(1)
-	r.mu.RUnlock()
-
-	refs := slices.Clone(entry.skillRefs)
-	go func() {
-		defer r.bgWG.Done()
+	var (
+		slot *appSlot
+		refs []skillRef
+	)
+	r.spawnBg(30*time.Second, func() bool {
+		slot = r.apps[appID]
+		if slot == nil {
+			return false
+		}
+		slot.stateMu.RLock()
+		entry, lastCheck := slot.active, slot.lastSkillCheck
+		slot.stateMu.RUnlock()
+		if entry == nil || len(entry.skillRefs) == 0 || (!lastCheck.IsZero() && r.now().UTC().Sub(lastCheck) < ttl) {
+			return false
+		}
+		if !slot.skillChecking.CompareAndSwap(false, true) {
+			return false
+		}
+		refs = slices.Clone(entry.skillRefs)
+		return true
+	}, func(ctx context.Context) {
 		defer slot.skillChecking.Store(false)
-
-		ctx, cancel := context.WithTimeout(r.bgCtx, 30*time.Second)
-		defer cancel()
 
 		changed := false
 		for _, ref := range refs {
 			ver, err := r.deps.SkillClient.ResolveVersion(ctx, ref.Namespace, ref.Group, ref.Name)
 			if err != nil {
-				slot.setSyncError(watchKindSkill, fmt.Sprintf("resolve skill %q version: %v", ref.Name, err))
 				slot.stateMu.Lock()
+				slot.syncErrors[watchKindSkill] = fmt.Sprintf("resolve skill %q version: %v", ref.Name, err)
 				slot.lastSkillCheck = r.now().UTC()
 				slot.stateMu.Unlock()
 				return
@@ -563,15 +516,14 @@ func (r *AppRegistry) maybeTriggerSkillTTL(appID string) {
 		slot.stateMu.Lock()
 		slot.lastSkillCheck = r.now().UTC()
 		if !changed {
-			slot.skillSyncError = ""
+			slot.syncErrors[watchKindSkill] = ""
 		}
 		slot.stateMu.Unlock()
 
 		if changed {
-			// 使用 watchKindSkill，确保下载或编译失败准确写入 skill_sync_error 而非 last_reload_error。
 			r.reloadActiveConfig(ctx, appID, watchKindSkill, true)
 		}
-	}()
+	})
 }
 
 // listenEntry 串行化单个 listenKey 对应的底层 ListenConfig/CancelListenConfig 生命周期，
@@ -591,34 +543,25 @@ type listenHub struct {
 }
 
 func newListenHub(client ConfigClient) *listenHub {
-	return &listenHub{
-		client:  client,
-		entries: make(map[listenKey]*listenEntry),
-	}
-}
-
-func (h *listenHub) getOrCreateEntry(key listenKey) (*listenEntry, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return nil, false
-	}
-	e, ok := h.entries[key]
-	if !ok {
-		e = &listenEntry{subs: make(map[string]func(string))}
-		h.entries[key] = e
-	}
-	return e, true
+	return &listenHub{client: client, entries: make(map[listenKey]*listenEntry)}
 }
 
 func (h *listenHub) subscribe(key listenKey, appID string, cb func(string)) error {
 	if h == nil || h.client == nil {
 		return nil
 	}
-	e, ok := h.getOrCreateEntry(key)
-	if !ok {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		return nil
 	}
+	e, ok := h.entries[key]
+	if !ok {
+		e = &listenEntry{subs: make(map[string]func(string))}
+		h.entries[key] = e
+	}
+	h.mu.Unlock()
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -648,16 +591,21 @@ func (h *listenHub) dispatch(key listenKey, content string) {
 	if e == nil {
 		return
 	}
-
 	e.mu.Lock()
 	callbacks := make([]func(string), 0, len(e.subs))
 	for _, cb := range e.subs {
 		callbacks = append(callbacks, cb)
 	}
 	e.mu.Unlock()
-
 	for _, cb := range callbacks {
 		cb(content)
+	}
+}
+
+func (h *listenHub) cancelEntryLocked(key listenKey, e *listenEntry) {
+	if e.active {
+		_ = h.client.CancelListenConfig(context.Background(), key.Namespace, key.Group, key.DataID)
+		e.active = false
 	}
 }
 
@@ -671,12 +619,10 @@ func (h *listenHub) unsubscribe(key listenKey, appID string) {
 	if e == nil {
 		return
 	}
-
 	e.mu.Lock()
 	delete(e.subs, appID)
-	if len(e.subs) == 0 && e.active {
-		_ = h.client.CancelListenConfig(context.Background(), key.Namespace, key.Group, key.DataID)
-		e.active = false
+	if len(e.subs) == 0 {
+		h.cancelEntryLocked(key, e)
 	}
 	e.mu.Unlock()
 }
@@ -687,27 +633,15 @@ func (h *listenHub) closeAll() {
 	}
 	h.mu.Lock()
 	h.closed = true
-	pairs := make([]struct {
-		key   listenKey
-		entry *listenEntry
-	}, 0, len(h.entries))
-	for k, e := range h.entries {
-		pairs = append(pairs, struct {
-			key   listenKey
-			entry *listenEntry
-		}{key: k, entry: e})
-	}
+	snapshot := maps.Clone(h.entries)
 	clear(h.entries)
 	h.mu.Unlock()
 
-	for _, p := range pairs {
-		p.entry.mu.Lock()
-		clear(p.entry.subs)
-		if p.entry.active {
-			_ = h.client.CancelListenConfig(context.Background(), p.key.Namespace, p.key.Group, p.key.DataID)
-			p.entry.active = false
-		}
-		p.entry.mu.Unlock()
+	for k, e := range snapshot {
+		e.mu.Lock()
+		clear(e.subs)
+		h.cancelEntryLocked(k, e)
+		e.mu.Unlock()
 	}
 }
 
@@ -727,8 +661,5 @@ func decodeSkillManifest(raw string) ([]skillRef, error) {
 		return nil, nil
 	}
 	var refs []skillRef
-	if err := json.Unmarshal([]byte(raw), &refs); err != nil {
-		return nil, err
-	}
-	return refs, nil
+	return refs, json.Unmarshal([]byte(raw), &refs)
 }

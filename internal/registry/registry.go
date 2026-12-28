@@ -39,9 +39,8 @@ const (
 	configSourceSnapshot = "snapshot"
 	configSourceNone     = "none"
 
-	capabilityScopePublic  = "public"
-	capabilityScopePrivate = "private"
-
+	capabilityScopePublic    = "public"
+	capabilityScopePrivate   = "private"
 	capabilitySourcePlatform = "platform"
 	capabilitySourceNacos    = "nacos"
 	capabilitySourceBuiltin  = "builtin"
@@ -239,11 +238,9 @@ func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
 	ownsCacheDir := false
 	if cacheDir == "" {
 		if tmp, err := os.MkdirTemp("", "magent-registry-cache-*"); err == nil {
-			cacheDir = tmp
-			ownsCacheDir = true
+			cacheDir, ownsCacheDir = tmp, true
 		}
 	}
-
 	return &AppRegistry{
 		deps:         deps,
 		skillCache:   newSkillCache(cacheDir, deps.SkillClient),
@@ -279,7 +276,6 @@ func (r *AppRegistry) ensureCatalog() (*config.ModelCatalog, error) {
 	if cat != nil {
 		return cat, nil
 	}
-
 	r.catalogMu.Lock()
 	defer r.catalogMu.Unlock()
 	if r.catalog != nil {
@@ -302,28 +298,20 @@ func (r *AppRegistry) Start(ctx context.Context) error {
 	if _, err := r.ensureCatalog(); err != nil {
 		return err
 	}
-	if r.deps.Store == nil {
-		r.mu.Lock()
-		r.started = true
-		r.mu.Unlock()
-		return nil
-	}
-
-	apps, err := r.deps.Store.ListActiveApps(ctx)
-	if err != nil {
-		return fmt.Errorf("registry: list active apps on cold start: %w", err)
-	}
-
-	for _, app := range apps {
-		if err := ctx.Err(); err != nil {
-			return err
+	if r.deps.Store != nil {
+		apps, err := r.deps.Store.ListActiveApps(ctx)
+		if err != nil {
+			return fmt.Errorf("registry: list active apps on cold start: %w", err)
 		}
-		if app.ActiveConfigID == nil {
-			continue
+		for _, app := range apps {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if app.ActiveConfigID != nil {
+				r.coldStartApp(ctx, app)
+			}
 		}
-		r.coldStartApp(ctx, app)
 	}
-
 	r.mu.Lock()
 	r.started = true
 	r.mu.Unlock()
@@ -341,38 +329,33 @@ func (r *AppRegistry) coldStartApp(ctx context.Context, app storage.App) {
 	}
 	configID := *app.ActiveConfigID
 
-	cfgRecord, err := r.deps.Store.GetConfig(ctx, app.AppID, configID)
-	if err != nil {
-		r.coldStartFromSnapshot(ctx, slot, app, configID, fmt.Errorf("load active config %d: %w", configID, err))
+	cfgRecord, cfgErr := r.deps.Store.GetConfig(ctx, app.AppID, configID)
+	var (
+		built   *builtRuntime
+		liveErr error
+	)
+	if cfgErr != nil {
+		liveErr = fmt.Errorf("load active config %d: %w", configID, cfgErr)
+	} else {
+		built, liveErr = r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
+			allowSkillFetch: true,
+			viewID:          slot.nextViewID(),
+			configSource:    configSourceLive,
+		})
+	}
+
+	if liveErr == nil {
+		// 冷启动并行探测全部 MCP：既识别 optional: false 离线降级态，又触发后台退避重连 watchLoop。
+		_ = built.entry.rt.ProbeMCPServers(ctx)
+		_, _ = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
+			persistSnapshot: true,
+			syncListeners:   true,
+		})
 		return
 	}
 
-	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: false,
-		probeRequiredMCPs:    false,
-		allowSkillFetch:      true,
-		forceSkillRefresh:    false,
-		viewID:               slot.nextViewID(),
-		configSource:         configSourceLive,
-	})
-	if err != nil {
-		r.coldStartFromSnapshot(ctx, slot, app, configID, err)
-		return
-	}
-
-	// 冷启动统一并行探测全部 MCP：既识别 optional: false 离线降级态，又触发 pkg/runtime/mcp 后台退避重连 watchLoop。
-	_ = built.entry.rt.ProbeMCPServers(ctx)
-
-	_, _ = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
-		persistSnapshot: true,
-		syncListeners:   true,
-	})
-}
-
-func (r *AppRegistry) coldStartFromSnapshot(ctx context.Context, slot *appSlot, app storage.App, configID int64, liveErr error) {
 	slog.WarnContext(ctx, "registry: live cold start failed, attempting snapshot fallback",
 		"app_id", app.AppID, "config_id", configID, "error", liveErr)
-
 	snap, snapErr := r.deps.Store.GetSnapshot(ctx, app.AppID)
 	if snapErr != nil {
 		slot.setReloadFailure(configID, fmt.Sprintf("live load failed (%v); snapshot unavailable (%v)", liveErr, snapErr))
@@ -390,17 +373,14 @@ func (r *AppRegistry) coldStartFromSnapshot(ctx context.Context, slot *appSlot, 
 	}
 
 	_ = built.entry.rt.ProbeMCPServers(ctx)
-	committed, _ := r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
-		persistSnapshot: false,
-		syncListeners:   false,
-	})
+	committed, _ := r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{})
 	if !committed {
 		return
 	}
-	slot.setLastReloadError(liveErr.Error())
+	slot.setSyncError(watchKindMain, liveErr.Error())
 
-	// 降级至快照时，同时为 Nacos 主配置或 inline 配置中引用的 Nacos 提示词/Schema 挂接恢复监听，待 Nacos 恢复自动自愈。
-	if cfgRecord, cfgErr := r.deps.Store.GetConfig(ctx, app.AppID, configID); cfgErr == nil {
+	// 降级至快照时，为 Nacos 主配置或 inline 配置中引用的 Nacos 提示词/Schema 挂接恢复监听以实现自愈。
+	if cfgErr == nil {
 		if recoveryKeys := r.extractRecoveryWatchKeys(app, cfgRecord); len(recoveryKeys) > 0 {
 			r.syncListenersForSlot(app.AppID, slot, recoveryKeys)
 		}
@@ -409,73 +389,58 @@ func (r *AppRegistry) coldStartFromSnapshot(ctx context.Context, slot *appSlot, 
 
 // RuntimeStatus 查询当前业务运行态健康度与同步报错。
 func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeStatus, error) {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return RuntimeStatus{}, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return RuntimeStatus{}, err
 	}
 	slot := r.getSlot(appID)
 	if slot == nil {
-		return RuntimeStatus{
-			ConfigSource: configSourceNone,
-			MCPServers:   []MCPServerStatus{},
-		}, nil
+		return RuntimeStatus{ConfigSource: configSourceNone, MCPServers: []MCPServerStatus{}}, nil
 	}
 
 	slot.stateMu.RLock()
-	entry := slot.active
-	activeConfigID := slot.activeConfigID
-	lastErr := slot.lastReloadError
-	promptErr := slot.promptSyncError
-	schemaErr := slot.schemaSyncError
-	skillErr := slot.skillSyncError
+	entry, activeConfigID, syncErrs := slot.active, slot.activeConfigID, slot.syncErrors
 	slot.stateMu.RUnlock()
 
+	status := RuntimeStatus{
+		ActiveConfigID:  activeConfigID,
+		ConfigSource:    configSourceNone,
+		MCPServers:      []MCPServerStatus{},
+		LastReloadError: syncErrs[watchKindMain],
+		PromptSyncError: syncErrs[watchKindPrompt],
+		SchemaSyncError: syncErrs[watchKindSchema],
+		SkillSyncError:  syncErrs[watchKindSkill],
+	}
 	if entry == nil {
-		return RuntimeStatus{
-			ActiveConfigID:  activeConfigID,
-			Degraded:        activeConfigID > 0 && lastErr != "",
-			ConfigSource:    configSourceNone,
-			MCPServers:      []MCPServerStatus{},
-			LastReloadError: lastErr,
-			PromptSyncError: promptErr,
-			SchemaSyncError: schemaErr,
-			SkillSyncError:  skillErr,
-		}, nil
+		status.Degraded = activeConfigID > 0 && status.LastReloadError != ""
+		return status, nil
 	}
 
 	rtStatus := entry.rt.Status()
-	mcpList := make([]MCPServerStatus, 0, len(rtStatus.MCPServers))
-	degraded := entry.configSource == configSourceSnapshot
+	status.ActiveConfigID = entry.configID
+	status.ConfigSource = entry.configSource
+	status.Degraded = entry.configSource == configSourceSnapshot
+	status.MCPServers = make([]MCPServerStatus, 0, len(rtStatus.MCPServers))
 	for _, srv := range rtStatus.MCPServers {
 		opt := entry.mcpOptional[srv.Name]
 		if !opt && !srv.Ready {
-			degraded = true
+			status.Degraded = true
 		}
-		mcpList = append(mcpList, MCPServerStatus{
+		status.MCPServers = append(status.MCPServers, MCPServerStatus{
 			Name:      srv.Name,
 			Optional:  opt,
 			Ready:     srv.Ready,
 			ToolCount: srv.ToolCount,
 		})
 	}
-
-	return RuntimeStatus{
-		ActiveConfigID:  entry.configID,
-		Degraded:        degraded,
-		ConfigSource:    entry.configSource,
-		MCPServers:      mcpList,
-		LastReloadError: lastErr,
-		PromptSyncError: promptErr,
-		SchemaSyncError: schemaErr,
-		SkillSyncError:  skillErr,
-	}, nil
+	return status, nil
 }
 
 // ListAgents 列出当前业务激活配置下可用 Agent Profile 摘要。
 func (r *AppRegistry) ListAgents(ctx context.Context, appID string) ([]AgentSummary, error) {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return nil, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
 	}
 	entry, release, err := r.acquireEntry(appID)
 	if err != nil {
@@ -502,22 +467,6 @@ func (r *AppRegistry) ListAgents(ctx context.Context, appID string) ([]AgentSumm
 		if p == nil {
 			continue
 		}
-		ready := true
-		if len(allowedModels) > 0 {
-			fullModel := fmt.Sprintf("%s/%s", p.Provider, p.Model)
-			if !slices.Contains(allowedModels, fullModel) {
-				ready = false
-			}
-		}
-		if ready {
-			for _, reqMCP := range entry.profileMCPs[p.Name] {
-				if !mcpReady[reqMCP] {
-					ready = false
-					break
-				}
-			}
-		}
-
 		toolNames := []string{}
 		if ptools, ok := entry.rt.ProfileTools(p.Name); ok {
 			toolNames = make([]string, 0, len(ptools))
@@ -537,7 +486,7 @@ func (r *AppRegistry) ListAgents(ctx context.Context, appID string) ([]AgentSumm
 			Provider:    string(p.Provider),
 			Model:       string(p.Model),
 			Sandbox:     p.Sandbox,
-			Ready:       ready,
+			Ready:       checkProfileReady(p, allowedModels, entry.profileMCPs[p.Name], mcpReady) == nil,
 			Tools:       toolNames,
 			Skills:      skills,
 		})
@@ -547,9 +496,9 @@ func (r *AppRegistry) ListAgents(ctx context.Context, appID string) ([]AgentSumm
 
 // ListSkills 列出当前业务可用 Skill 目录。
 func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSummary, error) {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return nil, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
 	}
 	r.maybeTriggerSkillTTL(appID)
 
@@ -562,12 +511,7 @@ func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSumm
 		}
 		for _, m := range metas {
 			publicNames[m.Name] = struct{}{}
-			out = append(out, SkillSummary{
-				Name:        m.Name,
-				Description: m.Description,
-				Scope:       capabilityScopePublic,
-				Source:      capabilitySourcePlatform,
-			})
+			out = append(out, SkillSummary{Name: m.Name, Description: m.Description, Scope: capabilityScopePublic, Source: capabilitySourcePlatform})
 		}
 	}
 
@@ -581,24 +525,18 @@ func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSumm
 	defer release()
 
 	for _, m := range entry.rt.Skills(ctx) {
-		if _, isPublic := publicNames[m.Name]; isPublic {
-			continue
+		if _, isPublic := publicNames[m.Name]; !isPublic {
+			out = append(out, SkillSummary{Name: m.Name, Description: m.Description, Scope: capabilityScopePrivate, Source: capabilitySourceNacos})
 		}
-		out = append(out, SkillSummary{
-			Name:        m.Name,
-			Description: m.Description,
-			Scope:       capabilityScopePrivate,
-			Source:      capabilitySourceNacos,
-		})
 	}
 	return out, nil
 }
 
 // ListTools 列出当前业务可用 Tool 目录。
 func (r *AppRegistry) ListTools(_ context.Context, appID string) ([]ToolSummary, error) {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return nil, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
 	}
 	entry, release, err := r.acquireEntry(appID)
 	if err != nil {
@@ -620,35 +558,18 @@ func (r *AppRegistry) ListTools(_ context.Context, appID string) ([]ToolSummary,
 func (r *AppRegistry) defaultToolsSummary(appID string) []ToolSummary {
 	out := []ToolSummary{}
 	for _, t := range r.deps.PlatformTools {
-		if t == nil {
-			continue
+		if t != nil {
+			decl := t.Declaration()
+			out = append(out, ToolSummary{Name: decl.Name, Description: decl.Description, Scope: capabilityScopePublic, Source: capabilitySourcePlatform})
 		}
-		decl := t.Declaration()
-		out = append(out, ToolSummary{
-			Name:        decl.Name,
-			Description: decl.Description,
-			Scope:       capabilityScopePublic,
-			Source:      capabilitySourcePlatform,
-		})
 	}
 	if r.deps.Offload != nil {
-		scoped := r.deps.Offload.ForSession(appID, "")
-		if scoped != nil {
+		if scoped := r.deps.Offload.ForSession(appID, ""); scoped != nil {
 			readDecl := tools.NewReadOffloadTool(scoped).Declaration()
-			out = append(out, ToolSummary{
-				Name:        readDecl.Name,
-				Description: readDecl.Description,
-				Scope:       capabilityScopePublic,
-				Source:      capabilitySourceBuiltin,
-			})
+			out = append(out, ToolSummary{Name: readDecl.Name, Description: readDecl.Description, Scope: capabilityScopePublic, Source: capabilitySourceBuiltin})
 			if searcher, ok := scoped.(tools.OffloadSearcher); ok {
 				grepDecl := tools.NewGrepOffloadTool(searcher).Declaration()
-				out = append(out, ToolSummary{
-					Name:        grepDecl.Name,
-					Description: grepDecl.Description,
-					Scope:       capabilityScopePublic,
-					Source:      capabilitySourceBuiltin,
-				})
+				out = append(out, ToolSummary{Name: grepDecl.Name, Description: grepDecl.Description, Scope: capabilityScopePublic, Source: capabilitySourceBuiltin})
 			}
 		}
 	}
@@ -656,34 +577,24 @@ func (r *AppRegistry) defaultToolsSummary(appID string) []ToolSummary {
 }
 
 func mapToolInfoToSummary(info runtime.ToolInfo) ToolSummary {
-	summary := ToolSummary{
-		Name:        info.Declaration.Name,
-		Description: info.Declaration.Description,
+	scope, source := capabilityScopePublic, capabilitySourcePlatform
+	switch {
+	case info.Scope == runtime.ToolScopeMCP:
+		scope, source = capabilityScopePrivate, capabilitySourceMCP
+	case info.Scope == runtime.ToolScopeSandbox:
+		source = capabilitySourceSandbox
+	case info.Source == string(runtime.ToolSourceBuiltin):
+		source = capabilitySourceBuiltin
 	}
-	switch info.Scope {
-	case runtime.ToolScopeMCP:
-		summary.Scope = capabilityScopePrivate
-		summary.Source = capabilitySourceMCP
-	case runtime.ToolScopeSandbox:
-		summary.Scope = capabilityScopePublic
-		summary.Source = capabilitySourceSandbox
-	default:
-		summary.Scope = capabilityScopePublic
-		if info.Source == string(runtime.ToolSourceBuiltin) {
-			summary.Source = capabilitySourceBuiltin
-		} else {
-			summary.Source = capabilitySourcePlatform
-		}
-	}
-	return summary
+	return ToolSummary{Name: info.Declaration.Name, Description: info.Declaration.Description, Scope: scope, Source: source}
 }
 
 // CheckAgentReady 校验指定 Profile 存在、模型仍在 allowed_models 白名单，且其依赖的 optional: false MCP 已就绪。
 // 供 service 在 /runs 入口判定 agent_profile_unavailable / forbidden / 503 mcp_unavailable。
 func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string) error {
-	appID = strings.TrimSpace(appID)
+	appID, err := requireAppID(appID)
 	agentID = strings.TrimSpace(agentID)
-	if appID == "" || agentID == "" {
+	if err != nil || agentID == "" {
 		return fmt.Errorf("%w: app_id and agent_id are required", ErrInvalidArgument)
 	}
 	r.maybeTriggerSkillTTL(appID)
@@ -702,6 +613,7 @@ func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string
 		return fmt.Errorf("%w: agent %q", ErrProfileUnavailable, agentID)
 	}
 
+	var allowedModels []string
 	if r.deps.Store != nil {
 		app, err := r.deps.Store.GetApp(ctx, appID)
 		if err != nil {
@@ -710,16 +622,20 @@ func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string
 		if app.Status == storage.AppStatusDisabled {
 			return fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
 		}
-		if len(app.AllowedModels) > 0 {
-			fullModel := fmt.Sprintf("%s/%s", profile.Provider, profile.Model)
-			if !slices.Contains(app.AllowedModels, fullModel) {
-				return fmt.Errorf("%w: model %q is not in allowed_models", ErrForbidden, fullModel)
-			}
+		allowedModels = app.AllowedModels
+	}
+	return checkProfileReady(profile, allowedModels, entry.profileMCPs[agentID], mcpReadyMap(entry.rt.Status()))
+}
+
+// checkProfileReady 是 ListAgents 与 CheckAgentReady 共用的单一就绪裁决函数，避免两处语义漂移。
+func checkProfileReady(profile *runtime.AgentProfile, allowedModels, requiredMCPs []string, mcpReady map[string]bool) error {
+	if len(allowedModels) > 0 {
+		fullModel := fmt.Sprintf("%s/%s", profile.Provider, profile.Model)
+		if !slices.Contains(allowedModels, fullModel) {
+			return fmt.Errorf("%w: model %q is not in allowed_models", ErrForbidden, fullModel)
 		}
 	}
-
-	mcpReady := mcpReadyMap(entry.rt.Status())
-	for _, reqMCP := range entry.profileMCPs[agentID] {
+	for _, reqMCP := range requiredMCPs {
 		if !mcpReady[reqMCP] {
 			return fmt.Errorf("%w: required mcp server %q is not ready", ErrMCPUnavailable, reqMCP)
 		}
@@ -729,9 +645,9 @@ func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string
 
 // GetRuntime 返回业务当前生效的只读 Runtime 指针。
 func (r *AppRegistry) GetRuntime(appID string) (*runtime.Runtime, error) {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return nil, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
 	}
 	r.maybeTriggerSkillTTL(appID)
 
@@ -750,9 +666,9 @@ func (r *AppRegistry) GetRuntime(appID string) (*runtime.Runtime, error) {
 
 // AcquireRuntime 借出业务当前生效的 Runtime 及归还回调，确保热切换淘汰旧实例时精准排空在途 Run。
 func (r *AppRegistry) AcquireRuntime(appID string) (*runtime.Runtime, func(), error) {
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return nil, nil, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, nil, err
 	}
 	r.maybeTriggerSkillTTL(appID)
 
@@ -775,19 +691,15 @@ func (r *AppRegistry) LookupAppByTokenHash(ctx context.Context, tokenHash string
 		}
 		return auth.AppRecord{}, false, err
 	}
-	return auth.AppRecord{
-		AppID:  app.AppID,
-		Active: app.Status == storage.AppStatusActive,
-	}, true, nil
+	return auth.AppRecord{AppID: app.AppID, Active: app.Status == storage.AppStatusActive}, true, nil
 }
 
 // Ready 检查控制面核心配置池是否完成冷启动初始化。
 func (r *AppRegistry) Ready(ctx context.Context) error {
 	r.mu.RLock()
-	started := r.started
-	closed := r.closed
+	ready := r.started && !r.closed
 	r.mu.RUnlock()
-	if closed || !started {
+	if !ready {
 		return ErrNotReady
 	}
 	if r.deps.Store != nil {
@@ -836,7 +748,6 @@ func (r *AppRegistry) CloseAll(ctx context.Context) {
 		}
 		slot.stateMu.Unlock()
 	}
-
 	r.mu.Lock()
 	for entry := range r.retired {
 		allEntries = append(allEntries, entry)
@@ -847,7 +758,6 @@ func (r *AppRegistry) CloseAll(ctx context.Context) {
 	for _, entry := range allEntries {
 		r.forceCloseEntry(ctx, entry)
 	}
-
 	if closer, ok := r.deps.ConfigClient.(interface{ Close() }); ok {
 		closer.Close()
 	}

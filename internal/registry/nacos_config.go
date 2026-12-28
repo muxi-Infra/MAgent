@@ -67,7 +67,7 @@ func (c *NacosConfigClient) clientForNamespace(namespace string) (config_client.
 	}
 	c.mu.Unlock()
 
-	// 在锁外通过 singleflight 初始化底层 gRPC 连接，避免慢建连阻塞其他 namespace 或 Close()。
+	// 锁外通过 singleflight 初始化底层 gRPC 连接，避免慢建连阻塞其他 namespace 或 Close()。
 	val, err, _ := c.initSF.Do(ns, func() (any, error) {
 		opts := []constant.ClientOption{
 			constant.WithNamespaceId(ns),
@@ -98,18 +98,16 @@ func (c *NacosConfigClient) clientForNamespace(namespace string) (config_client.
 		}
 
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		if c.closed {
-			c.mu.Unlock()
 			cli.CloseClient()
 			return nil, fmt.Errorf("registry: nacos config client is closed")
 		}
 		if existing, ok := c.clients[ns]; ok {
-			c.mu.Unlock()
 			cli.CloseClient()
 			return existing, nil
 		}
 		c.clients[ns] = cli
-		c.mu.Unlock()
 		return cli, nil
 	})
 	if err != nil {
@@ -118,57 +116,54 @@ func (c *NacosConfigClient) clientForNamespace(namespace string) (config_client.
 	return val.(config_client.IConfigClient), nil
 }
 
-// GetConfig 从 Nacos Config 拉取指定 (namespace, group, dataID) 配置正文。
-func (c *NacosConfigClient) GetConfig(ctx context.Context, namespace, group, dataID string) (string, error) {
+func (c *NacosConfigClient) withClient(
+	ctx context.Context,
+	namespace, group, dataID string,
+	fn func(config_client.IConfigClient, vo.ConfigParam) error,
+) error {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return err
 	}
 	cli, err := c.clientForNamespace(namespace)
 	if err != nil {
-		return "", err
+		return err
 	}
-	content, err := cli.GetConfig(vo.ConfigParam{
+	return fn(cli, vo.ConfigParam{
 		DataId: strings.TrimSpace(dataID),
 		Group:  strings.TrimSpace(group),
 	})
-	if err != nil {
-		return "", fmt.Errorf("registry: nacos get config (%s/%s/%s): %w", namespace, group, dataID, err)
-	}
-	return content, nil
+}
+
+// GetConfig 从 Nacos Config 拉取指定 (namespace, group, dataID) 配置正文。
+func (c *NacosConfigClient) GetConfig(ctx context.Context, namespace, group, dataID string) (string, error) {
+	var content string
+	err := c.withClient(ctx, namespace, group, dataID, func(cli config_client.IConfigClient, p vo.ConfigParam) error {
+		var getErr error
+		content, getErr = cli.GetConfig(p)
+		if getErr != nil {
+			return fmt.Errorf("registry: nacos get config (%s/%s/%s): %w", namespace, group, dataID, getErr)
+		}
+		return nil
+	})
+	return content, err
 }
 
 // ListenConfig 注册 Nacos Config 变更监听。
 func (c *NacosConfigClient) ListenConfig(ctx context.Context, namespace, group, dataID string, onChange func(content string)) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	cli, err := c.clientForNamespace(namespace)
-	if err != nil {
-		return err
-	}
-	return cli.ListenConfig(vo.ConfigParam{
-		DataId: strings.TrimSpace(dataID),
-		Group:  strings.TrimSpace(group),
-		OnChange: func(_, _, _, data string) {
+	return c.withClient(ctx, namespace, group, dataID, func(cli config_client.IConfigClient, p vo.ConfigParam) error {
+		p.OnChange = func(_, _, _, data string) {
 			if onChange != nil {
 				onChange(data)
 			}
-		},
+		}
+		return cli.ListenConfig(p)
 	})
 }
 
 // CancelListenConfig 取消 Nacos Config 变更监听。
 func (c *NacosConfigClient) CancelListenConfig(ctx context.Context, namespace, group, dataID string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	cli, err := c.clientForNamespace(namespace)
-	if err != nil {
-		return err
-	}
-	return cli.CancelListenConfig(vo.ConfigParam{
-		DataId: strings.TrimSpace(dataID),
-		Group:  strings.TrimSpace(group),
+	return c.withClient(ctx, namespace, group, dataID, func(cli config_client.IConfigClient, p vo.ConfigParam) error {
+		return cli.CancelListenConfig(p)
 	})
 }
 
@@ -193,16 +188,13 @@ func (c *NacosConfigClient) Close() {
 }
 
 func parseNacosServerConfigs(serverAddr string) ([]constant.ServerConfig, error) {
-	rawList := strings.Split(strings.TrimSpace(serverAddr), ",")
 	var out []constant.ServerConfig
-	for _, item := range rawList {
+	for _, item := range strings.Split(strings.TrimSpace(serverAddr), ",") {
 		item = strings.TrimSpace(item)
 		if item == "" {
 			continue
 		}
-		scheme := "http"
-		contextPath := "/nacos"
-		hostport := item
+		scheme, contextPath, hostport := "http", "/nacos", item
 		if strings.Contains(item, "://") {
 			u, err := url.Parse(item)
 			if err != nil || u.Host == "" {
@@ -211,22 +203,19 @@ func parseNacosServerConfigs(serverAddr string) ([]constant.ServerConfig, error)
 			if u.Scheme != "http" && u.Scheme != "https" {
 				return nil, fmt.Errorf("%w: unsupported nacos scheme %q", ErrInvalidArgument, u.Scheme)
 			}
-			scheme = u.Scheme
-			hostport = u.Host
+			scheme, hostport = u.Scheme, u.Host
 			if p := strings.TrimRight(u.Path, "/"); p != "" {
 				contextPath = p
 			}
 		}
 
-		var host string
-		port := uint64(defaultNacosHTTPPort)
+		host, port := "", uint64(defaultNacosHTTPPort)
 		if h, pStr, splitErr := net.SplitHostPort(hostport); splitErr == nil {
 			parsedPort, err := strconv.ParseUint(pStr, 10, 16)
 			if err != nil || parsedPort == 0 {
 				return nil, fmt.Errorf("%w: invalid nacos port in %q", ErrInvalidArgument, item)
 			}
-			host = h
-			port = parsedPort
+			host, port = h, parsedPort
 		} else {
 			// 无端口 IPv6 字面量（如 "[::1]" 或 "::1"）允许剥离方括号后使用默认 8848 端口。
 			host = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
@@ -241,14 +230,12 @@ func parseNacosServerConfigs(serverAddr string) ([]constant.ServerConfig, error)
 			return nil, fmt.Errorf("%w: nacos grpc port (%d) exceeds 65535 for %q", ErrInvalidArgument, port+nacosGRPCOffset, item)
 		}
 
-		sc := *constant.NewServerConfig(
-			host,
-			port,
+		out = append(out, *constant.NewServerConfig(
+			host, port,
 			constant.WithScheme(scheme),
 			constant.WithContextPath(contextPath),
 			constant.WithGrpcPort(port+nacosGRPCOffset),
-		)
-		out = append(out, sc)
+		))
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%w: nacos.serverAddr is required", ErrInvalidArgument)

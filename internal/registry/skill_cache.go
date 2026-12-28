@@ -30,11 +30,11 @@ type skillCache struct {
 	sf      singleflight.Group
 
 	mu                sync.Mutex
-	refs              map[string]int                 // key: cacheDir（活跃/排空中 Runtime 引用计数）
-	pins              map[string]int                 // key: cacheDir（构建期临时防 GC 保护计数）
-	pendingDelete     map[string]struct{}            // key: cacheDir（曾触发 GC 但因 pin 延后的目录）
-	snapshotProtected map[string]map[string]struct{} // key: appID -> set(cacheDir)
-	latestVersion     map[string]string              // key: ns\x00group\x00skill -> last resolved versionHash
+	refs              map[string]int                 // 活跃/排空中 Runtime 引用计数
+	pins              map[string]int                 // 构建期临时防 GC 保护计数
+	pendingDelete     map[string]struct{}            // 曾触发 GC 但因 pin 延后的目录
+	snapshotProtected map[string]map[string]struct{} // appID -> 快照保护中的 cacheDir 集合
+	latestVersion     map[string]string              // ns\x00group\x00skill -> 最近版本哈希
 }
 
 func newSkillCache(baseDir string, client SkillRegistryClient) *skillCache {
@@ -49,39 +49,19 @@ func newSkillCache(baseDir string, client SkillRegistryClient) *skillCache {
 	}
 }
 
-func skillCoordKey(ns, group, name string) string {
-	return ns + "\x00" + group + "\x00" + name
-}
+func skillCoordKey(ns, group, name string) string { return ns + "\x00" + group + "\x00" + name }
 
 func (c *skillCache) skillDirPath(ns, group, name, versionHash string) string {
-	return filepath.Join(
-		c.baseDir,
-		"skills",
-		encodeCacheSegment(ns),
-		encodeCacheSegment(group),
-		encodeCacheSegment(name),
-		encodeCacheSegment(versionHash),
-	)
+	return filepath.Join(c.baseDir, "skills",
+		encodeCacheSegment(ns), encodeCacheSegment(group),
+		encodeCacheSegment(name), encodeCacheSegment(versionHash))
 }
 
 func (c *skillCache) viewDirPath(appID string, gen uint64) string {
-	return filepath.Join(
-		c.baseDir,
-		"views",
-		encodeCacheSegment(appID),
-		fmt.Sprintf("gen-%d", gen),
-	)
+	return filepath.Join(c.baseDir, "views", encodeCacheSegment(appID), fmt.Sprintf("gen-%d", gen))
 }
 
-func (c *skillCache) knownVersion(ns, group, name string) (string, bool) {
-	c.mu.Lock()
-	ver, ok := c.latestVersion[skillCoordKey(ns, group, name)]
-	c.mu.Unlock()
-	return ver, ok
-}
-
-// ensureCached 确保指定 (namespace, group, skillName, versionHash) 已落盘至宿主机去重只读缓存，
-// 并使用 singleflight 消除并发重复下载（单个调用方取消不连累同 flight 的其他并发调用方）。
+// ensureCached 确保指定版本 Skill 已落盘至只读缓存（singleflight 并发去重）。
 func (c *skillCache) ensureCached(ctx context.Context, ns, group, name, versionHash string) (string, error) {
 	dir, unpin, err := c.ensureCachedPinned(ctx, ns, group, name, versionHash)
 	if err != nil {
@@ -91,8 +71,7 @@ func (c *skillCache) ensureCached(ctx context.Context, ns, group, name, versionH
 	return dir, nil
 }
 
-// ensureCachedPinned 在缓存命中或下载完成后在 c.mu 下立即加一次临时引用（pin），
-// 防止在 buildAppView 建立正式引用前被并发 GC 删掉目录；调用方必须在完成后执行 unpin。
+// ensureCachedPinned 在缓存命中或下载完成后立即加临时 pin，防止 buildAppView 建引用前被并发 GC 删掉。
 func (c *skillCache) ensureCachedPinned(ctx context.Context, ns, group, name, versionHash string) (string, func(), error) {
 	if c.baseDir == "" {
 		return "", nil, fmt.Errorf("%w: nacos cacheDir is empty", ErrConfigValidation)
@@ -106,55 +85,9 @@ func (c *skillCache) ensureCachedPinned(ctx context.Context, ns, group, name, ve
 			ErrConfigValidation, name, ns, group, versionHash)
 	}
 
-	sfKey := ns + "\x00" + group + "\x00" + name + "\x00" + versionHash
+	sfKey := skillCoordKey(ns, group, name) + "\x00" + versionHash
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
-		if info, statErr := os.Stat(targetDir); statErr == nil && info.IsDir() {
-			return targetDir, nil
-		}
-		if err := os.MkdirAll(filepath.Dir(targetDir), 0o755); err != nil {
-			return "", fmt.Errorf("registry: mkdir skill parent: %w", err)
-		}
-		tmpRoot := filepath.Join(c.baseDir, "tmp")
-		if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
-			return "", fmt.Errorf("registry: mkdir skill tmp root: %w", err)
-		}
-		tmpDir, err := os.MkdirTemp(tmpRoot, "dl-*")
-		if err != nil {
-			return "", fmt.Errorf("registry: create skill temp dir: %w", err)
-		}
-		cleanupTmp := true
-		defer func() {
-			if cleanupTmp {
-				_ = removeReadOnlyPath(tmpDir)
-			}
-		}()
-
-		// 与单个调用方的取消解耦，防止一个等待者取消连累同 flight 下的其他并发等待者。
-		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-
-		if err := c.client.DownloadSkill(dlCtx, ns, group, name, versionHash, tmpDir); err != nil {
-			return "", err
-		}
-		if err := validateExtractedDirNoEscape(tmpDir); err != nil {
-			return "", err
-		}
-		// macOS/POSIX 跨父目录 rename 目录时内核需更新其 ".." 条目，故先锁定子项只读，rename 后再锁顶层目录为 0555。
-		if err := makeTreeReadOnly(tmpDir, false); err != nil {
-			return "", fmt.Errorf("registry: chmod skill cache read-only: %w", err)
-		}
-		if err := os.Rename(tmpDir, targetDir); err != nil {
-			// 并发进程可能恰好完成了同版本落盘，若目标已存在则直接复用。
-			if info, statErr := os.Stat(targetDir); statErr == nil && info.IsDir() {
-				return targetDir, nil
-			}
-			return "", fmt.Errorf("registry: commit skill cache dir: %w", err)
-		}
-		if err := os.Chmod(targetDir, 0o555); err != nil {
-			return "", fmt.Errorf("registry: lock skill cache root read-only: %w", err)
-		}
-		cleanupTmp = false
-		return targetDir, nil
+		return c.downloadToCache(ctx, ns, group, name, versionHash, targetDir)
 	})
 
 	select {
@@ -174,39 +107,105 @@ func (c *skillCache) ensureCachedPinned(ctx context.Context, ns, group, name, ve
 	}
 }
 
-func (c *skillCache) tryPinExisting(targetDir, ns, group, name, versionHash string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *skillCache) downloadToCache(ctx context.Context, ns, group, name, versionHash, targetDir string) (string, error) {
 	if info, err := os.Stat(targetDir); err == nil && info.IsDir() {
-		c.pins[targetDir]++
-		delete(c.pendingDelete, targetDir)
-		c.latestVersion[skillCoordKey(ns, group, name)] = versionHash
+		return targetDir, nil
+	}
+	tmpRoot := filepath.Join(c.baseDir, "tmp")
+	if err := os.MkdirAll(filepath.Dir(targetDir), 0o755); err != nil {
+		return "", fmt.Errorf("registry: mkdir skill parent: %w", err)
+	}
+	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+		return "", fmt.Errorf("registry: mkdir skill tmp root: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp(tmpRoot, "dl-*")
+	if err != nil {
+		return "", fmt.Errorf("registry: create skill temp dir: %w", err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = removeReadOnlyPath(tmpDir)
+		}
+	}()
+
+	// 与单个调用方的取消解耦，防止一个等待者取消连累同 flight 下的其他并发等待者。
+	dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	if err := c.client.DownloadSkill(dlCtx, ns, group, name, versionHash, tmpDir); err != nil {
+		return "", err
+	}
+	if err := validateNoSymlinks(tmpDir); err != nil {
+		return "", err
+	}
+	// macOS/POSIX 跨父目录 rename 目录时内核需更新 ".."，先锁子项只读，rename 后再锁顶层目录为 0555。
+	if err := makeTreeReadOnly(tmpDir, false); err != nil {
+		return "", fmt.Errorf("registry: chmod skill cache read-only: %w", err)
+	}
+	if err := os.Rename(tmpDir, targetDir); err != nil {
+		if info, statErr := os.Stat(targetDir); statErr == nil && info.IsDir() {
+			return targetDir, nil
+		}
+		return "", fmt.Errorf("registry: commit skill cache dir: %w", err)
+	}
+	if err := os.Chmod(targetDir, 0o555); err != nil {
+		return "", fmt.Errorf("registry: lock skill cache root read-only: %w", err)
+	}
+	cleanupTmp = false
+	return targetDir, nil
+}
+
+func (c *skillCache) pinIfDirExistsLocked(dir string) bool {
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		c.pins[dir]++
+		delete(c.pendingDelete, dir)
 		return true
 	}
 	return false
 }
 
+func (c *skillCache) tryPinExisting(targetDir, ns, group, name, versionHash string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.pinIfDirExistsLocked(targetDir) {
+		return false
+	}
+	c.latestVersion[skillCoordKey(ns, group, name)] = versionHash
+	return true
+}
+
+func (c *skillCache) tryPinKnownVersion(ns, group, name string) (ver, dir string, unpin func(), ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ver, exists := c.latestVersion[skillCoordKey(ns, group, name)]
+	if !exists {
+		return "", "", nil, false
+	}
+	dir = c.skillDirPath(ns, group, name, ver)
+	if !c.pinIfDirExistsLocked(dir) {
+		return "", "", nil, false
+	}
+	return ver, dir, func() { c.unpinDir(dir) }, true
+}
+
 func (c *skillCache) unpinDir(dir string) {
-	shouldDelete := false
+	var toRemove []string
 	c.mu.Lock()
 	if c.pins[dir] > 1 {
 		c.pins[dir]--
 	} else {
 		delete(c.pins, dir)
-		if _, pending := c.pendingDelete[dir]; pending && c.refs[dir] == 0 && !c.isSnapshotProtectedLocked(dir) {
+		if _, pending := c.pendingDelete[dir]; pending {
 			delete(c.pendingDelete, dir)
-			shouldDelete = true
+			c.reclaimDirLocked(dir, &toRemove)
 		}
 	}
 	c.mu.Unlock()
-	if shouldDelete {
-		c.evictKnownVersionByDir(dir)
-		_ = removeReadOnlyPath(dir)
-	}
+	c.removeCacheDirs(toRemove)
 }
 
-// buildAppView 在同文件系统下使用硬链接树（失败回退只读拷贝）拼装单业务不可变只读视图，
-// 同时递增对应去重缓存目录的内存引用计数。
+// buildAppView 在同文件系统下用硬链接树（失败回退只读拷贝）拼装单业务不可变只读视图并递增缓存引用计数。
 func (c *skillCache) buildAppView(appID string, gen uint64, refs []skillRef) (viewDir string, cacheDirs []string, err error) {
 	if len(refs) == 0 {
 		return "", nil, nil
@@ -223,42 +222,36 @@ func (c *skillCache) buildAppView(appID string, gen uint64, refs []skillRef) (vi
 		return "", nil, fmt.Errorf("registry: mkdir view dir: %w", err)
 	}
 
-	cleanupOnErr := func() {
+	cleanup := func() {
 		_ = removeReadOnlyPath(viewDir)
-		if len(cacheDirs) > 0 {
-			c.releaseCacheDirs(cacheDirs)
-		}
+		c.releaseCacheDirs(cacheDirs)
 	}
-
 	for _, ref := range refs {
 		if !validSkillDirName(ref.Name) {
-			cleanupOnErr()
+			cleanup()
 			return "", nil, fmt.Errorf("%w: invalid skill name %q", ErrConfigValidation, ref.Name)
 		}
-		dstSkillDir := filepath.Join(viewDir, ref.Name)
-		if err := linkOrCopyTreeReadOnly(ref.CacheDir, dstSkillDir); err != nil {
-			cleanupOnErr()
+		if err := linkOrCopyTreeReadOnly(ref.CacheDir, filepath.Join(viewDir, ref.Name)); err != nil {
+			cleanup()
 			return "", nil, fmt.Errorf("registry: assemble skill view for %q: %w", ref.Name, err)
 		}
-		c.retainCacheDir(ref.CacheDir)
+		c.mu.Lock()
+		c.refs[ref.CacheDir]++
+		delete(c.pendingDelete, ref.CacheDir)
+		c.mu.Unlock()
 		cacheDirs = append(cacheDirs, ref.CacheDir)
 	}
-
 	if err := makeTreeReadOnly(viewDir, true); err != nil {
-		cleanupOnErr()
+		cleanup()
 		return "", nil, fmt.Errorf("registry: lock view dir read-only: %w", err)
 	}
 	return viewDir, cacheDirs, nil
 }
 
-func (c *skillCache) retainCacheDir(dir string) {
-	c.mu.Lock()
-	c.refs[dir]++
-	delete(c.pendingDelete, dir)
-	c.mu.Unlock()
-}
-
 func (c *skillCache) releaseCacheDirs(dirs []string) {
+	if len(dirs) == 0 {
+		return
+	}
 	var toRemove []string
 	c.mu.Lock()
 	for _, dir := range dirs {
@@ -270,31 +263,10 @@ func (c *skillCache) releaseCacheDirs(dirs []string) {
 			continue
 		}
 		delete(c.refs, dir)
-		if !c.isSnapshotProtectedLocked(dir) {
-			if c.pins[dir] > 0 {
-				c.pendingDelete[dir] = struct{}{}
-			} else {
-				toRemove = append(toRemove, dir)
-			}
-		}
+		c.reclaimDirLocked(dir, &toRemove)
 	}
 	c.mu.Unlock()
-
-	for _, dir := range toRemove {
-		c.evictKnownVersionByDir(dir)
-		_ = removeReadOnlyPath(dir)
-	}
-}
-
-func (c *skillCache) evictKnownVersionByDir(dir string) {
-	c.mu.Lock()
-	for k, ver := range c.latestVersion {
-		parts := strings.Split(k, "\x00")
-		if len(parts) == 3 && c.skillDirPath(parts[0], parts[1], parts[2], ver) == dir {
-			delete(c.latestVersion, k)
-		}
-	}
-	c.mu.Unlock()
+	c.removeCacheDirs(toRemove)
 }
 
 func (c *skillCache) setSnapshotProtected(appID string, dirs []string) {
@@ -314,21 +286,39 @@ func (c *skillCache) setSnapshotProtected(appID string, dirs []string) {
 		c.snapshotProtected[appID] = next
 	}
 	for oldDir := range prev {
-		if _, still := next[oldDir]; still {
-			continue
+		if _, still := next[oldDir]; !still {
+			c.reclaimDirLocked(oldDir, &toRemove)
 		}
-		if c.refs[oldDir] == 0 && !c.isSnapshotProtectedLocked(oldDir) {
-			if c.pins[oldDir] > 0 {
-				c.pendingDelete[oldDir] = struct{}{}
-			} else {
-				toRemove = append(toRemove, oldDir)
+	}
+	c.mu.Unlock()
+	c.removeCacheDirs(toRemove)
+}
+
+func (c *skillCache) reclaimDirLocked(dir string, toRemove *[]string) {
+	if c.refs[dir] > 0 || c.isSnapshotProtectedLocked(dir) {
+		return
+	}
+	if c.pins[dir] > 0 {
+		c.pendingDelete[dir] = struct{}{}
+		return
+	}
+	*toRemove = append(*toRemove, dir)
+}
+
+func (c *skillCache) removeCacheDirs(dirs []string) {
+	if len(dirs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, dir := range dirs {
+		for k, ver := range c.latestVersion {
+			if parts := strings.Split(k, "\x00"); len(parts) == 3 && c.skillDirPath(parts[0], parts[1], parts[2], ver) == dir {
+				delete(c.latestVersion, k)
 			}
 		}
 	}
 	c.mu.Unlock()
-
-	for _, dir := range toRemove {
-		c.evictKnownVersionByDir(dir)
+	for _, dir := range dirs {
 		_ = removeReadOnlyPath(dir)
 	}
 }
@@ -340,6 +330,22 @@ func (c *skillCache) isSnapshotProtectedLocked(dir string) bool {
 		}
 	}
 	return false
+}
+
+// pinGroup 集中收集构建期临时 pin 释放回调，配合 defer 保证异常路径零泄漏。
+type pinGroup []func()
+
+func (g *pinGroup) add(fn func()) {
+	if fn != nil {
+		*g = append(*g, fn)
+	}
+}
+
+func (g *pinGroup) releaseAll() {
+	for _, fn := range *g {
+		fn()
+	}
+	*g = nil
 }
 
 type preparedSkills struct {
@@ -368,31 +374,23 @@ func (r *AppRegistry) prepareAppSkills(
 		}
 	}
 
-	// 冷启动快照回退：优先按 skill_manifest 固定版本定位本地只读缓存，缺失时兜底同步拉取一次。
-	var pins []func()
-	releasePins := func() {
-		for _, fn := range pins {
-			if fn != nil {
-				fn()
-			}
-		}
-	}
-	defer releasePins()
+	var pins pinGroup
+	defer pins.releaseAll()
 
+	// 冷启动快照回退：按 skill_manifest 固定版本定位本地缓存，缺失时同步补拉一次。
 	if len(opts.pinnedSkills) > 0 {
 		refs := make([]skillRef, 0, len(opts.pinnedSkills))
 		for _, pinned := range opts.pinnedSkills {
-			if _, dupPublic := publicNames[pinned.Name]; dupPublic {
+			if _, dup := publicNames[pinned.Name]; dup {
 				return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q conflicts with public skill", ErrConfigValidation, pinned.Name)
 			}
 			cacheDir, unpin, err := r.skillCache.ensureCachedPinned(ctx, pinned.Namespace, pinned.Group, pinned.Name, pinned.VersionHash)
 			if err != nil {
 				return preparedSkills{}, fmt.Errorf("%w: restore pinned skill %q: %v", ErrConfigValidation, pinned.Name, err)
 			}
-			pins = append(pins, unpin)
-			ref := pinned
-			ref.CacheDir = cacheDir
-			refs = append(refs, ref)
+			pins.add(unpin)
+			pinned.CacheDir = cacheDir
+			refs = append(refs, pinned)
 		}
 		return r.finalizePreparedSkills(appID, gen, refs)
 	}
@@ -421,19 +419,16 @@ func (r *AppRegistry) prepareAppSkills(
 		_, isPublic := publicNames[skillName]
 		_, isExplicitPrivate := explicitInSource[skillName]
 		if isPublic && !isExplicitPrivate {
-			// 若业务未在 skillSources 显式声明且属于公共 Skill，仍需检查是否与 Nacos 私有源重名。
-			if len(sources) > 0 && r.deps.SkillClient != nil {
+			// 未在 skillSources 显式声明的公共 Skill 仍需校验是否与私有 Nacos 源重名。
+			if r.deps.SkillClient != nil {
 				for _, ss := range sources {
-					ns := r.resolveNamespace(ss.Namespace)
-					group := strings.TrimSpace(ss.Group)
-					if ver, err := r.deps.SkillClient.ResolveVersion(ctx, ns, group, skillName); err == nil && ver != "" {
+					if ver, err := r.deps.SkillClient.ResolveVersion(ctx, r.resolveNamespace(ss.Namespace), strings.TrimSpace(ss.Group), skillName); err == nil && ver != "" {
 						return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q exists in both public and private nacos source", ErrConfigValidation, skillName)
 					}
 				}
 			}
 			continue
 		}
-
 		if len(sources) == 0 {
 			if isPublic {
 				return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q", ErrConfigValidation, skillName)
@@ -445,54 +440,36 @@ func (r *AppRegistry) prepareAppSkills(
 		if err != nil {
 			return preparedSkills{}, err
 		}
-		pins = append(pins, unpin)
+		pins.add(unpin)
 		if isPublic {
 			return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q conflicts with public skill", ErrConfigValidation, skillName)
 		}
 		refs = append(refs, ref)
 	}
-
 	return r.finalizePreparedSkills(appID, gen, refs)
 }
 
 func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string, sources []skillSourceSpec, opts buildOptions) (skillRef, func(), error) {
-	var matched []skillRef
-	var matchPins []func()
-	releaseAll := func() {
-		for _, fn := range matchPins {
-			if fn != nil {
-				fn()
-			}
-		}
-	}
-	var lastErr error
+	var (
+		matched   []skillRef
+		matchPins pinGroup
+		lastErr   error
+	)
 
 	for _, ss := range sources {
 		if len(ss.Skills) > 0 && !slices.Contains(ss.Skills, skillName) {
 			continue
 		}
-		ns := r.resolveNamespace(ss.Namespace)
-		group := strings.TrimSpace(ss.Group)
+		ns, group := r.resolveNamespace(ss.Namespace), strings.TrimSpace(ss.Group)
 
-		// 非强制刷新时，优先命中本地已有已知版本缓存并即时 pin，防止 TOCTOU 删除。
+		// 非强制刷新时优先命中已知版本本地缓存并立即 pin，消除 TOCTOU 删除竞态。
 		if !opts.forceSkillRefresh {
-			if ver, ok := r.skillCache.knownVersion(ns, group, skillName); ok {
-				dir := r.skillCache.skillDirPath(ns, group, skillName, ver)
-				if r.skillCache.tryPinExisting(dir, ns, group, skillName, ver) {
-					matched = append(matched, skillRef{
-						Namespace:   ns,
-						Group:       group,
-						Name:        skillName,
-						VersionHash: ver,
-						CacheDir:    dir,
-					})
-					d := dir
-					matchPins = append(matchPins, func() { r.skillCache.unpinDir(d) })
-					continue
-				}
+			if ver, dir, unpin, ok := r.skillCache.tryPinKnownVersion(ns, group, skillName); ok {
+				matched = append(matched, skillRef{Namespace: ns, Group: group, Name: skillName, VersionHash: ver, CacheDir: dir})
+				matchPins.add(unpin)
+				continue
 			}
 		}
-
 		if !opts.allowSkillFetch || r.deps.SkillClient == nil {
 			lastErr = fmt.Errorf("skill client unavailable for %s/%s/%s", ns, group, skillName)
 			continue
@@ -500,10 +477,9 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 
 		ver, err := r.deps.SkillClient.ResolveVersion(ctx, ns, group, skillName)
 		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				continue
+			if !errors.Is(err, ErrNotFound) {
+				lastErr = err
 			}
-			lastErr = err
 			continue
 		}
 		if strings.TrimSpace(ver) == "" {
@@ -512,28 +488,22 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 		}
 		cacheDir, unpin, err := r.skillCache.ensureCachedPinned(ctx, ns, group, skillName, ver)
 		if err != nil {
-			releaseAll()
+			matchPins.releaseAll()
 			return skillRef{}, nil, fmt.Errorf("%w: download skill %q: %v", ErrConfigValidation, skillName, err)
 		}
-		matched = append(matched, skillRef{
-			Namespace:   ns,
-			Group:       group,
-			Name:        skillName,
-			VersionHash: ver,
-			CacheDir:    cacheDir,
-		})
-		matchPins = append(matchPins, unpin)
+		matched = append(matched, skillRef{Namespace: ns, Group: group, Name: skillName, VersionHash: ver, CacheDir: cacheDir})
+		matchPins.add(unpin)
 	}
 
 	if len(matched) == 0 {
-		releaseAll()
+		matchPins.releaseAll()
 		if lastErr != nil {
 			return skillRef{}, nil, fmt.Errorf("%w: resolve skill %q: %v", ErrConfigValidation, skillName, lastErr)
 		}
 		return skillRef{}, nil, fmt.Errorf("%w: skill %q not found in configured skillSources", ErrConfigValidation, skillName)
 	}
 	if len(matched) > 1 {
-		releaseAll()
+		matchPins.releaseAll()
 		return skillRef{}, nil, fmt.Errorf("%w: duplicate skill %q across multiple skillSources", ErrConfigValidation, skillName)
 	}
 	return matched[0], matchPins[0], nil
@@ -547,10 +517,9 @@ func (r *AppRegistry) finalizePreparedSkills(appID string, gen uint64, refs []sk
 	if err != nil {
 		return preparedSkills{}, err
 	}
-	privateReg := runtime.NewSkillRegistryFromFS(os.DirFS(viewDir), ".")
-	combined := privateReg
+	combined := runtime.NewSkillRegistryFromFS(os.DirFS(viewDir), ".")
 	if r.deps.PublicSkills != nil {
-		combined = runtime.NewCompositeSkillRegistry(r.deps.PublicSkills, privateReg)
+		combined = runtime.NewCompositeSkillRegistry(r.deps.PublicSkills, combined)
 	}
 	// 立即验证索引解析与公私重名，避免延迟到 Runtime 装配阶段泄漏视图目录。
 	if _, err := combined.List(context.Background()); err != nil {
@@ -558,18 +527,12 @@ func (r *AppRegistry) finalizePreparedSkills(appID string, gen uint64, refs []sk
 		r.skillCache.releaseCacheDirs(cacheDirs)
 		return preparedSkills{}, fmt.Errorf("%w: index skills: %v", ErrConfigValidation, err)
 	}
-	return preparedSkills{
-		registry:  combined,
-		viewDir:   viewDir,
-		cacheDirs: cacheDirs,
-		refs:      refs,
-	}, nil
+	return preparedSkills{registry: combined, viewDir: viewDir, cacheDirs: cacheDirs, refs: refs}, nil
 }
 
 func encodeCacheSegment(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	shortHash := hex.EncodeToString(sum[:6])
-
 	var b strings.Builder
 	for _, ch := range raw {
 		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
@@ -579,11 +542,10 @@ func encodeCacheSegment(raw string) string {
 			}
 		}
 	}
-	prefix := b.String()
-	if prefix == "" {
+	if b.Len() == 0 {
 		return "s_" + shortHash
 	}
-	return prefix + "_" + shortHash
+	return b.String() + "_" + shortHash
 }
 
 func validSkillDirName(name string) bool {
@@ -598,7 +560,7 @@ func validSkillDirName(name string) bool {
 	return true
 }
 
-func validateExtractedDirNoEscape(root string) error {
+func validateNoSymlinks(root string) error {
 	cleanRoot, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -619,6 +581,9 @@ func linkOrCopyTreeReadOnly(srcRoot, dstRoot string) error {
 		if walkErr != nil {
 			return walkErr
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink not allowed in skill cache %q", ErrConfigValidation, srcPath)
+		}
 		rel, err := filepath.Rel(srcRoot, srcPath)
 		if err != nil {
 			return err
@@ -626,9 +591,6 @@ func linkOrCopyTreeReadOnly(srcRoot, dstRoot string) error {
 		dstPath := dstRoot
 		if rel != "." {
 			dstPath = filepath.Join(dstRoot, rel)
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: symlink not allowed in skill cache %q", ErrConfigValidation, srcPath)
 		}
 		if d.IsDir() {
 			return os.MkdirAll(dstPath, 0o755)
@@ -639,7 +601,6 @@ func linkOrCopyTreeReadOnly(srcRoot, dstRoot string) error {
 		if err := os.Link(srcPath, dstPath); err == nil {
 			return nil
 		}
-		// 跨设备或文件系统不支持硬链接时自动回退只读拷贝。
 		return copyFileReadOnly(srcPath, dstPath)
 	})
 }
@@ -656,12 +617,11 @@ func copyFileReadOnly(srcPath, dstPath string) error {
 		return err
 	}
 	_, copyErr := io.Copy(out, in)
-	closeErr := out.Close()
+	if closeErr := out.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
 	if copyErr != nil {
 		return copyErr
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	return os.Chmod(dstPath, 0o444)
 }
@@ -701,13 +661,12 @@ func removeReadOnlyPath(root string) error {
 	}
 	// 递归恢复写权限后再删除，避免 0555 只读目录在 macOS/Linux 上触发 EACCES。
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, _ error) error {
-		if d == nil {
-			return nil
-		}
-		if d.IsDir() {
-			_ = os.Chmod(p, 0o700)
-		} else {
-			_ = os.Chmod(p, 0o600)
+		if d != nil {
+			mode := fs.FileMode(0o600)
+			if d.IsDir() {
+				mode = 0o700
+			}
+			_ = os.Chmod(p, mode)
 		}
 		return nil
 	})

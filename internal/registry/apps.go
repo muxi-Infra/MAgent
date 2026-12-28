@@ -18,19 +18,10 @@ func (r *AppRegistry) CreateApp(ctx context.Context, in CreateAppInput) (CreateA
 	if r.deps.Store == nil {
 		return CreateAppResult{}, ErrNotImplemented
 	}
-	appID := strings.TrimSpace(in.AppID)
+	appID, err := requireAppID(in.AppID)
 	name := strings.TrimSpace(in.Name)
-	if appID == "" || name == "" {
+	if err != nil || name == "" {
 		return CreateAppResult{}, fmt.Errorf("%w: app_id and name are required", ErrInvalidArgument)
-	}
-	if err := r.validateProviderCredentials(in.ProviderConfigs); err != nil {
-		return CreateAppResult{}, err
-	}
-	if err := validateMCPCredentials(in.MCPConfigs); err != nil {
-		return CreateAppResult{}, err
-	}
-	if err := validateAppPolicy(in.AppPolicy); err != nil {
-		return CreateAppResult{}, err
 	}
 
 	policy := in.AppPolicy
@@ -43,9 +34,8 @@ func (r *AppRegistry) CreateApp(ctx context.Context, in CreateAppInput) (CreateA
 	if policy.MaxUserConcurrentRuns == 0 {
 		policy.MaxUserConcurrentRuns = storage.DefaultAppMaxUserConcurrentRuns
 	}
-	if policy.MaxUserConcurrentRuns > policy.MaxConcurrentRuns {
-		return CreateAppResult{}, fmt.Errorf("%w: max_user_concurrent_runs (%d) exceeds max_concurrent_runs (%d)",
-			ErrInvalidArgument, policy.MaxUserConcurrentRuns, policy.MaxConcurrentRuns)
+	if err := r.validateAppSpec(in.ProviderConfigs, in.MCPConfigs, policy); err != nil {
+		return CreateAppResult{}, err
 	}
 
 	rawToken, err := generateAppToken()
@@ -81,17 +71,12 @@ func (r *AppRegistry) ListApps(ctx context.Context, filter storage.AppFilter) ([
 	if r.deps.Store == nil {
 		return nil, 0, ErrNotImplemented
 	}
-	if filter.Page == 0 {
-		filter.Page = 1
+	var err error
+	if filter.Page, filter.PageSize, err = normalizePagination(filter.Page, filter.PageSize); err != nil {
+		return nil, 0, err
 	}
-	if filter.PageSize == 0 {
-		filter.PageSize = 20
-	}
-	if filter.Page < 1 || filter.PageSize < 1 || filter.PageSize > 100 {
-		return nil, 0, fmt.Errorf("%w: invalid pagination page=%d page_size=%d", ErrInvalidArgument, filter.Page, filter.PageSize)
-	}
-	if filter.Status != nil && *filter.Status != storage.AppStatusActive && *filter.Status != storage.AppStatusDisabled {
-		return nil, 0, fmt.Errorf("%w: invalid status %q", ErrInvalidArgument, *filter.Status)
+	if err := validateOptionalAppStatus(filter.Status); err != nil {
+		return nil, 0, err
 	}
 	items, total, err := r.deps.Store.ListApps(ctx, filter)
 	if err != nil {
@@ -108,9 +93,9 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 	if r.deps.Store == nil {
 		return storage.AppView{}, ErrNotImplemented
 	}
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return storage.AppView{}, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return storage.AppView{}, err
 	}
 	if in.ProviderConfigs != nil {
 		if err := r.validateProviderCredentials(*in.ProviderConfigs); err != nil {
@@ -122,8 +107,8 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 			return storage.AppView{}, err
 		}
 	}
-	if in.Status != nil && *in.Status != storage.AppStatusActive && *in.Status != storage.AppStatusDisabled {
-		return storage.AppView{}, fmt.Errorf("%w: invalid status %q", ErrInvalidArgument, *in.Status)
+	if err := validateOptionalAppStatus(in.Status); err != nil {
+		return storage.AppView{}, err
 	}
 
 	slot := r.getOrCreateSlot(appID)
@@ -134,17 +119,11 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 	if err != nil {
 		return storage.AppView{}, mapStorageError(err)
 	}
-
 	nextApp := applyAppPatch(curApp, in)
-	if err := validateAppPolicy(nextApp.AppPolicy); err != nil {
+	if err := validateAppPolicy(nextApp.AppPolicy, true); err != nil {
 		return storage.AppView{}, err
 	}
-	if nextApp.MaxUserConcurrentRuns < 1 || nextApp.MaxUserConcurrentRuns > nextApp.MaxConcurrentRuns {
-		return storage.AppView{}, fmt.Errorf("%w: max_user_concurrent_runs (%d) must be in 1..%d",
-			ErrInvalidArgument, nextApp.MaxUserConcurrentRuns, nextApp.MaxConcurrentRuns)
-	}
 
-	now := r.now().UTC()
 	patch := storage.AppPatch{
 		AllowedModels:         in.AllowedModels,
 		ProviderConfigs:       in.ProviderConfigs,
@@ -155,10 +134,10 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 		MaxUserConcurrentRuns: in.MaxUserConcurrentRuns,
 		DailyTokenLimit:       in.DailyTokenLimit,
 		Status:                in.Status,
-		UpdatedAt:             now,
+		UpdatedAt:             r.now().UTC(),
 	}
 
-	// 情况 1：业务切为 disabled -> 先落库，再立即注销监听并排空摘除线上 Runtime。
+	// 1. 业务切为 disabled -> 先落库，再立即注销监听并排空摘除线上 Runtime。
 	if nextApp.Status == storage.AppStatusDisabled {
 		view, err := r.deps.Store.PatchApp(ctx, appID, patch)
 		if err != nil {
@@ -169,49 +148,43 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 		return view, nil
 	}
 
-	// 情况 2：处于或恢复 active 且有生效配置，变更涉及凭据/分组/恢复激活 -> 预检先建、探针通过后再落库原子切换。
+	// 2. 处于或恢复 active 且有生效配置，变更涉及凭据/分组/恢复激活 -> 预检先建、探针通过后再落库原子切换。
 	needsRebuild := nextApp.ActiveConfigID != nil &&
 		(in.ProviderConfigs != nil || in.MCPConfigs != nil || in.AllowedNacosGroups != nil ||
 			(in.Status != nil && curApp.Status != storage.AppStatusActive))
-
-	if needsRebuild {
-		if r.isClosed() {
-			return storage.AppView{}, ErrNotReady
-		}
-		cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, *nextApp.ActiveConfigID)
-		if err != nil {
-			return storage.AppView{}, mapStorageError(err)
-		}
-		built, err := r.buildRuntimeForConfig(ctx, nextApp, cfgRecord, buildOptions{
-			enforceAllowedModels: false, // 撤回单个模型不阻断同业务其他 Agent 重建
-			probeRequiredMCPs:    true,
-			allowSkillFetch:      true,
-			forceSkillRefresh:    false,
-			viewID:               slot.nextViewID(),
-			configSource:         configSourceLive,
-		})
-		if err != nil {
-			return storage.AppView{}, err
-		}
-
+	if !needsRebuild {
 		view, err := r.deps.Store.PatchApp(ctx, appID, patch)
-		if err != nil {
-			r.discardBuiltRuntime(built)
-			return storage.AppView{}, mapStorageError(err)
-		}
-		if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
-			persistSnapshot: true,
-			syncListeners:   true,
-		}); err != nil {
-			return storage.AppView{}, err
-		}
-		return view, nil
+		return view, mapStorageError(err)
 	}
 
-	// 情况 3：仅改 allowed_models / 限流 / 日配额，或尚无 active_config_id -> 直接落库，不中断现有 Runtime。
-	view, err := r.deps.Store.PatchApp(ctx, appID, patch)
+	if r.isClosed() {
+		return storage.AppView{}, ErrNotReady
+	}
+	cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, *nextApp.ActiveConfigID)
 	if err != nil {
 		return storage.AppView{}, mapStorageError(err)
+	}
+	built, err := r.buildRuntimeForConfig(ctx, nextApp, cfgRecord, buildOptions{
+		enforceAllowedModels: false, // 撤回单个模型不阻断同业务其他 Agent 重建
+		probeRequiredMCPs:    true,
+		allowSkillFetch:      true,
+		viewID:               slot.nextViewID(),
+		configSource:         configSourceLive,
+	})
+	if err != nil {
+		return storage.AppView{}, err
+	}
+
+	view, err := r.deps.Store.PatchApp(ctx, appID, patch)
+	if err != nil {
+		r.discardBuiltRuntime(built)
+		return storage.AppView{}, mapStorageError(err)
+	}
+	if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
+		persistSnapshot: true,
+		syncListeners:   true,
+	}); err != nil {
+		return storage.AppView{}, err
 	}
 	return view, nil
 }
@@ -221,9 +194,9 @@ func (r *AppRegistry) RotateAppToken(ctx context.Context, appID string) (RotateT
 	if r.deps.Store == nil {
 		return RotateTokenResult{}, ErrNotImplemented
 	}
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return RotateTokenResult{}, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return RotateTokenResult{}, err
 	}
 	rawToken, err := generateAppToken()
 	if err != nil {
@@ -233,19 +206,21 @@ func (r *AppRegistry) RotateAppToken(ctx context.Context, appID string) (RotateT
 	if err := r.deps.Store.RotateAppToken(ctx, appID, auth.HashAppToken(rawToken), now); err != nil {
 		return RotateTokenResult{}, mapStorageError(err)
 	}
-	return RotateTokenResult{
-		AppID:     appID,
-		AppToken:  rawToken,
-		RotatedAt: now,
-	}, nil
+	return RotateTokenResult{AppID: appID, AppToken: rawToken, RotatedAt: now}, nil
 }
 
-func generateAppToken() (string, error) {
-	var raw [24]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("registry: generate app token: %w", err)
+func (r *AppRegistry) validateAppSpec(
+	providers map[string]storage.ProviderCredential,
+	mcps map[string]storage.MCPCredential,
+	policy storage.AppPolicy,
+) error {
+	if err := r.validateProviderCredentials(providers); err != nil {
+		return err
 	}
-	return "magent_app_" + hex.EncodeToString(raw[:]), nil
+	if err := validateMCPCredentials(mcps); err != nil {
+		return err
+	}
+	return validateAppPolicy(policy, false)
 }
 
 func (r *AppRegistry) validateEndpointURL(raw string) error {
@@ -289,58 +264,98 @@ func validateMCPCredentials(creds map[string]storage.MCPCredential) error {
 	return nil
 }
 
-func validateAppPolicy(p storage.AppPolicy) error {
+func validateAppPolicy(p storage.AppPolicy, requirePositiveUserRuns bool) error {
 	if p.MaxQPS < 0 || p.DailyTokenLimit < 0 || p.MaxConcurrentRuns < 0 || p.MaxUserConcurrentRuns < 0 {
 		return fmt.Errorf("%w: quota and concurrency limits must be non-negative", ErrInvalidArgument)
 	}
-	for _, m := range p.AllowedModels {
-		if strings.TrimSpace(m) == "" {
-			return fmt.Errorf("%w: allowed_models contains empty entry", ErrInvalidArgument)
+	if (requirePositiveUserRuns && p.MaxUserConcurrentRuns < 1) || p.MaxUserConcurrentRuns > p.MaxConcurrentRuns {
+		return fmt.Errorf("%w: max_user_concurrent_runs (%d) exceeds max_concurrent_runs (%d)",
+			ErrInvalidArgument, p.MaxUserConcurrentRuns, p.MaxConcurrentRuns)
+	}
+	for _, list := range []struct {
+		name string
+		vals []string
+	}{
+		{"allowed_models", p.AllowedModels},
+		{"allowed_nacos_groups", p.AllowedNacosGroups},
+	} {
+		for _, v := range list.vals {
+			if strings.TrimSpace(v) == "" {
+				return fmt.Errorf("%w: %s contains empty entry", ErrInvalidArgument, list.name)
+			}
 		}
 	}
-	for _, g := range p.AllowedNacosGroups {
-		if strings.TrimSpace(g) == "" {
-			return fmt.Errorf("%w: allowed_nacos_groups contains empty entry", ErrInvalidArgument)
-		}
+	return nil
+}
+
+func validateOptionalAppStatus(status *storage.AppStatus) error {
+	if status != nil && *status != storage.AppStatusActive && *status != storage.AppStatusDisabled {
+		return fmt.Errorf("%w: invalid status %q", ErrInvalidArgument, *status)
 	}
 	return nil
 }
 
 func applyAppPatch(cur storage.App, in PatchAppInput) storage.App {
 	next := cur
-	next.AllowedModels = slices.Clone(cur.AllowedModels)
-	next.AllowedNacosGroups = slices.Clone(cur.AllowedNacosGroups)
+	next.AppPolicy = cloneAppPolicy(cur.AppPolicy)
 	next.ProviderConfigs = cloneProviderCreds(cur.ProviderConfigs)
 	next.MCPConfigs = cloneMCPCreds(cur.MCPConfigs)
 
-	if in.AllowedModels != nil {
-		next.AllowedModels = slices.Clone(*in.AllowedModels)
-	}
-	if in.AllowedNacosGroups != nil {
-		next.AllowedNacosGroups = slices.Clone(*in.AllowedNacosGroups)
-	}
+	cloneSliceIfNotNil(&next.AllowedModels, in.AllowedModels)
+	cloneSliceIfNotNil(&next.AllowedNacosGroups, in.AllowedNacosGroups)
 	if in.ProviderConfigs != nil {
 		next.ProviderConfigs = cloneProviderCreds(*in.ProviderConfigs)
 	}
 	if in.MCPConfigs != nil {
 		next.MCPConfigs = cloneMCPCreds(*in.MCPConfigs)
 	}
-	if in.MaxQPS != nil {
-		next.MaxQPS = *in.MaxQPS
-	}
-	if in.MaxConcurrentRuns != nil {
-		next.MaxConcurrentRuns = *in.MaxConcurrentRuns
-	}
-	if in.MaxUserConcurrentRuns != nil {
-		next.MaxUserConcurrentRuns = *in.MaxUserConcurrentRuns
-	}
-	if in.DailyTokenLimit != nil {
-		next.DailyTokenLimit = *in.DailyTokenLimit
-	}
-	if in.Status != nil {
-		next.Status = *in.Status
-	}
+	setIfNotNil(&next.MaxQPS, in.MaxQPS)
+	setIfNotNil(&next.MaxConcurrentRuns, in.MaxConcurrentRuns)
+	setIfNotNil(&next.MaxUserConcurrentRuns, in.MaxUserConcurrentRuns)
+	setIfNotNil(&next.DailyTokenLimit, in.DailyTokenLimit)
+	setIfNotNil(&next.Status, in.Status)
 	return next
+}
+
+func generateAppToken() (string, error) {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("registry: generate app token: %w", err)
+	}
+	return "magent_app_" + hex.EncodeToString(raw[:]), nil
+}
+
+func requireAppID(appID string) (string, error) {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return "", fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	}
+	return appID, nil
+}
+
+func normalizePagination(page, pageSize int) (int, int, error) {
+	if page == 0 {
+		page = 1
+	}
+	if pageSize == 0 {
+		pageSize = 20
+	}
+	if page < 1 || pageSize < 1 || pageSize > 100 {
+		return 0, 0, fmt.Errorf("%w: invalid pagination page=%d page_size=%d", ErrInvalidArgument, page, pageSize)
+	}
+	return page, pageSize, nil
+}
+
+func setIfNotNil[T any](dst, src *T) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func cloneSliceIfNotNil[T any](dst, src *[]T) {
+	if src != nil {
+		*dst = slices.Clone(*src)
+	}
 }
 
 func cloneProviderCreds(in map[string]storage.ProviderCredential) map[string]storage.ProviderCredential {
@@ -356,10 +371,7 @@ func cloneMCPCreds(in map[string]storage.MCPCredential) map[string]storage.MCPCr
 	}
 	out := make(map[string]storage.MCPCredential, len(in))
 	for k, v := range in {
-		out[k] = storage.MCPCredential{
-			BearerToken: v.BearerToken,
-			Headers:     maps.Clone(v.Headers),
-		}
+		out[k] = storage.MCPCredential{BearerToken: v.BearerToken, Headers: maps.Clone(v.Headers)}
 	}
 	return out
 }

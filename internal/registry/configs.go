@@ -25,7 +25,7 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/session"
 )
 
-// yamlJSONRaw 支持 YAML 原生结构与 JSON RawMessage 之间的无损互转（供 MCP inputSchema 与快照序列化共用）。
+// yamlJSONRaw 支持 YAML 原生结构与 JSON RawMessage 之间的无损互转（供 MCP inputSchema、samplingParams 与快照序列化共用）。
 type yamlJSONRaw json.RawMessage
 
 func (j *yamlJSONRaw) UnmarshalYAML(node *yaml.Node) error {
@@ -46,10 +46,7 @@ func (j yamlJSONRaw) MarshalYAML() (any, error) {
 		return nil, nil
 	}
 	var out any
-	if err := json.Unmarshal(j, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return out, json.Unmarshal(j, &out)
 }
 
 type nacosRefSpec struct {
@@ -57,6 +54,20 @@ type nacosRefSpec struct {
 	Namespace string `yaml:"namespace,omitempty"`
 	Group     string `yaml:"group,omitempty"`
 	DataID    string `yaml:"dataId,omitempty"`
+}
+
+func (ref nacosRefSpec) resolveKey(r *AppRegistry, app storage.App, field string) (listenKey, error) {
+	if strings.TrimSpace(ref.From) != "nacos" {
+		return listenKey{}, fmt.Errorf("%w: %s.from must be \"nacos\" (got %q)", ErrConfigValidation, field, ref.From)
+	}
+	if err := checkNacosGroupAllowed(app, ref.Group); err != nil {
+		return listenKey{}, err
+	}
+	dataID := strings.TrimSpace(ref.DataID)
+	if dataID == "" {
+		return listenKey{}, fmt.Errorf("%w: %s.dataId is required", ErrConfigValidation, field)
+	}
+	return listenKey{Namespace: r.resolveNamespace(ref.Namespace), Group: strings.TrimSpace(ref.Group), DataID: dataID}, nil
 }
 
 type skillSourceSpec struct {
@@ -112,16 +123,10 @@ func (r *retryPolicySpec) toSession() *session.RetryPolicy {
 	if r == nil {
 		return nil
 	}
-	out := &session.RetryPolicy{}
-	if r.MaxTransportRetries != nil {
-		v := *r.MaxTransportRetries
-		out.MaxTransportRetries = &v
+	return &session.RetryPolicy{
+		MaxTransportRetries: clonePtr(r.MaxTransportRetries),
+		MaxRunRetries:       clonePtr(r.MaxRunRetries),
 	}
-	if r.MaxRunRetries != nil {
-		v := *r.MaxRunRetries
-		out.MaxRunRetries = &v
-	}
-	return out
 }
 
 type profileSpec struct {
@@ -164,23 +169,35 @@ type buildOptions struct {
 	pinnedSkills         []skillRef
 }
 
+func (r *AppRegistry) loadActiveApp(ctx context.Context, rawAppID string) (string, storage.App, error) {
+	if r.deps.Store == nil {
+		return "", storage.App{}, ErrNotImplemented
+	}
+	appID, err := requireAppID(rawAppID)
+	if err != nil {
+		return "", storage.App{}, err
+	}
+	app, err := r.deps.Store.GetApp(ctx, appID)
+	if err != nil {
+		return "", storage.App{}, mapStorageError(err)
+	}
+	if app.Status == storage.AppStatusDisabled {
+		return "", storage.App{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+	}
+	return appID, app, nil
+}
+
 // ListConfigs 分页查询业务线配置历史版本。
 func (r *AppRegistry) ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error) {
 	if r.deps.Store == nil {
 		return nil, nil, 0, ErrNotImplemented
 	}
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return nil, nil, 0, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, nil, 0, err
 	}
-	if page == 0 {
-		page = 1
-	}
-	if pageSize == 0 {
-		pageSize = 20
-	}
-	if page < 1 || pageSize < 1 || pageSize > 100 {
-		return nil, nil, 0, fmt.Errorf("%w: invalid pagination page=%d page_size=%d", ErrInvalidArgument, page, pageSize)
+	if page, pageSize, err = normalizePagination(page, pageSize); err != nil {
+		return nil, nil, 0, err
 	}
 	app, err := r.deps.Store.GetApp(ctx, appID)
 	if err != nil {
@@ -193,47 +210,30 @@ func (r *AppRegistry) ListConfigs(ctx context.Context, appID string, page, pageS
 	if items == nil {
 		items = []storage.AppConfigSummary{}
 	}
-	var activeID *int64
-	if app.ActiveConfigID != nil {
-		v := *app.ActiveConfigID
-		activeID = &v
-	}
-	return items, activeID, total, nil
+	return items, clonePtr(app.ActiveConfigID), total, nil
 }
 
 // CreateConfig 预检并创建新配置版本，可选立即激活。
 // activate=true 时在写库前先完成全部静态预检与 optional: false MCP 探针，避免失败留下孤儿配置记录。
 func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateConfigInput) (ConfigCreateResult, error) {
-	if r.deps.Store == nil {
-		return ConfigCreateResult{}, ErrNotImplemented
-	}
-	appID = strings.TrimSpace(appID)
 	name := strings.TrimSpace(in.Name)
-	if appID == "" || name == "" {
+	if name == "" {
 		return ConfigCreateResult{}, fmt.Errorf("%w: app_id and name are required", ErrInvalidArgument)
 	}
-
-	app, err := r.deps.Store.GetApp(ctx, appID)
+	appID, app, err := r.loadActiveApp(ctx, appID)
 	if err != nil {
-		return ConfigCreateResult{}, mapStorageError(err)
+		return ConfigCreateResult{}, err
 	}
-	if app.Status == storage.AppStatusDisabled {
-		return ConfigCreateResult{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
-	}
-
 	cfgRecord, err := buildAppConfigRecord(appID, name, in, r.now().UTC())
 	if err != nil {
 		return ConfigCreateResult{}, err
 	}
 
 	slot := r.getOrCreateSlot(appID)
-
-	// 锁外完成静态预检、Skill 按需拉取与（activate=true 时的）必填 MCP 连通性探针。
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
 		enforceAllowedModels: true,
 		probeRequiredMCPs:    in.Activate,
 		allowSkillFetch:      true,
-		forceSkillRefresh:    false,
 		viewID:               slot.nextViewID(),
 		configSource:         configSourceLive,
 	})
@@ -242,25 +242,17 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 	}
 
 	if !in.Activate {
-		agents := slices.Clone(built.agents)
-		toolNames := slices.Clone(built.tools)
+		agents, toolNames := slices.Clone(built.agents), slices.Clone(built.tools)
 		r.discardBuiltRuntime(built)
-
 		summary, err := r.deps.Store.CreateConfig(ctx, cfgRecord)
 		if err != nil {
 			return ConfigCreateResult{}, mapStorageError(err)
-		}
-		var activeID *int64
-		if app.ActiveConfigID != nil {
-			v := *app.ActiveConfigID
-			activeID = &v
 		}
 		return ConfigCreateResult{
 			ID:             summary.ID,
 			Name:           summary.Name,
 			ConfigMode:     summary.ConfigMode,
-			Activated:      false,
-			ActiveConfigID: activeID,
+			ActiveConfigID: clonePtr(app.ActiveConfigID),
 			Agents:         agents,
 			Tools:          toolNames,
 		}, nil
@@ -273,16 +265,10 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 		r.discardBuiltRuntime(built)
 		return ConfigCreateResult{}, ErrNotReady
 	}
-	curApp, err := r.deps.Store.GetApp(ctx, appID)
-	if err != nil {
+	if _, _, err := r.loadActiveApp(ctx, appID); err != nil {
 		r.discardBuiltRuntime(built)
-		return ConfigCreateResult{}, mapStorageError(err)
+		return ConfigCreateResult{}, err
 	}
-	if curApp.Status != storage.AppStatusActive {
-		r.discardBuiltRuntime(built)
-		return ConfigCreateResult{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
-	}
-
 	summary, err := r.deps.Store.CreateConfig(ctx, cfgRecord)
 	if err != nil {
 		r.discardBuiltRuntime(built)
@@ -298,7 +284,6 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 	}); err != nil {
 		return ConfigCreateResult{}, err
 	}
-
 	activeID := summary.ID
 	return ConfigCreateResult{
 		ID:             summary.ID,
@@ -313,20 +298,12 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 
 // ActivateConfig 激活指定配置版本（对已生效版本重入调用触发绕过 TTL 的强制刷新）。
 func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID int64) (ActivateConfigResult, error) {
-	if r.deps.Store == nil {
-		return ActivateConfigResult{}, ErrNotImplemented
-	}
-	appID = strings.TrimSpace(appID)
-	if appID == "" || configID <= 0 {
+	if configID <= 0 {
 		return ActivateConfigResult{}, fmt.Errorf("%w: app_id and positive config_id are required", ErrInvalidArgument)
 	}
-
-	app, err := r.deps.Store.GetApp(ctx, appID)
+	appID, app, err := r.loadActiveApp(ctx, appID)
 	if err != nil {
-		return ActivateConfigResult{}, mapStorageError(err)
-	}
-	if app.Status == storage.AppStatusDisabled {
-		return ActivateConfigResult{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+		return ActivateConfigResult{}, err
 	}
 	cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, configID)
 	if err != nil {
@@ -334,25 +311,21 @@ func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID
 	}
 
 	slot := r.getOrCreateSlot(appID)
-	forceRefresh := app.ActiveConfigID != nil && *app.ActiveConfigID == configID
-
-	// 锁外完成新 Runtime 编译与全部 optional: false MCP 探针，失败保留旧 Runtime 并记录最近错误。
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
 		enforceAllowedModels: true,
 		probeRequiredMCPs:    true,
 		allowSkillFetch:      true,
-		forceSkillRefresh:    forceRefresh,
+		forceSkillRefresh:    app.ActiveConfigID != nil && *app.ActiveConfigID == configID,
 		viewID:               slot.nextViewID(),
 		configSource:         configSourceLive,
 	})
 	if err != nil {
-		slot.setLastReloadError(err.Error())
+		slot.setSyncError(watchKindMain, err.Error())
 		return ActivateConfigResult{}, err
 	}
 
 	slot.opMu.Lock()
 	defer slot.opMu.Unlock()
-
 	if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
 		persistSnapshot: true,
 		syncListeners:   true,
@@ -361,7 +334,6 @@ func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID
 	}); err != nil {
 		return ActivateConfigResult{}, err
 	}
-
 	return ActivateConfigResult{
 		ActiveConfigID: configID,
 		Agents:         slices.Clone(built.agents),
@@ -375,12 +347,11 @@ func (r *AppRegistry) ValidateConfig(ctx context.Context, appID string, in Valid
 	if r.deps.Store == nil {
 		return ValidateConfigResult{}, ErrNotImplemented
 	}
-	appID = strings.TrimSpace(appID)
-	if appID == "" {
-		return ValidateConfigResult{}, fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return ValidateConfigResult{}, err
 	}
-	hasID := in.ConfigID != nil
-	hasYAML := strings.TrimSpace(in.ConfigYAML) != ""
+	hasID, hasYAML := in.ConfigID != nil, strings.TrimSpace(in.ConfigYAML) != ""
 	if hasID == hasYAML {
 		return ValidateConfigResult{}, fmt.Errorf("%w: exactly one of config_id or config_yaml is required", ErrInvalidArgument)
 	}
@@ -392,7 +363,6 @@ func (r *AppRegistry) ValidateConfig(ctx context.Context, appID string, in Valid
 	if err != nil {
 		return ValidateConfigResult{}, mapStorageError(err)
 	}
-
 	var cfgRecord storage.AppConfig
 	if hasID {
 		cfgRecord, err = r.deps.Store.GetConfig(ctx, appID, *in.ConfigID)
@@ -401,12 +371,7 @@ func (r *AppRegistry) ValidateConfig(ctx context.Context, appID string, in Valid
 		}
 	} else {
 		yamlCopy := in.ConfigYAML
-		cfgRecord = storage.AppConfig{
-			AppID:      appID,
-			Name:       "dry-run",
-			ConfigMode: storage.ConfigModeInline,
-			ConfigYAML: &yamlCopy,
-		}
+		cfgRecord = storage.AppConfig{AppID: appID, Name: "dry-run", ConfigMode: storage.ConfigModeInline, ConfigYAML: &yamlCopy}
 	}
 
 	slot := r.getOrCreateSlot(appID)
@@ -414,37 +379,19 @@ func (r *AppRegistry) ValidateConfig(ctx context.Context, appID string, in Valid
 		enforceAllowedModels: true,
 		probeRequiredMCPs:    true,
 		allowSkillFetch:      true,
-		forceSkillRefresh:    false,
 		viewID:               slot.nextViewID(),
 		configSource:         configSourceLive,
 	})
 	if err != nil {
-		return ValidateConfigResult{
-			Valid:  false,
-			Agents: []string{},
-			Tools:  []string{},
-			Errors: []string{err.Error()},
-		}, nil
+		return ValidateConfigResult{Valid: false, Agents: []string{}, Tools: []string{}, Errors: []string{err.Error()}}, nil
 	}
-
-	agents := slices.Clone(built.agents)
-	toolNames := slices.Clone(built.tools)
+	agents, toolNames := slices.Clone(built.agents), slices.Clone(built.tools)
 	r.discardBuiltRuntime(built)
-	return ValidateConfigResult{
-		Valid:  true,
-		Agents: agents,
-		Tools:  toolNames,
-		Errors: []string{},
-	}, nil
+	return ValidateConfigResult{Valid: true, Agents: agents, Tools: toolNames, Errors: []string{}}, nil
 }
 
 func buildAppConfigRecord(appID, name string, in CreateConfigInput, now time.Time) (storage.AppConfig, error) {
-	rec := storage.AppConfig{
-		AppID:      appID,
-		Name:       name,
-		ConfigMode: in.ConfigMode,
-		CreatedAt:  now,
-	}
+	rec := storage.AppConfig{AppID: appID, Name: name, ConfigMode: in.ConfigMode, CreatedAt: now}
 	switch in.ConfigMode {
 	case storage.ConfigModeInline:
 		if strings.TrimSpace(in.ConfigYAML) == "" {
@@ -459,17 +406,14 @@ func buildAppConfigRecord(appID, name string, in CreateConfigInput, now time.Tim
 		if strings.TrimSpace(in.ConfigYAML) != "" {
 			return storage.AppConfig{}, fmt.Errorf("%w: config_yaml is not allowed in nacos mode", ErrInvalidArgument)
 		}
-		group := strings.TrimSpace(in.NacosGroup)
-		dataID := strings.TrimSpace(in.NacosDataID)
+		group, dataID := strings.TrimSpace(in.NacosGroup), strings.TrimSpace(in.NacosDataID)
 		if group == "" || dataID == "" {
 			return storage.AppConfig{}, fmt.Errorf("%w: nacos_group and nacos_data_id are required for nacos mode", ErrInvalidArgument)
 		}
-		ns := strings.TrimSpace(in.NacosNamespace)
-		if ns != "" {
+		if ns := strings.TrimSpace(in.NacosNamespace); ns != "" {
 			rec.NacosNamespace = &ns
 		}
-		rec.NacosGroup = &group
-		rec.NacosDataID = &dataID
+		rec.NacosGroup, rec.NacosDataID = &group, &dataID
 	default:
 		return storage.AppConfig{}, fmt.Errorf("%w: unsupported config_mode %q", ErrInvalidArgument, in.ConfigMode)
 	}
@@ -477,11 +421,7 @@ func buildAppConfigRecord(appID, name string, in CreateConfigInput, now time.Tim
 }
 
 func (r *AppRegistry) resolveNamespace(raw string) string {
-	ns := strings.TrimSpace(raw)
-	if ns != "" {
-		return ns
-	}
-	return strings.TrimSpace(r.deps.Config.Nacos.Namespace)
+	return firstNonEmpty(raw, r.deps.Config.Nacos.Namespace)
 }
 
 func checkNacosGroupAllowed(app storage.App, group string) error {
@@ -495,21 +435,27 @@ func checkNacosGroupAllowed(app storage.App, group string) error {
 	return nil
 }
 
+func decodeStrictYAML[T any](raw, label string, singleDoc bool) (T, error) {
+	var out T
+	dec := yaml.NewDecoder(strings.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&out); err != nil {
+		return out, fmt.Errorf("%w: invalid %s: %v", ErrConfigValidation, label, err)
+	}
+	if singleDoc {
+		var trailing yaml.Node
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return out, fmt.Errorf("%w: %s must contain a single document", ErrConfigValidation, label)
+		}
+	}
+	return out, nil
+}
+
 func decodeRuntimeDocument(raw string) (runtimeDocument, error) {
 	if strings.TrimSpace(raw) == "" {
 		return runtimeDocument{}, fmt.Errorf("%w: runtime YAML is empty", ErrConfigValidation)
 	}
-	var doc runtimeDocument
-	dec := yaml.NewDecoder(strings.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&doc); err != nil {
-		return runtimeDocument{}, fmt.Errorf("%w: invalid runtime YAML: %v", ErrConfigValidation, err)
-	}
-	var trailing yaml.Node
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return runtimeDocument{}, fmt.Errorf("%w: runtime YAML must contain a single document", ErrConfigValidation)
-	}
-	return doc, nil
+	return decodeStrictYAML[runtimeDocument](raw, "runtime YAML", true)
 }
 
 func decodeMCPToolsYAML(raw string) ([]mcpToolSchemaSpec, error) {
@@ -525,101 +471,65 @@ func decodeMCPToolsYAML(raw string) ([]mcpToolSchemaSpec, error) {
 	if len(node.Content) == 0 {
 		return nil, fmt.Errorf("%w: empty mcp schemaSource YAML", ErrConfigValidation)
 	}
-	root := node.Content[0]
-	if root.Kind == yaml.SequenceNode {
-		var list []mcpToolSchemaSpec
-		dec := yaml.NewDecoder(strings.NewReader(trimmed))
-		dec.KnownFields(true)
-		if err := dec.Decode(&list); err != nil {
-			return nil, fmt.Errorf("%w: invalid mcp schemaSource tools list: %v", ErrConfigValidation, err)
-		}
-		return list, nil
+	if node.Content[0].Kind == yaml.SequenceNode {
+		return decodeStrictYAML[[]mcpToolSchemaSpec](trimmed, "mcp schemaSource tools list", false)
 	}
-	var wrapper struct {
+	wrapper, err := decodeStrictYAML[struct {
 		Tools []mcpToolSchemaSpec `yaml:"tools"`
-	}
-	dec := yaml.NewDecoder(strings.NewReader(trimmed))
-	dec.KnownFields(true)
-	if err := dec.Decode(&wrapper); err != nil {
-		return nil, fmt.Errorf("%w: invalid mcp schemaSource document: %v", ErrConfigValidation, err)
-	}
-	return wrapper.Tools, nil
+	}](trimmed, "mcp schemaSource document", false)
+	return wrapper.Tools, err
 }
 
 func (r *AppRegistry) fetchNacosConfig(ctx context.Context, app storage.App, ref nacosRefSpec, field string) (string, listenKey, error) {
-	if strings.TrimSpace(ref.From) != "nacos" {
-		return "", listenKey{}, fmt.Errorf("%w: %s.from must be \"nacos\" (got %q)", ErrConfigValidation, field, ref.From)
-	}
-	if err := checkNacosGroupAllowed(app, ref.Group); err != nil {
+	key, err := ref.resolveKey(r, app, field)
+	if err != nil {
 		return "", listenKey{}, err
-	}
-	dataID := strings.TrimSpace(ref.DataID)
-	if dataID == "" {
-		return "", listenKey{}, fmt.Errorf("%w: %s.dataId is required", ErrConfigValidation, field)
 	}
 	if r.deps.ConfigClient == nil {
 		return "", listenKey{}, fmt.Errorf("%w: nacos config client is not configured", ErrConfigValidation)
 	}
-	ns := r.resolveNamespace(ref.Namespace)
-	group := strings.TrimSpace(ref.Group)
-	content, err := r.deps.ConfigClient.GetConfig(ctx, ns, group, dataID)
+	content, err := r.deps.ConfigClient.GetConfig(ctx, key.Namespace, key.Group, key.DataID)
 	if err != nil {
-		return "", listenKey{}, fmt.Errorf("%w: fetch %s (%s/%s/%s): %v", ErrConfigValidation, field, ns, group, dataID, err)
+		return "", listenKey{}, fmt.Errorf("%w: fetch %s (%s/%s/%s): %v", ErrConfigValidation, field, key.Namespace, key.Group, key.DataID, err)
 	}
-	return content, listenKey{Namespace: ns, Group: group, DataID: dataID}, nil
+	return content, key, nil
 }
 
 func (r *AppRegistry) extractRecoveryWatchKeys(app storage.App, cfgRecord storage.AppConfig) []watchedConfig {
 	switch cfgRecord.ConfigMode {
 	case storage.ConfigModeNacos:
-		group := strings.TrimSpace(derefString(cfgRecord.NacosGroup))
-		dataID := strings.TrimSpace(derefString(cfgRecord.NacosDataID))
-		if group == "" || dataID == "" || checkNacosGroupAllowed(app, group) != nil {
-			return nil
+		ref := nacosRefSpec{
+			From:      "nacos",
+			Namespace: derefString(cfgRecord.NacosNamespace),
+			Group:     derefString(cfgRecord.NacosGroup),
+			DataID:    derefString(cfgRecord.NacosDataID),
 		}
-		return []watchedConfig{{
-			key:  listenKey{Namespace: r.resolveNamespace(derefString(cfgRecord.NacosNamespace)), Group: group, DataID: dataID},
-			kind: watchKindMain,
-		}}
+		if key, err := ref.resolveKey(r, app, "nacos"); err == nil {
+			return []watchedConfig{{key: key, kind: watchKindMain}}
+		}
 	case storage.ConfigModeInline:
-		if cfgRecord.ConfigYAML == nil {
-			return nil
-		}
-		doc, err := decodeRuntimeDocument(*cfgRecord.ConfigYAML)
+		doc, err := decodeRuntimeDocument(derefString(cfgRecord.ConfigYAML))
 		if err != nil {
 			return nil
 		}
 		var keys []watchedConfig
 		for _, srv := range doc.MCPServers {
-			if srv.SchemaSource != nil && strings.TrimSpace(srv.SchemaSource.From) == "nacos" &&
-				checkNacosGroupAllowed(app, srv.SchemaSource.Group) == nil && strings.TrimSpace(srv.SchemaSource.DataID) != "" {
-				keys = append(keys, watchedConfig{
-					key: listenKey{
-						Namespace: r.resolveNamespace(srv.SchemaSource.Namespace),
-						Group:     strings.TrimSpace(srv.SchemaSource.Group),
-						DataID:    strings.TrimSpace(srv.SchemaSource.DataID),
-					},
-					kind: watchKindSchema,
-				})
+			if srv.SchemaSource != nil {
+				if key, err := srv.SchemaSource.resolveKey(r, app, "schemaSource"); err == nil {
+					keys = append(keys, watchedConfig{key: key, kind: watchKindSchema})
+				}
 			}
 		}
 		for _, prof := range doc.Profiles {
-			if prof.SystemPromptSource != nil && strings.TrimSpace(prof.SystemPromptSource.From) == "nacos" &&
-				checkNacosGroupAllowed(app, prof.SystemPromptSource.Group) == nil && strings.TrimSpace(prof.SystemPromptSource.DataID) != "" {
-				keys = append(keys, watchedConfig{
-					key: listenKey{
-						Namespace: r.resolveNamespace(prof.SystemPromptSource.Namespace),
-						Group:     strings.TrimSpace(prof.SystemPromptSource.Group),
-						DataID:    strings.TrimSpace(prof.SystemPromptSource.DataID),
-					},
-					kind: watchKindPrompt,
-				})
+			if prof.SystemPromptSource != nil {
+				if key, err := prof.SystemPromptSource.resolveKey(r, app, "systemPromptSource"); err == nil {
+					keys = append(keys, watchedConfig{key: key, kind: watchKindPrompt})
+				}
 			}
 		}
 		return keys
-	default:
-		return nil
 	}
+	return nil
 }
 
 func (r *AppRegistry) buildRuntimeFromSnapshot(ctx context.Context, app storage.App, snap storage.AppSnapshot, viewID uint64) (*builtRuntime, error) {
@@ -628,145 +538,122 @@ func (r *AppRegistry) buildRuntimeFromSnapshot(ctx context.Context, app storage.
 		return nil, fmt.Errorf("%w: decode snapshot skill_manifest: %v", ErrConfigValidation, err)
 	}
 	yamlCopy := snap.ResolvedYAML
-	cfgRecord := storage.AppConfig{
+	return r.buildRuntimeForConfig(ctx, app, storage.AppConfig{
 		ID:         snap.ConfigID,
 		AppID:      app.AppID,
 		Name:       "snapshot",
 		ConfigMode: storage.ConfigModeInline,
 		ConfigYAML: &yamlCopy,
-	}
-	return r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: false,
-		probeRequiredMCPs:    false,
-		allowSkillFetch:      true,
-		forceSkillRefresh:    false,
-		viewID:               viewID,
-		configSource:         configSourceSnapshot,
-		pinnedSkills:         pinned,
+	}, buildOptions{
+		allowSkillFetch: true,
+		viewID:          viewID,
+		configSource:    configSourceSnapshot,
+		pinnedSkills:    pinned,
 	})
 }
 
-func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App, cfgRecord storage.AppConfig, opts buildOptions) (*builtRuntime, error) {
-	catalog, err := r.ensureCatalog()
-	if err != nil {
-		return nil, err
-	}
-
+func (r *AppRegistry) loadConfigDocument(ctx context.Context, app storage.App, cfgRecord storage.AppConfig) (runtimeDocument, []watchedConfig, error) {
 	var (
 		rawYAML   string
 		watchKeys []watchedConfig
 	)
 	switch cfgRecord.ConfigMode {
 	case storage.ConfigModeInline:
-		if cfgRecord.ConfigYAML == nil || strings.TrimSpace(*cfgRecord.ConfigYAML) == "" {
-			return nil, fmt.Errorf("%w: inline config_yaml is empty", ErrConfigValidation)
+		rawYAML = derefString(cfgRecord.ConfigYAML)
+		if strings.TrimSpace(rawYAML) == "" {
+			return runtimeDocument{}, nil, fmt.Errorf("%w: inline config_yaml is empty", ErrConfigValidation)
 		}
-		rawYAML = *cfgRecord.ConfigYAML
 	case storage.ConfigModeNacos:
-		group := derefString(cfgRecord.NacosGroup)
-		if err := checkNacosGroupAllowed(app, group); err != nil {
-			return nil, err
+		ref := nacosRefSpec{
+			From:      "nacos",
+			Namespace: derefString(cfgRecord.NacosNamespace),
+			Group:     derefString(cfgRecord.NacosGroup),
+			DataID:    derefString(cfgRecord.NacosDataID),
 		}
-		dataID := derefString(cfgRecord.NacosDataID)
-		if strings.TrimSpace(dataID) == "" {
-			return nil, fmt.Errorf("%w: nacos_data_id is required", ErrConfigValidation)
-		}
-		if r.deps.ConfigClient == nil {
-			return nil, fmt.Errorf("%w: nacos config client is not configured", ErrConfigValidation)
-		}
-		ns := r.resolveNamespace(derefString(cfgRecord.NacosNamespace))
-		content, fetchErr := r.deps.ConfigClient.GetConfig(ctx, ns, group, dataID)
-		if fetchErr != nil {
-			return nil, fmt.Errorf("%w: fetch nacos config (%s/%s/%s): %v", ErrConfigValidation, ns, group, dataID, fetchErr)
+		content, key, err := r.fetchNacosConfig(ctx, app, ref, "nacos_config")
+		if err != nil {
+			return runtimeDocument{}, nil, err
 		}
 		rawYAML = content
-		watchKeys = append(watchKeys, watchedConfig{
-			key:  listenKey{Namespace: ns, Group: group, DataID: dataID},
-			kind: watchKindMain,
-		})
+		watchKeys = append(watchKeys, watchedConfig{key: key, kind: watchKindMain})
 	default:
-		return nil, fmt.Errorf("%w: unsupported config_mode %q", ErrConfigValidation, cfgRecord.ConfigMode)
+		return runtimeDocument{}, nil, fmt.Errorf("%w: unsupported config_mode %q", ErrConfigValidation, cfgRecord.ConfigMode)
 	}
 
 	doc, err := decodeRuntimeDocument(rawYAML)
 	if err != nil {
-		return nil, err
+		return runtimeDocument{}, nil, err
 	}
 	if len(doc.Profiles) == 0 {
-		return nil, fmt.Errorf("%w: at least one profile is required", ErrConfigValidation)
+		return runtimeDocument{}, nil, fmt.Errorf("%w: at least one profile is required", ErrConfigValidation)
 	}
-
-	// 1. 校验 skillSources 白名单（仅允许 from: nacos 且 group 命中 allowed_nacos_groups）。
 	for i, ss := range doc.SkillSources {
 		if strings.TrimSpace(ss.From) != "nacos" {
-			return nil, fmt.Errorf("%w: skillSources[%d].from must be \"nacos\" (got %q)", ErrConfigValidation, i, ss.From)
+			return runtimeDocument{}, nil, fmt.Errorf("%w: skillSources[%d].from must be \"nacos\" (got %q)", ErrConfigValidation, i, ss.From)
 		}
 		if err := checkNacosGroupAllowed(app, ss.Group); err != nil {
-			return nil, err
+			return runtimeDocument{}, nil, err
 		}
 	}
+	return doc, watchKeys, nil
+}
 
-	// 2. 解析并组装 MCP Servers（展开 schemaSource，校验 SSRF、forwardHeaders、超时与响应硬限）。
-	resolvedDoc := runtimeDocument{
-		SkillSources: slices.Clone(doc.SkillSources),
-		MCPServers:   make(map[string]mcpServerSpec, len(doc.MCPServers)),
-		Profiles:     make(map[string]profileSpec, len(doc.Profiles)),
-	}
-	mcpConfigs := make(map[string]mcp.ServerConfig, len(doc.MCPServers))
-	mcpOptional := make(map[string]bool, len(doc.MCPServers))
-	mcpNames := make([]string, 0, len(doc.MCPServers))
-	for name := range doc.MCPServers {
-		mcpNames = append(mcpNames, name)
-	}
-	slices.Sort(mcpNames)
+func (r *AppRegistry) compileMCPServers(
+	ctx context.Context,
+	app storage.App,
+	specs map[string]mcpServerSpec,
+) (map[string]mcp.ServerConfig, map[string]bool, map[string]mcpServerSpec, []string, []watchedConfig, error) {
+	names := sortedKeys(specs)
+	configs := make(map[string]mcp.ServerConfig, len(names))
+	optional := make(map[string]bool, len(names))
+	resolved := make(map[string]mcpServerSpec, len(names))
+	var watchKeys []watchedConfig
 
-	for _, alias := range mcpNames {
-		spec := doc.MCPServers[alias]
+	for _, alias := range names {
+		spec := specs[alias]
 		if mcp.TransportType(strings.TrimSpace(spec.Transport)) != mcp.TransportHTTP {
-			return nil, fmt.Errorf("%w: mcpServers.%s.transport must be \"http\" (got %q)", ErrConfigValidation, alias, spec.Transport)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.transport must be \"http\" (got %q)", ErrConfigValidation, alias, spec.Transport)
 		}
 		if strings.TrimSpace(spec.URL) == "" {
-			return nil, fmt.Errorf("%w: mcpServers.%s.url is required", ErrConfigValidation, alias)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.url is required", ErrConfigValidation, alias)
 		}
 		if err := r.validateEndpointURL(spec.URL); err != nil {
-			return nil, fmt.Errorf("%w: mcpServers.%s.url rejected", err, alias)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.url rejected", err, alias)
 		}
-		if err := validateForwardHeaders(alias, spec.ForwardHeaders); err != nil {
-			return nil, err
+		headerProvider, err := parseForwardHeaders(alias, spec.ForwardHeaders)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
 		}
 		if spec.ToolTimeout < 0 || spec.ConnectTimeout < 0 {
-			return nil, fmt.Errorf("%w: mcpServers.%s timeouts must be non-negative", ErrConfigValidation, alias)
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s timeouts must be non-negative", ErrConfigValidation, alias)
 		}
-
-		hasInlineTools := len(spec.Tools) > 0
-		hasSchemaSource := spec.SchemaSource != nil
-		if hasInlineTools == hasSchemaSource {
-			return nil, fmt.Errorf("%w: mcpServers.%s must specify exactly one of tools or schemaSource", ErrConfigValidation, alias)
+		if (len(spec.Tools) > 0) == (spec.SchemaSource != nil) {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s must specify exactly one of tools or schemaSource", ErrConfigValidation, alias)
 		}
 
 		toolSpecs := spec.Tools
-		if hasSchemaSource {
-			rawSchema, key, fetchErr := r.fetchNacosConfig(ctx, app, *spec.SchemaSource, fmt.Sprintf("mcpServers.%s.schemaSource", alias))
-			if fetchErr != nil {
-				return nil, fetchErr
+		if spec.SchemaSource != nil {
+			rawSchema, key, err := r.fetchNacosConfig(ctx, app, *spec.SchemaSource, fmt.Sprintf("mcpServers.%s.schemaSource", alias))
+			if err != nil {
+				return nil, nil, nil, nil, nil, err
 			}
 			watchKeys = append(watchKeys, watchedConfig{key: key, kind: watchKindSchema})
 			toolSpecs, err = decodeMCPToolsYAML(rawSchema)
 			if err != nil {
-				return nil, fmt.Errorf("%w: mcpServers.%s: %v", ErrConfigValidation, alias, err)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s: %v", ErrConfigValidation, alias, err)
 			}
 			if len(toolSpecs) == 0 {
-				return nil, fmt.Errorf("%w: mcpServers.%s.schemaSource defines no tools", ErrConfigValidation, alias)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.schemaSource defines no tools", ErrConfigValidation, alias)
 			}
 		}
 
 		staticTools := make([]mcp.StaticToolSchema, 0, len(toolSpecs))
 		for _, ts := range toolSpecs {
 			if strings.TrimSpace(ts.Name) == "" {
-				return nil, fmt.Errorf("%w: mcpServers.%s contains tool with empty name", ErrConfigValidation, alias)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s contains tool with empty name", ErrConfigValidation, alias)
 			}
 			if len(ts.InputSchema) > 0 && !json.Valid(ts.InputSchema) {
-				return nil, fmt.Errorf("%w: mcpServers.%s tool %q has invalid inputSchema", ErrConfigValidation, alias, ts.Name)
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s tool %q has invalid inputSchema", ErrConfigValidation, alias, ts.Name)
 			}
 			staticTools = append(staticTools, mcp.StaticToolSchema{
 				Name:        strings.TrimSpace(ts.Name),
@@ -775,99 +662,91 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 			})
 		}
 
-		toolTimeout := clampDuration(spec.ToolTimeout, r.deps.Config.Limits.MCPToolTimeout, r.deps.Config.Limits.MaxMCPToolTimeout)
 		cred := app.MCPConfigs[alias]
-		mcpConfigs[alias] = mcp.ServerConfig{
+		configs[alias] = mcp.ServerConfig{
 			Transport:        mcp.TransportHTTP,
 			Optional:         spec.Optional,
 			URL:              spec.URL,
 			Headers:          maps.Clone(cred.Headers),
 			BearerToken:      cred.BearerToken,
-			HeaderProvider:   buildMCPHeaderProvider(spec.ForwardHeaders),
+			HeaderProvider:   headerProvider,
 			HTTPClient:       r.deps.HTTPClient,
 			StaticTools:      staticTools,
 			ConnectTimeout:   spec.ConnectTimeout,
-			ToolTimeout:      toolTimeout,
+			ToolTimeout:      clampDuration(spec.ToolTimeout, r.deps.Config.Limits.MCPToolTimeout, r.deps.Config.Limits.MaxMCPToolTimeout),
 			MaxResponseBytes: r.deps.Config.Limits.MaxMCPResponseBytes,
 			Reconnect:        spec.Reconnect,
 		}
-		mcpOptional[alias] = spec.Optional
-
-		// 快照展开：将 schemaSource 内联为 tools，确保快照零外部 Nacos 依赖。
-		resolvedSpec := spec
-		resolvedSpec.Tools = toolSpecs
-		resolvedSpec.SchemaSource = nil
-		resolvedDoc.MCPServers[alias] = resolvedSpec
+		optional[alias] = spec.Optional
+		spec.Tools, spec.SchemaSource = toolSpecs, nil
+		resolved[alias] = spec
 	}
+	return configs, optional, resolved, names, watchKeys, nil
+}
 
-	// 3. 解析并校验 Profiles（展开 systemPromptSource、回退默认模型、钳制全局硬限、校验模型与凭据）。
-	profileNames := make([]string, 0, len(doc.Profiles))
-	for name := range doc.Profiles {
-		profileNames = append(profileNames, name)
-	}
-	slices.Sort(profileNames)
+func (r *AppRegistry) compileProfiles(
+	ctx context.Context,
+	app storage.App,
+	catalog *config.ModelCatalog,
+	doc runtimeDocument,
+	enforceAllowedModels bool,
+) ([]runtime.AgentProfile, map[string]profileSpec, map[string]struct{}, []watchedConfig, error) {
+	names := sortedKeys(doc.Profiles)
+	profiles := make([]runtime.AgentProfile, 0, len(names))
+	resolved := make(map[string]profileSpec, len(names))
+	requiredSkills := make(map[string]struct{})
+	var watchKeys []watchedConfig
 
-	profiles := make([]runtime.AgentProfile, 0, len(profileNames))
-	requiredSkillNames := make(map[string]struct{})
 	for _, ss := range doc.SkillSources {
 		for _, sk := range ss.Skills {
 			if trimmed := strings.TrimSpace(sk); trimmed != "" {
-				requiredSkillNames[trimmed] = struct{}{}
+				requiredSkills[trimmed] = struct{}{}
 			}
 		}
 	}
 
-	for _, name := range profileNames {
+	for _, name := range names {
 		if strings.TrimSpace(name) == "" {
-			return nil, fmt.Errorf("%w: profile name must not be empty", ErrConfigValidation)
+			return nil, nil, nil, nil, fmt.Errorf("%w: profile name must not be empty", ErrConfigValidation)
 		}
 		spec := doc.Profiles[name]
 		if strings.TrimSpace(spec.SystemPrompt) != "" && spec.SystemPromptSource != nil {
-			return nil, fmt.Errorf("%w: profiles.%s cannot set both systemPrompt and systemPromptSource", ErrConfigValidation, name)
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s cannot set both systemPrompt and systemPromptSource", ErrConfigValidation, name)
 		}
 		prompt := spec.SystemPrompt
 		if spec.SystemPromptSource != nil {
-			fetchedPrompt, key, fetchErr := r.fetchNacosConfig(ctx, app, *spec.SystemPromptSource, fmt.Sprintf("profiles.%s.systemPromptSource", name))
-			if fetchErr != nil {
-				return nil, fetchErr
+			fetched, key, err := r.fetchNacosConfig(ctx, app, *spec.SystemPromptSource, fmt.Sprintf("profiles.%s.systemPromptSource", name))
+			if err != nil {
+				return nil, nil, nil, nil, err
 			}
 			watchKeys = append(watchKeys, watchedConfig{key: key, kind: watchKindPrompt})
-			prompt = fetchedPrompt
+			prompt = fetched
 		}
 
-		providerID := spec.Provider
-		modelID := spec.Model
-		if providerID == "" {
-			providerID = ai.ProviderID(strings.TrimSpace(r.deps.Config.DefaultProvider))
-		}
-		if modelID == "" {
-			modelID = ai.ModelID(strings.TrimSpace(r.deps.Config.DefaultModel))
-		}
+		providerID := ai.ProviderID(firstNonEmpty(string(spec.Provider), r.deps.Config.DefaultProvider))
+		modelID := ai.ModelID(firstNonEmpty(string(spec.Model), r.deps.Config.DefaultModel))
 		if providerID == "" || modelID == "" {
-			return nil, fmt.Errorf("%w: profiles.%s provider and model are required", ErrConfigValidation, name)
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider and model are required", ErrConfigValidation, name)
 		}
 		if _, exists := catalog.Find(string(providerID), string(modelID)); !exists {
-			return nil, fmt.Errorf("%w: profiles.%s references unknown model %s/%s", ErrConfigValidation, name, providerID, modelID)
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s references unknown model %s/%s", ErrConfigValidation, name, providerID, modelID)
 		}
 		if cred, ok := app.ProviderConfigs[string(providerID)]; !ok || strings.TrimSpace(cred.APIKey) == "" {
-			return nil, fmt.Errorf("%w: profiles.%s missing api_key in provider_configs[%q]", ErrConfigValidation, name, providerID)
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s missing api_key in provider_configs[%q]", ErrConfigValidation, name, providerID)
 		}
-		if opts.enforceAllowedModels && len(app.AllowedModels) > 0 {
+		if enforceAllowedModels && len(app.AllowedModels) > 0 {
 			fullModel := fmt.Sprintf("%s/%s", providerID, modelID)
 			if !slices.Contains(app.AllowedModels, fullModel) {
-				return nil, fmt.Errorf("%w: profiles.%s model %q is not in allowed_models", ErrForbidden, name, fullModel)
+				return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s model %q is not in allowed_models", ErrForbidden, name, fullModel)
 			}
 		}
-
 		if spec.MaxTurns < 0 || spec.MaxToolCalls < 0 || spec.ToolTimeout < 0 {
-			return nil, fmt.Errorf("%w: profiles.%s maxTurns, maxToolCalls and toolTimeout must be non-negative", ErrConfigValidation, name)
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s maxTurns, maxToolCalls and toolTimeout must be non-negative", ErrConfigValidation, name)
 		}
-		maxTurns := clampIntLimit(spec.MaxTurns, r.deps.Config.Limits.MaxTurns)
-		maxToolCalls := clampIntLimit(spec.MaxToolCalls, r.deps.Config.Limits.MaxToolCalls)
 
 		for _, sk := range spec.Skills {
 			if trimmed := strings.TrimSpace(sk); trimmed != "" {
-				requiredSkillNames[trimmed] = struct{}{}
+				requiredSkills[trimmed] = struct{}{}
 			}
 		}
 
@@ -878,7 +757,6 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 				sampling[k] = bytes.Clone([]byte(v))
 			}
 		}
-
 		profiles = append(profiles, runtime.AgentProfile{
 			Name:                 name,
 			Description:          spec.Description,
@@ -896,51 +774,60 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 			Compaction:           spec.Compaction.toSession(),
 			Retry:                spec.Retry.toSession(),
 			ToolExecution:        spec.ToolExecution,
-			MaxTurns:             maxTurns,
-			MaxToolCalls:         maxToolCalls,
+			MaxTurns:             clampIntLimit(spec.MaxTurns, r.deps.Config.Limits.MaxTurns),
+			MaxToolCalls:         clampIntLimit(spec.MaxToolCalls, r.deps.Config.Limits.MaxToolCalls),
 			MaxRepeatedToolCalls: spec.MaxRepeatedToolCalls,
 			ToolTimeout:          spec.ToolTimeout,
 			SystemPrompt:         prompt,
 		})
-
-		resolvedProfile := spec
-		resolvedProfile.SystemPrompt = prompt
-		resolvedProfile.SystemPromptSource = nil
-		resolvedDoc.Profiles[name] = resolvedProfile
+		spec.SystemPrompt, spec.SystemPromptSource = prompt, nil
+		resolved[name] = spec
 	}
+	return profiles, resolved, requiredSkills, watchKeys, nil
+}
 
-	// 4. 解析私有 Skill、构建去重只读硬链接视图并与公共 Skill 合并（严格拦截重名）。
-	skillRes, err := r.prepareAppSkills(ctx, app.AppID, opts.viewID, doc.SkillSources, requiredSkillNames, opts)
+func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App, cfgRecord storage.AppConfig, opts buildOptions) (*builtRuntime, error) {
+	catalog, err := r.ensureCatalog()
 	if err != nil {
 		return nil, err
 	}
-	cleanupSkillView := func() {
+	doc, watchKeys, err := r.loadConfigDocument(ctx, app, cfgRecord)
+	if err != nil {
+		return nil, err
+	}
+	mcpConfigs, mcpOptional, resolvedMCPs, mcpNames, mcpWatch, err := r.compileMCPServers(ctx, app, doc.MCPServers)
+	if err != nil {
+		return nil, err
+	}
+	profiles, resolvedProfiles, requiredSkills, profileWatch, err := r.compileProfiles(ctx, app, catalog, doc, opts.enforceAllowedModels)
+	if err != nil {
+		return nil, err
+	}
+	watchKeys = append(append(watchKeys, mcpWatch...), profileWatch...)
+
+	skillRes, err := r.prepareAppSkills(ctx, app.AppID, opts.viewID, doc.SkillSources, requiredSkills, opts)
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func(rt *runtime.Runtime) {
+		if rt != nil {
+			_ = rt.Close(context.Background())
+		}
 		if skillRes.viewDir != "" {
 			_ = removeReadOnlyPath(skillRes.viewDir)
 		}
-		if len(skillRes.cacheDirs) > 0 {
-			r.skillCache.releaseCacheDirs(skillRes.cacheDirs)
-		}
+		r.skillCache.releaseCacheDirs(skillRes.cacheDirs)
 	}
 
-	// 5. 构建该 app 独立 *ai.Models（不按 allowed_models 裁剪目录）。
 	models, err := r.buildAppModels(catalog, app)
 	if err != nil {
-		cleanupSkillView()
+		cleanup(nil)
 		return nil, err
 	}
 
-	// 6. 装配 WorkspaceMounts（公共只读挂载 + 私有硬链接只读视图 /skills）与 OffloadStore（fail-closed 哨兵）。
-	var mounts []runtime.WorkspaceMount
-	if len(r.deps.PublicSkillMounts) > 0 {
-		mounts = append(mounts, r.deps.PublicSkillMounts...)
-	}
+	mounts := slices.Clone(r.deps.PublicSkillMounts)
 	if skillRes.viewDir != "" {
-		mounts = append(mounts, runtime.WorkspaceMount{
-			HostPath:  skillRes.viewDir,
-			MountPath: "/skills",
-			ReadOnly:  true,
-		})
+		mounts = append(mounts, runtime.WorkspaceMount{HostPath: skillRes.viewDir, MountPath: "/skills", ReadOnly: true})
 	}
 	var offloadStore session.OffloadStore
 	if r.deps.Offload != nil {
@@ -971,33 +858,32 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		MCPServers: mcpConfigs,
 	})
 	if err != nil {
-		cleanupSkillView()
+		cleanup(nil)
 		return nil, fmt.Errorf("%w: %v", ErrConfigValidation, err)
 	}
 
-	// 7. 若要求激活/干跑级探针，则并行探测全部 MCP；任一 optional: false 失败立即回滚并返回 422。
+	// 激活/干跑级探针：并行探测全部 MCP，任一 optional: false 失败立即回滚并返回 422。
 	if opts.probeRequiredMCPs && len(mcpConfigs) > 0 {
 		results := rt.ProbeMCPServers(ctx)
 		var failed []string
 		for _, alias := range mcpNames {
-			if mcpOptional[alias] {
-				continue
-			}
-			if probeErr := results[alias]; probeErr != nil {
-				failed = append(failed, fmt.Sprintf("mcp server %q probe failed: %v", alias, probeErr))
+			if !mcpOptional[alias] && results[alias] != nil {
+				failed = append(failed, fmt.Sprintf("mcp server %q probe failed: %v", alias, results[alias]))
 			}
 		}
 		if len(failed) > 0 {
-			_ = rt.Close(context.Background())
-			cleanupSkillView()
+			cleanup(rt)
 			return nil, fmt.Errorf("%w: %s", ErrConfigValidation, strings.Join(failed, "; "))
 		}
 	}
 
-	resolvedYAMLBytes, err := yaml.Marshal(resolvedDoc)
+	resolvedYAMLBytes, err := yaml.Marshal(runtimeDocument{
+		SkillSources: slices.Clone(doc.SkillSources),
+		MCPServers:   resolvedMCPs,
+		Profiles:     resolvedProfiles,
+	})
 	if err != nil {
-		_ = rt.Close(context.Background())
-		cleanupSkillView()
+		cleanup(rt)
 		return nil, fmt.Errorf("registry: marshal resolved snapshot yaml: %w", err)
 	}
 
@@ -1020,22 +906,16 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 }
 
 func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.App) (*ai.Models, error) {
-	providerIDs := make([]string, 0)
 	seen := make(map[string]struct{})
 	for _, m := range catalog.Models {
-		if _, ok := seen[m.Provider]; !ok {
-			seen[m.Provider] = struct{}{}
-			providerIDs = append(providerIDs, m.Provider)
-		}
+		seen[m.Provider] = struct{}{}
 	}
-	slices.Sort(providerIDs)
-
 	var providerOpts []providers.Option
 	if r.deps.HTTPClient != nil {
 		providerOpts = append(providerOpts, providers.WithHTTPClient(r.deps.HTTPClient))
 	}
-	providerList := make([]ai.Provider, 0, len(providerIDs))
-	for _, pid := range providerIDs {
+	providerList := make([]ai.Provider, 0, len(seen))
+	for _, pid := range sortedKeys(seen) {
 		providerList = append(providerList, providers.New(ai.ProviderID(pid), providerOpts...))
 	}
 
@@ -1053,30 +933,25 @@ func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.A
 }
 
 func convertModelDef(def config.ModelDefinition) *ai.Model {
-	input := make([]ai.Modality, 0, len(def.Input))
-	for _, m := range def.Input {
-		input = append(input, ai.Modality(m))
+	input := make([]ai.Modality, len(def.Input))
+	for i, m := range def.Input {
+		input[i] = ai.Modality(m)
 	}
-	tiers := make([]ai.ModelCostTier, 0, len(def.Cost.Tiers))
-	for _, t := range def.Cost.Tiers {
-		tiers = append(tiers, ai.ModelCostTier{
+	tiers := make([]ai.ModelCostTier, len(def.Cost.Tiers))
+	for i, t := range def.Cost.Tiers {
+		tiers[i] = ai.ModelCostTier{
 			InputTokensAbove: t.InputTokensAbove,
 			Input:            t.Input,
 			Output:           t.Output,
 			CacheRead:        t.CacheRead,
 			CacheWrite:       t.CacheWrite,
-		})
+		}
 	}
 	var thinkingMap map[ai.ThinkingLevel]*string
 	if len(def.ThinkingLevelMap) > 0 {
 		thinkingMap = make(map[ai.ThinkingLevel]*string, len(def.ThinkingLevelMap))
 		for k, v := range def.ThinkingLevelMap {
-			if v != nil {
-				cp := *v
-				thinkingMap[ai.ThinkingLevel(k)] = &cp
-			} else {
-				thinkingMap[ai.ThinkingLevel(k)] = nil
-			}
+			thinkingMap[ai.ThinkingLevel(k)] = clonePtr(v)
 		}
 	}
 	var sampling map[string]json.RawMessage
@@ -1107,41 +982,28 @@ func convertModelDef(def config.ModelDefinition) *ai.Model {
 		MaxTokens:        def.MaxTokens,
 		Reasoning:        def.Reasoning,
 		ThinkingLevelMap: thinkingMap,
-		PromptCache: ai.ModelPromptCache{
-			Short: def.PromptCache.Short,
-			Long:  def.PromptCache.Long,
-		},
-		SamplingParams: sampling,
+		PromptCache:      ai.ModelPromptCache{Short: def.PromptCache.Short, Long: def.PromptCache.Long},
+		SamplingParams:   sampling,
 	}
 }
 
-func validateForwardHeaders(alias string, headers []string) error {
+func parseForwardHeaders(alias string, headers []string) (mcp.HeaderProvider, error) {
+	var fwdUser, fwdTrace bool
 	for _, raw := range headers {
 		h := strings.TrimSpace(raw)
-		if h == "" {
-			return fmt.Errorf("%w: mcpServers.%s.forwardHeaders contains empty header", ErrConfigValidation, alias)
-		}
 		switch strings.ToLower(h) {
-		case "x-user-id", "x-trace-id":
-		default:
-			return fmt.Errorf("%w: mcpServers.%s.forwardHeaders only allows X-User-Id and X-Trace-Id (got %q)", ErrConfigValidation, alias, h)
-		}
-	}
-	return nil
-}
-
-func buildMCPHeaderProvider(forwardHeaders []string) mcp.HeaderProvider {
-	var fwdUser, fwdTrace bool
-	for _, raw := range forwardHeaders {
-		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "":
+			return nil, fmt.Errorf("%w: mcpServers.%s.forwardHeaders contains empty header", ErrConfigValidation, alias)
 		case "x-user-id":
 			fwdUser = true
 		case "x-trace-id":
 			fwdTrace = true
+		default:
+			return nil, fmt.Errorf("%w: mcpServers.%s.forwardHeaders only allows X-User-Id and X-Trace-Id (got %q)", ErrConfigValidation, alias, h)
 		}
 	}
 	if !fwdUser && !fwdTrace {
-		return nil
+		return nil, nil
 	}
 	return func(ctx context.Context) (http.Header, error) {
 		p, ok := auth.PrincipalFromContext(ctx)
@@ -1159,7 +1021,7 @@ func buildMCPHeaderProvider(forwardHeaders []string) mcp.HeaderProvider {
 			return nil, nil
 		}
 		return hdr, nil
-	}
+	}, nil
 }
 
 func clampDuration(val, defaultVal, maxVal time.Duration) time.Duration {
@@ -1167,16 +1029,13 @@ func clampDuration(val, defaultVal, maxVal time.Duration) time.Duration {
 		val = defaultVal
 	}
 	if maxVal > 0 && val > maxVal {
-		val = maxVal
+		return maxVal
 	}
 	return val
 }
 
 func clampIntLimit(val, maxVal int) int {
-	if maxVal <= 0 {
-		return val
-	}
-	if val <= 0 || val > maxVal {
+	if maxVal > 0 && (val <= 0 || val > maxVal) {
 		return maxVal
 	}
 	return val
@@ -1204,26 +1063,16 @@ func computeProfileRequiredMCPs(profiles []runtime.AgentProfile, mcpOptional map
 			continue
 		}
 		seen := make(map[string]struct{})
-		var req []string
 		for _, entry := range p.Tools {
-			var server string
-			if s, ok := strings.CutSuffix(entry, "__*"); ok {
-				server = s
-			} else if s, _, ok := strings.Cut(entry, "__"); ok {
-				server = s
-			}
-			if server == "" {
+			server, _, ok := strings.Cut(entry, "__")
+			if !ok || server == "" {
 				continue
 			}
 			if canonical, isReq := requiredByAlias[server]; isReq {
-				if _, dup := seen[canonical]; !dup {
-					seen[canonical] = struct{}{}
-					req = append(req, canonical)
-				}
+				seen[canonical] = struct{}{}
 			}
 		}
-		slices.Sort(req)
-		out[p.Name] = req
+		out[p.Name] = sortedKeys(seen)
 	}
 	return out
 }
@@ -1238,11 +1087,27 @@ func collectRuntimeSummary(rt *runtime.Runtime) (agents []string, toolNames []st
 	toolNames = make([]string, 0, len(infos))
 	seen := make(map[string]struct{}, len(infos))
 	for _, info := range infos {
-		if _, dup := seen[info.Declaration.Name]; dup {
-			continue
+		if _, dup := seen[info.Declaration.Name]; !dup {
+			seen[info.Declaration.Name] = struct{}{}
+			toolNames = append(toolNames, info.Declaration.Name)
 		}
-		seen[info.Declaration.Name] = struct{}{}
-		toolNames = append(toolNames, info.Declaration.Name)
 	}
 	return agents, toolNames
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

@@ -163,6 +163,50 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 
 	platStore := newE2EPlatformStore()
 	nacosCfg := newPhaseBNacosConfigClient()
+	buildRuntimeYAML := func(modelID string) string {
+		return fmt.Sprintf(`skillSources:
+  - from: nacos
+    namespace: %s
+    group: %s
+    skills: ["%s"]
+profiles:
+  coder:
+    description: Phase B Sandbox Coder
+    provider: deepseek
+    model: %s
+    sandbox: true
+    skills: ["%s"]
+    approval:
+      default: allow
+      rules:
+        bash: ask
+    systemPromptSource:
+      from: nacos
+      namespace: %s
+      group: %s
+      dataId: prompt.md
+`, phaseBNacosNS, phaseBNacosGroup, phaseBSkillName, modelID, phaseBSkillName, phaseBNacosNS, phaseBNacosGroup)
+	}
+	nacosCfg.Set(phaseBNacosNS, phaseBNacosGroup, "prompt.md", "SYSTEM_PROMPT_V1")
+	nacosCfg.Set(phaseBNacosNS, phaseBNacosGroup, "runtime.yaml", buildRuntimeYAML("deepseek-chat"))
+
+	const appToken = "phase-b-app-token"
+	cfg.Apps = []config.DeclaredAppConfig{{
+		AppID:                 phaseBAppID,
+		Name:                  "Phase B App",
+		Token:                 appToken,
+		AllowedModels:         []string{"deepseek/deepseek-chat", "deepseek/deepseek-reasoner"},
+		AllowedNacosGroups:    []string{phaseBNacosGroup},
+		MaxQPS:                100,
+		MaxConcurrentRuns:     20,
+		MaxUserConcurrentRuns: 5,
+		Config: config.DeclaredAppSourceConfig{
+			Name:   "nacos-v1",
+			Mode:   "nacos",
+			Group:  phaseBNacosGroup,
+			DataID: "runtime.yaml",
+		},
+	}}
 
 	// newStack 基于同一持久化存储与真实组件装配完整 HTTP/SSE 服务实例（含真实 http.Server 便于验证优雅停机）。
 	newStack := func(t *testing.T) *phaseBServerStack {
@@ -252,122 +296,22 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 	}
 
 	// =========================================================================
-	// 场景 1：App 入驻、列表校验与令牌轮换
+	// 场景 1 & 2：声明式 App 启动加载、鉴权、Nacos 配置、Skill 挂载、能力自省与热切换
 	// =========================================================================
 	stack1 := newStack(t)
 
-	adminHdrs := map[string]string{auth.HeaderAdminToken: phaseBAdminSecret}
-	createAppBody := fmt.Sprintf(`{
-		"app_id": %q,
-		"name": "Phase B App",
-		"allowed_models": ["deepseek/deepseek-chat", "deepseek/deepseek-reasoner"],
-		"allowed_nacos_groups": [%q],
-		"max_qps": 100,
-		"max_concurrent_runs": 20,
-		"max_user_concurrent_runs": 5
-	}`, phaseBAppID, phaseBNacosGroup)
-
-	resp := stack1.doReq(t, http.MethodPost, "/admin/v1/apps", createAppBody, adminHdrs)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST /admin/v1/apps status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
-	}
-	var createdApp registry.CreateAppResult
-	phaseBDecodeJSON(t, resp, &createdApp)
-	if createdApp.AppID != phaseBAppID || createdApp.AppToken == "" || createdApp.Status != storage.AppStatusActive {
-		t.Fatalf("unexpected CreateAppResult: %+v", createdApp)
-	}
-	oldToken := createdApp.AppToken
-
-	// GET /admin/v1/apps 验证入驻列表与密钥脱敏。
-	resp = stack1.doReq(t, http.MethodGet, "/admin/v1/apps", "", adminHdrs)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /admin/v1/apps status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
-	}
-	var listedApps struct {
-		Items []storage.AppView `json:"items"`
-		Total int               `json:"total"`
-	}
-	phaseBDecodeJSON(t, resp, &listedApps)
-	if listedApps.Total != 1 || len(listedApps.Items) != 1 || listedApps.Items[0].AppID != phaseBAppID {
-		t.Fatalf("unexpected GET /admin/v1/apps: %+v", listedApps)
-	}
-	if len(listedApps.Items) > 0 && listedApps.Items[0].MCPConfigs == nil {
-		t.Fatalf("expected non-nil mcp_configs in AppView: %+v", listedApps.Items[0])
-	}
-
-	// POST /admin/v1/apps/{app_id}/rotate-token：旧令牌立即 401，新令牌生效。
-	resp = stack1.doReq(t, http.MethodPost, "/admin/v1/apps/"+phaseBAppID+"/rotate-token", "", adminHdrs)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("rotate-token status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
-	}
-	var rotated registry.RotateTokenResult
-	phaseBDecodeJSON(t, resp, &rotated)
-	if rotated.AppToken == "" || rotated.AppToken == oldToken {
-		t.Fatalf("expected rotated token distinct from old token")
-	}
-	appToken := rotated.AppToken
-
-	oldHdrs := map[string]string{auth.HeaderAuthorization: "Bearer " + oldToken}
-	resp = stack1.doReq(t, http.MethodGet, "/v1/agents", "", oldHdrs)
+	badHdrs := map[string]string{auth.HeaderAuthorization: "Bearer unknown-token"}
+	resp := stack1.doReq(t, http.MethodGet, "/v1/agents", "", badHdrs)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("old token expected 401, got %d", resp.StatusCode)
+		t.Fatalf("unknown token expected 401, got %d", resp.StatusCode)
 	}
 
 	appHdrs := map[string]string{auth.HeaderAuthorization: "Bearer " + appToken}
 	resp = stack1.doReq(t, http.MethodGet, "/v1/agents", "", appHdrs)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("new token expected 200, got %d", resp.StatusCode)
-	}
-
-	// =========================================================================
-	// 场景 2：Nacos 配置激活、Skill 挂载、能力自省与热切换 Runtime 租约保护
-	// =========================================================================
-	buildRuntimeYAML := func(modelID string) string {
-		return fmt.Sprintf(`skillSources:
-  - from: nacos
-    namespace: %s
-    group: %s
-    skills: ["%s"]
-profiles:
-  coder:
-    description: Phase B Sandbox Coder
-    provider: deepseek
-    model: %s
-    sandbox: true
-    skills: ["%s"]
-    approval:
-      default: allow
-      rules:
-        bash: ask
-    systemPromptSource:
-      from: nacos
-      namespace: %s
-      group: %s
-      dataId: prompt.md
-`, phaseBNacosNS, phaseBNacosGroup, phaseBSkillName, modelID, phaseBSkillName, phaseBNacosNS, phaseBNacosGroup)
-	}
-
-	nacosCfg.Set(phaseBNacosNS, phaseBNacosGroup, "prompt.md", "SYSTEM_PROMPT_V1")
-	nacosCfg.Set(phaseBNacosNS, phaseBNacosGroup, "runtime.yaml", buildRuntimeYAML("deepseek-chat"))
-
-	createCfgBody := fmt.Sprintf(`{
-		"name": "nacos-v1",
-		"config_mode": "nacos",
-		"nacos_namespace": %q,
-		"nacos_group": %q,
-		"nacos_data_id": "runtime.yaml",
-		"activate": true
-	}`, phaseBNacosNS, phaseBNacosGroup)
-	resp = stack1.doReq(t, http.MethodPost, "/v1/configs", createCfgBody, appHdrs)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("POST /v1/configs status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
-	}
-	var createdCfg registry.ConfigCreateResult
-	phaseBDecodeJSON(t, resp, &createdCfg)
-	if !createdCfg.Activated || !slices.Contains(createdCfg.Agents, "coder") {
-		t.Fatalf("unexpected CreateConfigResult: %+v", createdCfg)
+		t.Fatalf("declared app token expected 200, got %d", resp.StatusCode)
 	}
 
 	// 验证真实 Nacos3xSkillClient 完成了登录、版本查询与 zip 下载。
@@ -499,42 +443,7 @@ profiles:
 		t.Fatalf("run2 did not observe hot-reloaded config: %+v", v2Obs)
 	}
 
-	// =========================================================================
-	// 场景 3：冷启动快照容灾（Nacos GetConfig 失败 -> 降级读取快照并正常处理对话）
-	// =========================================================================
 	stack1.close(t)
-	nacosCfg.SetFailGet(true)
-
-	stack2 := newStack(t)
-	resp = stack2.doReq(t, http.MethodGet, "/v1/runtime/status", "", appHdrs)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/runtime/status status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
-	}
-	var rtStatus registry.RuntimeStatus
-	phaseBDecodeJSON(t, resp, &rtStatus)
-	if rtStatus.ConfigSource != "snapshot" || !rtStatus.Degraded || rtStatus.LastReloadError == "" {
-		t.Fatalf("expected snapshot degraded status on cold start failover, got %+v", rtStatus)
-	}
-
-	// 快照降级态下直接发起真实 POST /v1/runs 仍须完整成功。
-	resp = stack2.doReq(t, http.MethodPost, "/v1/runs", `{"agent_id":"coder","ephemeral":true,"input":{"text":"snapshot-check"}}`, hotUserHdrs)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("snapshot POST /v1/runs status=%d, body=%s", resp.StatusCode, phaseBReadBody(t, resp))
-	}
-	snapFrames, err := readAllSSEFrames(resp.Body)
-	_ = resp.Body.Close()
-	if err != nil {
-		t.Fatalf("read snapshot run SSE: %v", err)
-	}
-	phaseBAssertSettledOK(t, snapFrames, "snapshot-ok")
-
-	snapObs := llmStub.observation("snapshot-check")
-	if snapObs.model != "deepseek-reasoner" || !strings.Contains(snapObs.systemPrompt, "SYSTEM_PROMPT_V2") {
-		t.Fatalf("snapshot run did not preserve last_known_good model/prompt: %+v", snapObs)
-	}
-
-	stack2.close(t)
-	nacosCfg.SetFailGet(false)
 
 	// =========================================================================
 	// 场景 4：全栈对话 + 本地沙箱 + Nacos Skill 读取 + 审批 + OSS 卸载回检 +

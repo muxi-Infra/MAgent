@@ -13,7 +13,7 @@
 | 接口分组 | 路径范围 | 必填请求头 | 说明 |
 |-|-|-|-|
 | **业务会话与执行接口** | `/v1/sessions*`、`/v1/runs*` | `Authorization: Bearer <app_token>`<br>`X-User-Id: <user_id>` | `X-User-Id` 为业务侧终端用户唯一标识（长度 `1..128`），作为会话归属、沙箱隔离与单用户并发限流的唯一依据 |
-| **业务配置与能力只读接口** | `/v1/configs*`、`/v1/runtime/status`、`/v1/agents`、`/v1/skills`、`/v1/tools` | `Authorization: Bearer <app_token>` | 应用级管理与自查操作，豁免 `X-User-Id` |
+| **能力与运行态只读接口** | `/v1/runtime/status`、`/v1/agents`、`/v1/skills`、`/v1/tools` | `Authorization: Bearer <app_token>` | 应用级自查操作，豁免 `X-User-Id` |
 | **平台管理接口** | `/admin/v1/*` | `X-Admin-Token: <admin_secret>` | 仅对内网管理端或运维工具开放 |
 | **健康探针** | `/healthz`、`/readyz` | 无 | 供负载均衡与容器编排探活使用 |
 
@@ -22,7 +22,7 @@
 - **`X-Trace-Id`（可选请求头 / 必返响应头）**：调用方传入时原样透传至日志、计量流水与下游 MCP；未传入时服务端自动生成并在所有 HTTP 响应头及错误 JSON 体中回传。
 - **`X-Run-Id`（流式必返响应头）**：`POST /v1/runs` 与 `POST /v1/sessions/{id}/runs` 在建立 `200 OK` SSE 响应时必返本次分配的全局唯一 `run_id`；`GET /v1/sessions/{id}/events` 建立 `200 OK` SSE 响应时亦同步回传实际订阅的 `run_id`（便于调用方省略 `run_id` 查询参数时直接获知目标 Run）。
 - **`X-Session-Id`（单轮直达必返响应头）**：`POST /v1/runs` 在响应头中额外返回自动分配的 `session_id`（含 `ephemeral: true` 场景）。
-- **密钥轮换与停用即时边界**：调用 `rotate-token` 或将业务置为 `disabled` 后，入口中间件立即拦截所有新 HTTP 与 SSE 请求（分别返回 `401` 与 `403`）；已在后台运行中的在途 `Run` 允许自然结算落盘。
+- **业务接入与密钥边界**：业务线通过平台 `server.yaml` 的 `apps:` 声明式接入（配置 `token`、`allowedModels`、`mcpConfigs` 与 `file` / `nacos` 配置源），服务启动时全量加载并在内存中完成哈希索引。
 
 ### 1.2 统一错误格式与状态码字典
 
@@ -123,127 +123,11 @@ sequenceDiagram
 
 ---
 
-## 3. 业务入驻与管理接口（`/admin/v1`）
+## 3. 平台管理接口（`/admin/v1`）
 
-本组接口统一要求请求头 `X-Admin-Token: <admin_secret>`。
+本组接口统一要求请求头 `X-Admin-Token: <admin_secret>`。（业务入驻、Token 与 `mcpConfigs` 均在平台 `server.yaml` 的 `apps:` 中声明式配置，不提供动态创建/修改业务的 HTTP 接口。）
 
-### 3.1 开通业务线
-
-- **方法与路径**：`POST /admin/v1/apps`
-- **说明**：创建业务档案并一次性返回明文 `app_token`（服务端仅存 SHA-256 哈希）。模型凭据与端点完全由平台 `server.yaml` 托管网关统一供给，业务侧**没有** `provider_configs` 字段（请求携带将因未定义字段被 400 拒绝）；下游 MCP 服务间认证凭据 `mcp_configs` 由中台使用主密钥加密落库（密文带 `v1:` 版本前缀），严禁通过环境变量占位符读取宿主机密钥。
-- **请求体**：
-
-```json
-{
-	"app_id": "after-sales-cn",
-	"name": "国内售后客服",
-	"allowed_models": ["mu-xi/deepseek-chat", "mu-xi/deepseek-reasoner"],
-	"mcp_configs": {
-		"order_api": {
-			"bearer_token": "mcp_svc_secret_xxxxxx",
-			"headers": {
-				"X-Caller-App": "magent-platform"
-			}
-		}
-	},
-	"allowed_nacos_groups": ["after-sales-cn"],
-	"max_qps": 50,
-	"max_concurrent_runs": 100,
-	"max_user_concurrent_runs": 3,
-	"daily_token_limit": 10000000
-}
-```
-
-- **字段默认值与约束**：
-  - `allowed_nacos_groups`：省略或为空时默认设为 `[app_id]`。
-  - `max_user_concurrent_runs`：省略时默认 `3`（须 `>= 1` 且 `<= max_concurrent_runs`）。
-  - `mcp_configs`：键名对应 `runtime.yaml` 中 `mcpServers` 的服务别名；`bearer_token`（自动组装为出站 `Authorization: Bearer <token>`）与自定义静态 `headers` 均可选，调用下游 MCP 时由中台自动解密注入。
-- **响应**（`201 Created`）：
-
-```json
-{
-	"app_id": "after-sales-cn",
-	"name": "国内售后客服",
-	"app_token": "magent_app_xxxxxxxxxxxxxxxx",
-	"status": "active",
-	"created_at": "2026-12-25T10:00:00Z"
-}
-```
-
-### 3.2 查询已入驻业务列表
-
-- **方法与路径**：`GET /admin/v1/apps`
-- **查询参数**：`status`（可选：`active` / `disabled`）、`page`（默认 `1`）、`page_size`（默认 `20`，最大 `100`）。
-- **响应**（`200 OK`）：所有托管密钥严格脱敏，仅返回存在性布尔标记与非敏感 Header 键名列表。
-
-```json
-{
-	"items": [
-		{
-			"app_id": "after-sales-cn",
-			"name": "国内售后客服",
-			"allowed_models": ["mu-xi/deepseek-chat", "mu-xi/deepseek-reasoner"],
-			"mcp_configs": {
-				"order_api": {
-					"has_bearer_token": true,
-					"header_keys": ["X-Caller-App"]
-				}
-			},
-			"allowed_nacos_groups": ["after-sales-cn"],
-			"active_config_id": 102,
-			"max_qps": 50,
-			"max_concurrent_runs": 100,
-			"max_user_concurrent_runs": 3,
-			"daily_token_limit": 10000000,
-			"status": "active",
-			"updated_at": "2026-12-25T10:10:00Z"
-		}
-	],
-	"total": 1
-}
-```
-
-### 3.3 修改业务配置、配额或启停状态
-
-- **方法与路径**：`PATCH /admin/v1/apps/{app_id}`
-- **局部更新语义**：
-  - 顶层未传入的字段保持原值不变。
-  - 更新 `mcp_configs`、`allowed_nacos_groups` 或 `status` 时，服务端在 per-app 串行锁内联动重建并原子切换 `Runtime`。
-  - 更新 `allowed_models`、限流参数或 `daily_token_limit` 立即在准入层生效，不中断或重建现有 `Runtime`。
-- **请求体示例**：
-
-```json
-{
-	"allowed_models": ["mu-xi/deepseek-chat"],
-	"mcp_configs": {
-		"order_api": {
-			"bearer_token": "mcp_svc_secret_rotated_yyyy"
-		}
-	},
-	"max_concurrent_runs": 200,
-	"max_user_concurrent_runs": 3,
-	"daily_token_limit": 20000000,
-	"status": "active"
-}
-```
-
-- **响应**（`200 OK`）：返回与 `3.2` 单元素结构一致的脱敏业务档案。
-
-### 3.4 轮换业务访问令牌
-
-- **方法与路径**：`POST /admin/v1/apps/{app_id}/rotate-token`
-- **说明**：立即作废旧 `app_token` 并返回一次性新明文令牌。
-- **响应**（`200 OK`）：
-
-```json
-{
-	"app_id": "after-sales-cn",
-	"app_token": "magent_app_yyyyyyyyyyyyyyyy",
-	"rotated_at": "2026-12-25T10:20:00Z"
-}
-```
-
-### 3.5 手动同步平台模型目录
+### 3.1 手动同步平台模型目录
 
 - **方法与路径**：`POST /admin/v1/models/sync`
 - **说明**：立即从所有配置了 `syncModels: true` 的平台托管网关（`/v1/models`）拉取最新可用模型 ID，结合本地 `models.yaml` 规格字典与网关默认窗口完成规格匹配，更新平台内存模型目录并刷新受影响业务线的 `*ai.Models`。若上游网关不可达，返回同步失败明细并保持现有有效目录不变。
@@ -264,135 +148,23 @@ sequenceDiagram
 
 ---
 
-## 4. 业务配置与运行状态接口（`/v1/configs`, `/v1/runtime/status`）
+## 4. 运行状态接口（`/v1/runtime/status`）
 
-本组接口使用 `Authorization: Bearer <app_token>` 鉴权，豁免 `X-User-Id`。同一业务线可保留多份配置记录，同一时刻仅 `active_config_id` 指向的 1 份配置生效。
+本组接口使用 `Authorization: Bearer <app_token>` 鉴权，豁免 `X-User-Id`。业务配置在 `server.yaml` 中支持 `mode: nacos`（复用平台 `nacos` 指针并支持热推）或 `mode: file`（读取本地 YAML 文件），启动及 Nacos 热更新编译均校验：
 
-### 4.1 查询配置版本列表
+1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`schemaSource`、`skillSources`）必须全部在 `allowedNacosGroups` 内。
+2. **MCP 协议与 Schema 校验**：仅允许 `transport: http`（禁用 `stdio`、`sse`），`url` 须通过 SSRF 白名单校验；每个 `mcpServers.<alias>` 必须内联声明 `tools` Schema 列表或绑定有效的 Nacos `schemaSource`；`forwardHeaders` 严禁包含 `Authorization`。
+3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须存在于平台有效模型目录、`allowedModels` 且 `provider` 必须在平台全局 `providers` 中托管；禁止自定义工具占用全局保留名与沙箱保留名。
+4. **启动与热更新探针**：启动或 Nacos 热更新时并行探测所有 MCP Server 连通性；任一 `optional: false` MCP 探针失败时，启动期 fail-fast 报错退出，运行期热更新保留旧 `Runtime` 继续服务。
 
-- **方法与路径**：`GET /v1/configs`
-- **查询参数**：`page`（默认 `1`）、`page_size`（默认 `20`，最大 `100`）。
-- **响应**（`200 OK`）：业务线尚未激活任何配置时，顶层仍恒定返回 `"active_config_id": null`（不省略该字段）；无配置记录时 `items` 恒为 `[]`。
-
-```json
-{
-	"active_config_id": 102,
-	"items": [
-		{
-			"id": 102,
-			"name": "nacos-prod",
-			"config_mode": "nacos",
-			"nacos_namespace": "prod",
-			"nacos_group": "after-sales-cn",
-			"nacos_data_id": "runtime.yaml",
-			"created_at": "2026-12-25T10:05:00Z"
-		},
-		{
-			"id": 101,
-			"name": "inline-v1",
-			"config_mode": "inline",
-			"created_at": "2026-12-25T09:50:00Z"
-		}
-	],
-	"total": 2
-}
-```
-
-### 4.2 创建配置记录
-
-- **方法与路径**：`POST /v1/configs`
-- **请求体（`nacos` 绑定模式）**：
-
-```json
-{
-	"name": "nacos-prod",
-	"config_mode": "nacos",
-	"nacos_namespace": "prod",
-	"nacos_group": "after-sales-cn",
-	"nacos_data_id": "runtime.yaml",
-	"activate": true
-}
-```
-
-- **请求体（`inline` 上传模式）**：
-
-```json
-{
-	"name": "inline-v2",
-	"config_mode": "inline",
-	"config_yaml": "mcpServers:\n  order_api:\n    transport: http\n    url: http://order-mcp.internal:8080/mcp\n    tools:\n      - name: query\n        description: 查询订单详情\n        inputSchema:\n          type: object\n          properties:\n            order_id: { type: string }\n          required: [order_id]\n...",
-	"activate": true
-}
-```
-
-- **阻断性预检规则（失败返回 `422` 或 `403`）**：
-  1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`schemaSource`、`skillSources`）必须全部在 `allowed_nacos_groups` 内，否则返回 `403 forbidden`。
-  2. **MCP 协议与 Schema 校验**：仅允许 `transport: http`（禁用 `stdio`、`sse`），`url` 须通过 SSRF 白名单校验；每个 `mcpServers.<alias>` 必须内联声明 `tools` Schema 列表或绑定有效的 Nacos `schemaSource`；`forwardHeaders` 严禁包含 `Authorization`。
-  3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须同时存在于平台有效模型目录（含网关 `/v1/models` 同步模型与 `models.yaml` 字典条目）、`allowed_models`，且该 `provider` 必须在平台全局 `providers` 中托管——引用未托管 provider 的配置直接拒绝（直连上游已被平台禁用）；模型凭据与端点完全由平台托管网关统一供给，业务侧无任何模型凭据覆盖字段；禁止自定义工具占用全局保留名（`load_skill`、`read_offload`、`grep_offload`）及开启 `sandbox: true` 时的沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）；禁用本地文件路径字段 `systemPromptFile` 与 `from: file`。
-  4. **Skill 存在性与按需同步**：公共与私有 Skill 禁止重名；若本地缓存缺失配置引用的 Skill，预检自动触发一次 Nacos Skill Registry 同步拉取，仍不存在则返回 `422`。
-  5. **激活期连通性探针**：当 `activate: true` 时，并行探测所有 MCP Server 连通性；任一 `optional: false` MCP 探针失败将直接阻断激活并返回 `422 config_validation_failed`。
-- **响应**（`201 Created`）：
-
-```json
-{
-	"id": 102,
-	"name": "nacos-prod",
-	"config_mode": "nacos",
-	"activated": true,
-	"active_config_id": 102,
-	"agents": ["after-sales"],
-	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"]
-}
-```
-
-### 4.3 激活、回滚或强制刷新配置
-
-- **方法与路径**：`POST /v1/configs/{id}/activate`
-- **行为契约**：
-  - **版本切换与回滚**：将指定历史配置 `{id}` 重新做完整预检与 `optional: false` MCP 探针校验，通过后原子切换为当前 `active_config_id` 并更新 `last_known_good` 快照，旧 `Runtime` 等待在途 Run 排空后释放。
-  - **幂等重入强制刷新**：允许对当前已生效的 `active_config_id` 再次调用本接口。重入调用会立即重拉 Nacos 配置与 `schemaSource`、绕过 5 分钟 TTL 立即核验同步最新 `skillSources`、重新执行 MCP 连通性探针并重建 `Runtime`。
-- **响应**（`200 OK`）：
-
-```json
-{
-	"active_config_id": 102,
-	"agents": ["after-sales"],
-	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"]
-}
-```
-
-### 4.4 干跑预检配置
-
-- **方法与路径**：`POST /v1/configs/validate`
-- **说明**：传入已保存的 `config_id` 或待测 `config_yaml`（严格二选一：两字段同时传入（即使 `config_yaml` 为空串）或同时缺省均返回 `400 invalid_argument`），执行与激活完全一致的静态预检与 MCP 连通性探测，但不修改 `active_config_id`、不影响线上流量。校验未通过时仍返回 `200 OK` 并在 `errors` 数组中列出结构化原因（仅入参格式本身非法时返回 `400`）。
-- **请求体**：
-
-```json
-{
-	"config_yaml": "..."
-}
-```
-
-- **响应**（`200 OK`）：
-
-```json
-{
-	"valid": true,
-	"agents": ["after-sales"],
-	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"],
-	"errors": []
-}
-```
-
-### 4.5 查询当前运行时健康状态
+### 4.1 查询当前运行时健康状态
 
 - **方法与路径**：`GET /v1/runtime/status`
-- **说明**：返回当前生效配置、冷启动降级标记、各 MCP Server 实时就绪状态以及配置、提示词、MCP Schema 和 Skill 最近一次后台同步的错误信息。
+- **说明**：返回当前配置加载源、降级标记、各 MCP Server 实时就绪状态以及配置、提示词、MCP Schema 和 Skill 最近一次后台同步的错误信息。
 - **响应**（`200 OK`）：
 
 ```json
 {
-	"active_config_id": 102,
 	"degraded": false,
 	"config_source": "live",
 	"mcp_servers": [

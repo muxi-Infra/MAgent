@@ -44,6 +44,7 @@ type controlBundle struct {
 	GetRuntime      service.RuntimeProvider
 	AcquireRuntime  service.RuntimeLeaseProvider
 	CheckAgentReady service.AgentReadyChecker
+	GetApp          service.AppProvider
 	Start           func(ctx context.Context) error
 	CloseAll        func(ctx context.Context)
 }
@@ -172,6 +173,7 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 	defer cancelRunRoot()
 
 	var ctrl *controlBundle
+	declaredApps := service.BuildDeclaredAppIndex(cfg.Apps)
 	svc := service.NewSessionService(service.ServiceDependencies{
 		RootCtx:      runRootCtx,
 		Config:       cfg,
@@ -202,6 +204,13 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 				return registry.ErrNotReady
 			}
 			return translateRegistryReadyErr(ctrl.CheckAgentReady(ctx, appID, agentID))
+		},
+		GetApp: func(appID string) (storage.App, bool) {
+			if ctrl == nil || ctrl.GetApp == nil {
+				app, ok := declaredApps[appID]
+				return app, ok
+			}
+			return ctrl.GetApp(appID)
 		},
 	})
 
@@ -318,6 +327,7 @@ func buildControlBundle(
 		GetRuntime:      reg.GetRuntime,
 		AcquireRuntime:  reg.AcquireRuntime,
 		CheckAgentReady: reg.CheckAgentReady,
+		GetApp:          reg.GetApp,
 		Start:           reg.Start,
 		CloseAll:        reg.CloseAll,
 	}, nil

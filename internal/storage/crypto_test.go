@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"maps"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -151,36 +149,10 @@ func TestCipherJSON(t *testing.T) {
 	}
 }
 
-func TestBuildAppView(t *testing.T) {
-	id := int64(12)
-	app := App{
-		AppID: "a", TokenHash: "hash-secret", ActiveConfigID: &id,
-		MCPConfigs: map[string]MCPCredential{"m": {BearerToken: "token-secret", Headers: map[string]string{"Z": "header-secret", "A": "other-secret"}}, "empty": {}},
-		AppPolicy:  AppPolicy{AllowedModels: []string{"p/m"}, AllowedNacosGroups: []string{"a"}},
-	}
-	v := BuildAppView(app)
-	data, err := json.Marshal(v)
-	checkError(t, err, nil)
-	noSecrets(t, string(data), "hash-secret", "token-secret", "header-secret", "other-secret")
-	if !v.MCPConfigs["m"].HasBearerToken || !slices.Equal(v.MCPConfigs["m"].HeaderKeys, []string{"A", "Z"}) ||
-		v.MCPConfigs["empty"].HasBearerToken || v.MCPConfigs["empty"].HeaderKeys == nil {
-		t.Fatal("incorrect credential metadata")
-	}
-	v.AllowedModels[0], v.AllowedNacosGroups[0], *v.ActiveConfigID = "changed", "changed", 99
-	if app.AllowedModels[0] != "p/m" || app.AllowedNacosGroups[0] != "a" || id != 12 {
-		t.Fatal("view aliases original app")
-	}
-	empty := BuildAppView(App{})
-	if empty.AllowedModels == nil || empty.AllowedNacosGroups == nil ||
-		empty.MCPConfigs == nil {
-		t.Fatal("empty view should have non-nil collections")
-	}
-}
-
 func TestCipherAADPreventsCrossTenantSubstitution(t *testing.T) {
 	c := testCipher(t)
-	aadA := aadMCPConfigs("app-a")
-	aadB := aadMCPConfigs("app-b")
+	aadA := aadSandboxAPIKey("app-a", "u1", "acct-1")
+	aadB := aadSandboxAPIKey("app-b", "u1", "acct-1")
 	ct, err := c.EncryptStringWithAAD(aadA, "sk-tenant-a")
 	checkError(t, err, nil)
 

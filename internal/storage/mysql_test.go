@@ -3,10 +3,8 @@ package storage
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -70,7 +68,7 @@ func TestMySQLSchemaAndPool(t *testing.T) {
 	noSecrets(t, err.Error(), "secret-pwd")
 	for i := 1; i <= 2; i++ {
 		checkError(t, EnsureSchema(ctx, db), nil)
-		if d.creates != 9*i || len(d.tables) != 9 {
+		if d.creates != 6*i || len(d.tables) != 6 {
 			t.Fatal("schema statement count", d.creates)
 		}
 	}
@@ -137,260 +135,11 @@ func TestEnsureSchemaChecksEveryTenantColumn(t *testing.T) {
 	}
 }
 
-func exampleApp(id string) App {
-	return App{AppID: id, Name: "name-" + id, TokenHash: "hash-" + id, CreatedAt: testTime,
-		MCPConfigs: map[string]MCPCredential{"m": {BearerToken: "private-token", Headers: map[string]string{"X-B": "private-header", "X-A": "a"}}},
-		AppPolicy:  AppPolicy{AllowedModels: []string{"p/m"}, MaxQPS: DefaultAppMaxQPS, DailyTokenLimit: DefaultAppDailyTokenLimit},
-	}
-}
-
-func TestCreateAppZeroQuotas(t *testing.T) {
-	s, _ := testStore(t)
-	app := App{AppID: "a", Name: "业务 A", TokenHash: "hash"}
-	view, err := s.CreateApp(t.Context(), app)
-	checkError(t, err, nil)
-	got, err := s.GetApp(t.Context(), app.AppID)
-	checkError(t, err, nil)
-	for _, policy := range []AppPolicy{view.AppPolicy, got.AppPolicy} {
-		if policy.MaxQPS != 0 || policy.DailyTokenLimit != 0 ||
-			policy.MaxConcurrentRuns != DefaultAppMaxConcurrentRuns || policy.MaxUserConcurrentRuns != DefaultAppMaxUserConcurrentRuns {
-			t.Fatalf("unexpected quotas: %+v", policy)
-		}
-	}
-}
-
-func TestMySQLApps(t *testing.T) {
-	s, d := testStore(t)
-	ctx := t.Context()
-	app := exampleApp("a")
-	view, err := s.CreateApp(ctx, app)
-	checkError(t, err, nil)
-	if view.Status != AppStatusActive || view.MaxQPS != 50 || view.MaxConcurrentRuns != 100 || view.MaxUserConcurrentRuns != 3 ||
-		view.DailyTokenLimit != 10000000 || !slices.Equal(view.AllowedNacosGroups, []string{"a"}) || !view.UpdatedAt.Equal(testTime) {
-		t.Fatal("incorrect defaults")
-	}
-	row := record(t, d, "platform_apps", "a")
-	encrypted := row["mcp_configs"].(string)
-	if !strings.HasPrefix(encrypted, "v1:") {
-		t.Fatal("missing ciphertext prefix")
-	}
-	noSecrets(t, encrypted, "private-token", "private-header")
-	got, err := s.GetApp(ctx, "a")
-	checkError(t, err, nil)
-	if !reflect.DeepEqual(got.MCPConfigs, app.MCPConfigs) ||
-		!reflect.DeepEqual(view, BuildAppView(got)) {
-		t.Fatal("app failed round trip")
-	}
-	byHash, err := s.GetAppByTokenHash(ctx, app.TokenHash)
-	checkError(t, err, nil)
-	if !reflect.DeepEqual(byHash, got) {
-		t.Fatal("token lookup returned wrong row")
-	}
-	_, err = s.GetApp(ctx, "missing")
-	checkError(t, err, ErrNotFound)
-	for _, dup := range []App{{AppID: "a", TokenHash: "other", Name: "x"}, {AppID: "b", TokenHash: app.TokenHash, Name: "x"}} {
-		_, err = s.CreateApp(ctx, dup)
-		checkError(t, err, ErrAlreadyExists)
-	}
-	_, err = s.CreateApp(ctx, exampleApp("b"))
-	checkError(t, err, nil)
-	disabled := AppStatusDisabled
-	qps := 23
-	mcps := map[string]MCPCredential{"new": {BearerToken: "next-secret"}}
-	updated := testTime.Add(time.Minute)
-	view, err = s.PatchApp(ctx, "a", AppPatch{MCPConfigs: &mcps, Status: &disabled, MaxQPS: &qps, UpdatedAt: updated})
-	checkError(t, err, nil)
-	after := record(t, d, "platform_apps", "a")
-	if after["mcp_configs"] == row["mcp_configs"] ||
-		view.MaxQPS != qps || view.Status != disabled || !view.UpdatedAt.Equal(updated) ||
-		!view.MCPConfigs["new"].HasBearerToken {
-		t.Fatal("partial update failed")
-	}
-	noSecrets(t, after["mcp_configs"].(string), "next-secret")
-	list, total, err := s.ListApps(ctx, AppFilter{Status: &disabled, Page: -1})
-	checkError(t, err, nil)
-	if total != 1 || len(list) != 1 || !reflect.DeepEqual(view, list[0]) {
-		t.Fatal("status filter failed")
-	}
-	data, err := json.Marshal(list)
-	checkError(t, err, nil)
-	noSecrets(t, string(data), "next-secret", "private-token", "private-header", app.TokenHash)
-	_, err = s.PatchApp(ctx, "absent", AppPatch{})
-	checkError(t, err, ErrNotFound)
-	for _, patch := range []AppPatch{
-		{MaxQPS: ptr(-1)}, {MaxConcurrentRuns: ptr(2)}, {MaxUserConcurrentRuns: ptr(0)},
-		{DailyTokenLimit: ptr(int64(-1))}, {Status: ptr(AppStatus("invalid"))},
-	} {
-		patch.AllowedModels = &[]string{"changed"}
-		before := d.rollbacks
-		_, err = s.PatchApp(ctx, "a", patch)
-		checkError(t, err, ErrInvalidInput)
-		if d.rollbacks != before+1 {
-			t.Fatal("missing patch rollback")
-		}
-	}
-	got, err = s.GetApp(ctx, "a")
-	checkError(t, err, nil)
-	if !reflect.DeepEqual(BuildAppView(got), view) {
-		t.Fatal("invalid patch changed app")
-	}
-	view, err = s.PatchApp(ctx, "a", AppPatch{MaxConcurrentRuns: ptr(2), MaxUserConcurrentRuns: ptr(1),
-		DailyTokenLimit: ptr(int64(0)), AllowedNacosGroups: &[]string{"g"}, AllowedModels: &[]string{},
-		MCPConfigs: &map[string]MCPCredential{}})
-	checkError(t, err, nil)
-	if len(view.MCPConfigs) != 0 || len(view.AllowedModels) != 0 || view.DailyTokenLimit != 0 || view.MaxUserConcurrentRuns != 1 ||
-		!slices.Equal(view.AllowedNacosGroups, []string{"g"}) {
-		t.Fatal("explicit patch values ignored")
-	}
-	checkError(t, s.RotateAppToken(ctx, "a", "hash-b", updated), ErrAlreadyExists)
-	checkError(t, s.RotateAppToken(ctx, "missing", "new-hash", updated), ErrNotFound)
-	checkError(t, s.RotateAppToken(ctx, "a", "", updated), ErrInvalidInput)
-	checkError(t, s.RotateAppToken(ctx, "a", "new-hash", updated), nil)
-	_, err = s.GetAppByTokenHash(ctx, app.TokenHash)
-	checkError(t, err, ErrNotFound)
-	got, err = s.GetAppByTokenHash(ctx, "new-hash")
-	checkError(t, err, nil)
-	if got.AppID != "a" || !got.UpdatedAt.Equal(updated) {
-		t.Fatal("rotation failed")
-	}
-	_, err = s.db.ExecContext(ctx, "UPDATE platform_apps SET mcp_configs = ? WHERE app_id = ?", "v1:bad", "a")
-	checkError(t, err, nil)
-	_, err = s.GetApp(ctx, "a")
-	checkError(t, err, ErrInvalidCiphertext)
-	_, _, err = s.ListApps(ctx, AppFilter{})
-	checkError(t, err, ErrInvalidCiphertext)
-}
-
-func ptr[T any](v T) *T { return &v }
-
-func TestMySQLAppValidationAndPagination(t *testing.T) {
-	s, _ := testStore(t)
-	ctx := t.Context()
-	for _, mutate := range []func(*App){
-		func(a *App) { a.Name = " " }, func(a *App) { a.AppID = "" }, func(a *App) { a.TokenHash = "" },
-		func(a *App) { a.MaxConcurrentRuns = -1 }, func(a *App) { a.MaxUserConcurrentRuns = 101 },
-		func(a *App) { a.MaxQPS = -1 }, func(a *App) { a.DailyTokenLimit = -1 }, func(a *App) { a.Status = "invalid" },
-	} {
-		a := exampleApp("a")
-		mutate(&a)
-		_, err := s.CreateApp(ctx, a)
-		checkError(t, err, ErrInvalidInput)
-	}
-	for i := range 101 {
-		_, err := s.CreateApp(ctx, exampleApp(fmt.Sprintf("app%03d", i)))
-		checkError(t, err, nil)
-	}
-	for _, tc := range []struct {
-		page, size, want int
-		first            string
-	}{
-		{-1, -1, 20, "app100"}, {1, 200, 100, "app100"}, {2, 100, 1, "app000"}, {3, 10, 10, "app080"}, {math.MaxInt, 100, 0, ""},
-	} {
-		list, total, err := s.ListApps(ctx, AppFilter{Page: tc.page, PageSize: tc.size})
-		checkError(t, err, nil)
-		if total != 101 || len(list) != tc.want || (len(list) > 0 && list[0].AppID != tc.first) {
-			t.Fatalf("page %d: got total=%d len=%d", tc.page, total, len(list))
-		}
-	}
-}
-
-func TestMySQLConfigs(t *testing.T) {
-	s, _ := testStore(t)
-	ctx := t.Context()
-	for _, id := range []string{"a", "b"} {
-		_, err := s.CreateApp(ctx, exampleApp(id))
-		checkError(t, err, nil)
-	}
-	_, err := s.CreateConfig(ctx, AppConfig{AppID: "a", Name: "x", ConfigMode: "file"})
-	checkError(t, err, ErrInvalidInput)
-	inline := AppConfig{AppID: "a", Name: "inline", ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []"), CreatedAt: testTime}
-	first, err := s.CreateConfig(ctx, inline)
-	checkError(t, err, nil)
-	inline.ID = first.ID
-	saved, err := s.GetConfig(ctx, "a", first.ID)
-	checkError(t, err, nil)
-	if first.ID <= 0 || !reflect.DeepEqual(inline, saved) {
-		t.Fatal("inline config round trip failed")
-	}
-	cfg := AppConfig{AppID: "a", Name: "远程 配置", ConfigMode: ConfigModeNacos,
-		NacosNamespace: ptr("prod"), NacosGroup: ptr("g"), NacosDataID: ptr("id"), CreatedAt: testTime}
-	remote, err := s.CreateConfig(ctx, cfg)
-	checkError(t, err, nil)
-	*cfg.NacosNamespace, *cfg.NacosGroup, *cfg.NacosDataID = "other", "other", "other"
-	if *remote.NacosNamespace != "prod" || *remote.NacosGroup != "g" || *remote.NacosDataID != "id" {
-		t.Fatal("config summary shares Nacos fields with caller")
-	}
-	if remote.ID <= first.ID {
-		t.Fatal("non-increasing config ID")
-	}
-	_, err = s.GetConfig(ctx, "b", first.ID)
-	checkError(t, err, ErrNotFound)
-	checkError(t, s.SetActiveConfig(ctx, "b", first.ID), ErrNotFound)
-	orphan, err := s.CreateConfig(ctx, AppConfig{AppID: "absent", Name: "orphan", ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []")})
-	checkError(t, err, nil)
-	checkError(t, s.SetActiveConfig(ctx, "absent", orphan.ID), ErrNotFound)
-	for page, want := range []AppConfigSummary{remote, first} {
-		list, n, err := s.ListConfigs(ctx, "a", page+1, 1)
-		checkError(t, err, nil)
-		if n != 2 || len(list) != 1 || !reflect.DeepEqual(list[0], want) {
-			t.Fatal("incorrect config page")
-		}
-	}
-	for _, id := range []int64{first.ID, remote.ID, remote.ID} {
-		checkError(t, s.SetActiveConfig(ctx, "a", id), nil)
-		got, err := s.GetApp(ctx, "a")
-		checkError(t, err, nil)
-		if got.ActiveConfigID == nil || *got.ActiveConfigID != id {
-			t.Fatal("incorrect active config")
-		}
-	}
-	for i, cfg := range []AppConfigSummary{first, remote} {
-		snap := AppSnapshot{AppID: "a", ConfigID: cfg.ID, ResolvedYAML: cfg.Name, SkillManifest: fmt.Sprint(i), UpdatedAt: testTime.Add(time.Duration(i) * time.Minute)}
-		checkError(t, s.UpsertSnapshot(ctx, snap), nil)
-		got, err := s.GetSnapshot(ctx, "a")
-		checkError(t, err, nil)
-		if got != snap {
-			t.Fatal("snapshot mismatch")
-		}
-	}
-	_, err = s.GetSnapshot(ctx, "b")
-	checkError(t, err, ErrNotFound)
-}
-
-func TestCreateConfigRequiredFields(t *testing.T) {
-	s, _ := testStore(t)
-	for _, cfg := range []AppConfig{
-		{ConfigMode: ConfigModeInline},
-		{ConfigMode: ConfigModeInline, ConfigYAML: ptr(" \n\t")},
-		{ConfigMode: ConfigModeNacos, NacosGroup: ptr("group")},
-		{ConfigMode: ConfigModeNacos, NacosDataID: ptr("id")},
-		{ConfigMode: ConfigModeNacos, NacosGroup: ptr("  "), NacosDataID: ptr("id")},
-		{ConfigMode: ConfigModeNacos, NacosGroup: ptr("group"), NacosDataID: ptr("")},
-		{ConfigMode: ConfigModeNacos, NacosGroup: ptr("group "), NacosDataID: ptr("id")},
-		{ConfigMode: ConfigModeNacos, NacosGroup: ptr("group"), NacosDataID: ptr(strings.Repeat("字", 129))},
-		{ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []"), NacosNamespace: ptr(" prod")},
-	} {
-		cfg.AppID, cfg.Name = "a", "test"
-		_, err := s.CreateConfig(t.Context(), cfg)
-		checkError(t, err, ErrInvalidInput)
-	}
-}
-
 // utf8mb4_bin 采用 PAD SPACE，查询参数也必须在进入 SQL 前拦截。
 func TestTenantLookupsRejectTrailingSpace(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := t.Context()
-	_, err := s.GetApp(ctx, "a ")
-	checkError(t, err, ErrInvalidInput)
-	_, err = s.GetAppByTokenHash(ctx, "hash ")
-	checkError(t, err, ErrInvalidInput)
-	_, err = s.GetConfig(ctx, "a ", 1)
-	checkError(t, err, ErrInvalidInput)
-	_, _, err = s.ListConfigs(ctx, "a ", 1, 10)
-	checkError(t, err, ErrInvalidInput)
-	_, err = s.GetSnapshot(ctx, "a ")
-	checkError(t, err, ErrInvalidInput)
-	_, _, err = s.ListSessions(ctx, "a", "user ", SessionStatusActive, 1, 10)
+	_, _, err := s.ListSessions(ctx, "a", "user ", SessionStatusActive, 1, 10)
 	checkError(t, err, ErrInvalidInput)
 	_, err = s.GetDailyUsage(ctx, "a ", "2026-12-25")
 	checkError(t, err, ErrInvalidInput)
@@ -399,40 +148,15 @@ func TestTenantLookupsRejectTrailingSpace(t *testing.T) {
 func TestMySQLSafeIdentifiersAndNames(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := t.Context()
-	app := exampleApp("v1.0:beta")
-	app.Name = "测试 业务"
-	app.AllowedModels = []string{"openai/gpt-4.1", "aws/anthropic.claude:0", "gpt-4o-mini"}
-	_, err := s.CreateApp(ctx, app)
-	checkError(t, err, nil)
-	rec := SessionRecord{AppID: app.AppID, UserID: "alice@example.com", SessionID: "s+1", AgentID: "gpt-4.1"}
-	_, err = s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
+	rec := SessionRecord{AppID: "v1.0:beta", UserID: "alice@example.com", SessionID: "s+1", AgentID: "gpt-4.1"}
+	_, err := s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
 	checkError(t, err, nil)
 	for _, bad := range []string{"a\nb", "a\rb", "a\x00b", "a\tb", "a\u0080b", "a b", "a\u3000b", "a/b", "a\\b", "a..b", "..", "."} {
-		_, err = s.GetApp(ctx, bad)
-		checkError(t, err, ErrInvalidInput)
-		_, err = s.GetSession(ctx, app.AppID, rec.UserID, bad)
+		_, err = s.GetSession(ctx, "v1.0:beta", rec.UserID, bad)
 		checkError(t, err, ErrInvalidInput)
 		checkError(t, s.FinishRun(ctx, "r", RunFinish{Status: RunStatusError, StopReason: bad}), ErrInvalidInput)
 		checkError(t, s.AppendApprovalLog(ctx, ApprovalLog{AppID: "a", RunID: "r", UserID: "u", SessionID: "s",
 			ToolName: "tool", ToolCallID: bad, Decision: ApprovalDecisionApproved}), ErrInvalidInput)
-		_, err = s.CreateConfig(ctx, AppConfig{AppID: app.AppID, Name: "配置 A", ConfigMode: ConfigModeNacos,
-			NacosGroup: ptr(bad), NacosDataID: ptr("data")})
-		checkError(t, err, ErrInvalidInput)
-	}
-	for _, bad := range []string{"a\nb", "a\x00b", "a\tb", "a\u0080b", " a", "a "} {
-		a := exampleApp("other")
-		a.Name = bad
-		_, err = s.CreateApp(ctx, a)
-		checkError(t, err, ErrInvalidInput)
-		_, err = s.CreateConfig(ctx, AppConfig{AppID: app.AppID, Name: bad, ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []")})
-		checkError(t, err, ErrInvalidInput)
-	}
-	for _, patch := range []AppPatch{
-		{AllowedNacosGroups: &[]string{"a b"}}, {AllowedModels: &[]string{"a b/m"}},
-		{AllowedModels: &[]string{"p/m/x"}}, {AllowedModels: &[]string{"p/.."}},
-	} {
-		_, err = s.PatchApp(ctx, app.AppID, patch)
-		checkError(t, err, ErrInvalidInput)
 	}
 }
 
@@ -441,26 +165,12 @@ func TestMySQLIdentifierBounds(t *testing.T) {
 	ctx := t.Context()
 	max64 := strings.Repeat("甲", 64)
 	max128 := strings.Repeat("乙", 128)
-	_, err := s.CreateApp(ctx, App{AppID: max64, Name: max128, TokenHash: max128})
-	checkError(t, err, nil)
 	for _, bad := range []string{"a ", "\u3000a", "a\xff", max64 + "x"} {
-		_, err = s.CreateApp(ctx, exampleApp(bad))
-		checkError(t, err, ErrInvalidInput)
-		_, err = s.PatchApp(ctx, bad, AppPatch{})
-		checkError(t, err, ErrInvalidInput)
-		mcps := map[string]MCPCredential{bad: {}}
-		_, err = s.PatchApp(ctx, max64, AppPatch{MCPConfigs: &mcps})
-		checkError(t, err, ErrInvalidInput)
-		checkError(t, s.SetActiveConfig(ctx, bad, 1), ErrInvalidInput)
-		checkError(t, s.UpsertSnapshot(ctx, AppSnapshot{AppID: bad, ConfigID: 1}), ErrInvalidInput)
-		_, err = s.AddDailyUsage(ctx, bad, "2026-12-25", 1, testTime)
+		_, err := s.AddDailyUsage(ctx, bad, "2026-12-25", 1, testTime)
 		checkError(t, err, ErrInvalidInput)
 	}
 	for _, bad := range []string{"id ", " id", "id\xff", max128 + "x"} {
-		_, err = s.CreateApp(ctx, App{AppID: "a", Name: bad, TokenHash: "hash"})
-		checkError(t, err, ErrInvalidInput)
-		checkError(t, s.RotateAppToken(ctx, max64, bad, testTime), ErrInvalidInput)
-		_, err = s.GetOrCreateSandboxAccount(ctx, "a", bad, func(context.Context) (SandboxAccount, error) {
+		_, err := s.GetOrCreateSandboxAccount(ctx, "a", bad, func(context.Context) (SandboxAccount, error) {
 			t.Fatal("invalid user should be rejected before provisioning")
 			return SandboxAccount{}, nil
 		})
@@ -479,7 +189,7 @@ func TestMySQLIdentifierBounds(t *testing.T) {
 		checkError(t, s.FinishRun(ctx, bad, RunFinish{Status: RunStatusSettled}), ErrInvalidInput)
 	}
 	rec := SessionRecord{AppID: "a", UserID: "u", SessionID: max128, AgentID: max64}
-	_, err = s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
+	_, err := s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
 	checkError(t, err, nil)
 	rec.AgentID += "x"
 	_, err = s.CreatePersistentSession(ctx, rec, store.SessionHeader{})
@@ -528,9 +238,7 @@ func TestIdempotentUpdatesChangedRowsOnly(t *testing.T) {
 	s, d := testStore(t)
 	d.changedRowsOnly = true
 	ctx := t.Context()
-	_, err := s.CreateApp(ctx, exampleApp("a"))
-	checkError(t, err, nil)
-	_, err = s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
+	_, err := s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
 		return SandboxAccount{AccountID: "acct", APIKey: "key", UpdatedAt: testTime}, nil
 	})
 	checkError(t, err, nil)
@@ -541,11 +249,9 @@ func TestIdempotentUpdatesChangedRowsOnly(t *testing.T) {
 	for range 2 {
 		checkError(t, s.TouchSession(ctx, "s", at), nil)
 		checkError(t, s.TouchSandboxAccount(ctx, "acct", at), nil)
-		checkError(t, s.RotateAppToken(ctx, "a", "new-hash", at), nil)
 	}
 	checkError(t, s.TouchSession(ctx, "missing", at), ErrNotFound)
 	checkError(t, s.TouchSandboxAccount(ctx, "missing", at), ErrNotFound)
-	checkError(t, s.RotateAppToken(ctx, "missing", "other-hash", at), ErrNotFound)
 }
 
 func TestSandboxAccountSingleCreatorAndCanceledWaiter(t *testing.T) {
@@ -1113,56 +819,11 @@ func TestMySQLLogs(t *testing.T) {
 	}
 }
 
-// 在 PatchApp 读档前锁住目标行并修改 QPS，确保等待者合并的是提交后的最新值。
-func TestPatchAppWaitsForCommittedPolicy(t *testing.T) {
-	s, d := testStore(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for _, id := range []string{"a", "b"} {
-		_, err := s.CreateApp(ctx, exampleApp(id))
-		checkError(t, err, nil)
-	}
-	d.waiting = make(chan rowID, 1)
-	tx, err := s.db.BeginTx(ctx, nil)
-	checkError(t, err, nil)
-	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, "UPDATE platform_apps SET max_qps = ? WHERE app_id = ?", 123, "a")
-	checkError(t, err, nil)
-	outside, err := s.GetApp(ctx, "a")
-	checkError(t, err, nil)
-	if outside.MaxQPS != 50 {
-		t.Fatal("read uncommitted data")
-	}
-	done := make(chan error, 1)
-	go func() {
-		_, err := s.PatchApp(ctx, "a", AppPatch{MaxConcurrentRuns: ptr(42)})
-		done <- err
-	}()
-	select {
-	case <-d.waiting:
-	case <-ctx.Done():
-		t.Fatal("row lock not taken")
-	case err := <-done:
-		t.Fatalf("patch completed while row locked: %v", err)
-	}
-	_, err = s.PatchApp(ctx, "b", AppPatch{MaxQPS: ptr(33)})
-	checkError(t, err, nil)
-	checkError(t, tx.Commit(), nil)
-	checkError(t, <-done, nil)
-	merged, err := s.GetApp(ctx, "a")
-	checkError(t, err, nil)
-	if merged.MaxQPS != 123 || merged.MaxConcurrentRuns != 42 {
-		t.Fatal("lost concurrent policy update")
-	}
-}
-
 func TestMySQLCanceledOperations(t *testing.T) {
 	s, _ := testStore(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := OpenMySQLPlatformStore(ctx, "user@tcp(localhost:3306)/test", testCipher(t))
-	checkError(t, err, context.Canceled)
-	_, err = s.CreateConfig(ctx, AppConfig{AppID: "a", Name: "inline", ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []")})
 	checkError(t, err, context.Canceled)
 	_, err = s.AddDailyUsage(ctx, "a", "2026-12-26", 1, testTime)
 	checkError(t, err, context.Canceled)
@@ -1170,30 +831,13 @@ func TestMySQLCanceledOperations(t *testing.T) {
 	checkError(t, err, context.Canceled)
 	_, err = s.ListStaleSandboxAccounts(ctx, testTime)
 	checkError(t, err, context.Canceled)
-	_, _, err = s.ListApps(ctx, AppFilter{})
-	checkError(t, err, context.Canceled)
 }
 
-func TestMySQLListActiveAppsAndDeadlockRetryAndTenantAAD(t *testing.T) {
+func TestMySQLDeadlockRetryAndTenantAAD(t *testing.T) {
 	ctx := t.Context()
 	s, db := testStore(t)
 
-	// 1. ListActiveApps 仅返回 active 业务并解密凭据，忽略 disabled 业务。
-	activeApp := exampleApp("app-active")
-	disabledApp := exampleApp("app-disabled")
-	disabledApp.Status = AppStatusDisabled
-	_, err := s.CreateApp(ctx, activeApp)
-	checkError(t, err, nil)
-	_, err = s.CreateApp(ctx, disabledApp)
-	checkError(t, err, nil)
-
-	activeList, err := s.ListActiveApps(ctx)
-	checkError(t, err, nil)
-	if len(activeList) != 1 || activeList[0].AppID != "app-active" || activeList[0].MCPConfigs["m"].BearerToken != "private-token" {
-		t.Fatalf("unexpected ListActiveApps: %+v", activeList)
-	}
-
-	// 2. AddDailyUsage 遇 InnoDB 1213 死锁自动退避重试成功。
+	// 1. AddDailyUsage 遇 InnoDB 1213 死锁自动退避重试成功。
 	db.mu.Lock()
 	db.deadlocksLeft = 2
 	db.mu.Unlock()
@@ -1203,25 +847,37 @@ func TestMySQLListActiveAppsAndDeadlockRetryAndTenantAAD(t *testing.T) {
 		t.Fatalf("AddDailyUsage after deadlock retry = %d, want 500", total)
 	}
 
-	// 3. ListStaleSandboxAccounts 零值截止时间必须被拒绝。
+	// 2. ListStaleSandboxAccounts 零值截止时间必须被拒绝。
 	_, err = s.ListStaleSandboxAccounts(ctx, time.Time{})
 	checkError(t, err, ErrInvalidInput)
 
-	// 4. 数据库层跨租户复制密文必须被租户 AAD 拦截。
+	// 3. 沙箱账号加密跨租户替换密文必须被租户 AAD 拦截。
+	_, err = s.GetOrCreateSandboxAccount(ctx, "app-a", "u1", func(context.Context) (SandboxAccount, error) {
+		return SandboxAccount{AccountID: "acct-a", APIKey: "secret-a", UpdatedAt: testTime}, nil
+	})
+	checkError(t, err, nil)
+	_, err = s.GetOrCreateSandboxAccount(ctx, "app-b", "u1", func(context.Context) (SandboxAccount, error) {
+		return SandboxAccount{AccountID: "acct-b", APIKey: "secret-b", UpdatedAt: testTime}, nil
+	})
+	checkError(t, err, nil)
 	db.mu.Lock()
-	var activeMcpEnc any
-	for _, row := range db.tables["platform_apps"].rows {
-		if row["app_id"] == "app-active" {
-			activeMcpEnc = row["mcp_configs"]
+	var encA any
+	for _, row := range db.tables["platform_sandbox_accounts"].rows {
+		if row["account_id"] == "acct-a" {
+			encA = row["api_key_enc"]
 		}
 	}
-	for _, row := range db.tables["platform_apps"].rows {
-		if row["app_id"] == "app-disabled" {
-			row["mcp_configs"] = activeMcpEnc
+	for _, row := range db.tables["platform_sandbox_accounts"].rows {
+		if row["account_id"] == "acct-b" {
+			row["api_key_enc"] = encA
 		}
 	}
 	db.mu.Unlock()
-	if _, err := s.GetApp(ctx, "app-disabled"); !errors.Is(err, ErrInvalidCiphertext) {
+	_, err = s.GetOrCreateSandboxAccount(ctx, "app-b", "u1", func(context.Context) (SandboxAccount, error) {
+		t.Fatal("existing row should not re-provision")
+		return SandboxAccount{}, nil
+	})
+	if !errors.Is(err, ErrInvalidCiphertext) {
 		t.Fatalf("cross-tenant ciphertext swap = %v, want ErrInvalidCiphertext", err)
 	}
 }

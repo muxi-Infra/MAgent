@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,23 +33,16 @@ import (
 // e2ePlatformStore 在内存中完整模拟平台治理表与 SDK 会话存储，支撑 HTTP/SSE 全链路集成测试。
 type e2ePlatformStore struct {
 	mu           sync.Mutex
-	apps         map[string]storage.App
-	configs      map[string]map[int64]storage.AppConfig
-	snapshots    map[string]storage.AppSnapshot
 	sessions     map[string]storage.SessionRecord
 	runs         map[string]storage.RunRecord
 	dailyUsage   map[string]int64
 	usageLogs    []storage.UsageLog
 	approvalLogs []storage.ApprovalLog
-	nextConfigID int64
 	sessionMem   store.Factory
 }
 
 func newE2EPlatformStore() *e2ePlatformStore {
 	return &e2ePlatformStore{
-		apps:       make(map[string]storage.App),
-		configs:    make(map[string]map[int64]storage.AppConfig),
-		snapshots:  make(map[string]storage.AppSnapshot),
 		sessions:   make(map[string]storage.SessionRecord),
 		runs:       make(map[string]storage.RunRecord),
 		dailyUsage: make(map[string]int64),
@@ -71,184 +63,6 @@ func (s *e2ePlatformStore) hasApprovalDecision(toolCallID string, decision stora
 
 func (s *e2ePlatformStore) Ping(context.Context) error { return nil }
 func (s *e2ePlatformStore) Close() error               { return nil }
-func (s *e2ePlatformStore) CreateApp(_ context.Context, app storage.App) (storage.AppView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.apps[app.AppID]; exists {
-		return storage.AppView{}, storage.ErrAlreadyExists
-	}
-	s.apps[app.AppID] = app
-	return storage.BuildAppView(app), nil
-}
-func (s *e2ePlatformStore) GetApp(_ context.Context, appID string) (storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-func (s *e2ePlatformStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, app := range s.apps {
-		if app.TokenHash == tokenHash {
-			return app, nil
-		}
-	}
-	return storage.App{}, storage.ErrNotFound
-}
-func (s *e2ePlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []storage.App
-	for _, app := range s.apps {
-		if app.Status == storage.AppStatusActive {
-			out = append(out, app)
-		}
-	}
-	return out, nil
-}
-func (s *e2ePlatformStore) ListApps(_ context.Context, filter storage.AppFilter) ([]storage.AppView, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var matched []storage.App
-	for _, app := range s.apps {
-		if filter.Status != nil && app.Status != *filter.Status {
-			continue
-		}
-		matched = append(matched, app)
-	}
-	sort.Slice(matched, func(i, j int) bool { return matched[i].AppID < matched[j].AppID })
-	total := len(matched)
-	page, pageSize := filter.Page, filter.PageSize
-	if page <= 0 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []storage.AppView{}, total, nil
-	}
-	end := min(start+pageSize, total)
-	out := make([]storage.AppView, 0, end-start)
-	for _, app := range matched[start:end] {
-		out = append(out, storage.BuildAppView(app))
-	}
-	return out, total, nil
-}
-func (s *e2ePlatformStore) PatchApp(_ context.Context, appID string, patch storage.AppPatch) (storage.AppView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.AppView{}, storage.ErrNotFound
-	}
-	if patch.Status != nil {
-		app.Status = *patch.Status
-	}
-	app.UpdatedAt = patch.UpdatedAt
-	s.apps[appID] = app
-	return storage.BuildAppView(app), nil
-}
-func (s *e2ePlatformStore) RotateAppToken(_ context.Context, appID, newHash string, at time.Time) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	app.TokenHash = newHash
-	app.UpdatedAt = at
-	s.apps[appID] = app
-	return nil
-}
-func (s *e2ePlatformStore) CreateConfig(_ context.Context, cfg storage.AppConfig) (storage.AppConfigSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextConfigID++
-	cfg.ID = s.nextConfigID
-	if s.configs[cfg.AppID] == nil {
-		s.configs[cfg.AppID] = make(map[int64]storage.AppConfig)
-	}
-	s.configs[cfg.AppID][cfg.ID] = cfg
-	return storage.AppConfigSummary{
-		ID:             cfg.ID,
-		Name:           cfg.Name,
-		ConfigMode:     cfg.ConfigMode,
-		NacosNamespace: cfg.NacosNamespace,
-		NacosGroup:     cfg.NacosGroup,
-		NacosDataID:    cfg.NacosDataID,
-		CreatedAt:      cfg.CreatedAt,
-	}, nil
-}
-func (s *e2ePlatformStore) GetConfig(_ context.Context, appID string, id int64) (storage.AppConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cfg, ok := s.configs[appID][id]
-	if !ok {
-		return storage.AppConfig{}, storage.ErrNotFound
-	}
-	return cfg, nil
-}
-func (s *e2ePlatformStore) ListConfigs(_ context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var list []storage.AppConfig
-	for _, cfg := range s.configs[appID] {
-		list = append(list, cfg)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID > list[j].ID })
-	total := len(list)
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []storage.AppConfigSummary{}, total, nil
-	}
-	end := min(start+pageSize, total)
-	out := make([]storage.AppConfigSummary, 0, end-start)
-	for _, cfg := range list[start:end] {
-		out = append(out, storage.AppConfigSummary{
-			ID:             cfg.ID,
-			Name:           cfg.Name,
-			ConfigMode:     cfg.ConfigMode,
-			NacosNamespace: cfg.NacosNamespace,
-			NacosGroup:     cfg.NacosGroup,
-			NacosDataID:    cfg.NacosDataID,
-			CreatedAt:      cfg.CreatedAt,
-		})
-	}
-	return out, total, nil
-}
-func (s *e2ePlatformStore) SetActiveConfig(_ context.Context, appID string, id int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	v := id
-	app.ActiveConfigID = &v
-	s.apps[appID] = app
-	return nil
-}
-func (s *e2ePlatformStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	snap, ok := s.snapshots[appID]
-	if !ok {
-		return storage.AppSnapshot{}, storage.ErrNotFound
-	}
-	return snap, nil
-}
-func (s *e2ePlatformStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snapshots[snap.AppID] = snap
-	return nil
-}
 func (s *e2ePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }
@@ -406,68 +220,15 @@ func (p e2eSessionStoreProvider) ForRun(ephemeral bool) store.Factory {
 
 type e2eControlPlane struct {
 	mu       sync.Mutex
-	store    *e2ePlatformStore
+	apps     map[string]storage.App
 	runtimes map[string]*runtime.Runtime
-	tokenSeq int
 }
 
-func (c *e2eControlPlane) CreateApp(ctx context.Context, in registry.CreateAppInput) (registry.CreateAppResult, error) {
-	c.mu.Lock()
-	c.tokenSeq++
-	plain := "magent_app_tok_" + strconv.Itoa(c.tokenSeq)
-	c.mu.Unlock()
-	now := time.Now().UTC()
-	_, err := c.store.CreateApp(ctx, storage.App{
-		AppID:      in.AppID,
-		Name:       in.Name,
-		TokenHash:  auth.HashAppToken(plain),
-		MCPConfigs: in.MCPConfigs,
-		AppPolicy:  in.AppPolicy,
-		Status:     storage.AppStatusActive,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	})
-	if err != nil {
-		return registry.CreateAppResult{}, err
-	}
-	return registry.CreateAppResult{
-		AppID: in.AppID, Name: in.Name, AppToken: plain, Status: storage.AppStatusActive, CreatedAt: now,
-	}, nil
-}
-func (c *e2eControlPlane) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
-	return []storage.AppView{}, 0, nil
-}
-func (c *e2eControlPlane) PatchApp(context.Context, string, registry.PatchAppInput) (storage.AppView, error) {
-	return storage.AppView{}, nil
-}
-func (c *e2eControlPlane) RotateAppToken(ctx context.Context, appID string) (registry.RotateTokenResult, error) {
-	c.mu.Lock()
-	c.tokenSeq++
-	plain := "magent_app_tok_" + strconv.Itoa(c.tokenSeq)
-	c.mu.Unlock()
-	now := time.Now().UTC()
-	if err := c.store.RotateAppToken(ctx, appID, auth.HashAppToken(plain), now); err != nil {
-		return registry.RotateTokenResult{}, err
-	}
-	return registry.RotateTokenResult{AppID: appID, AppToken: plain, RotatedAt: now}, nil
-}
 func (c *e2eControlPlane) SyncModels(context.Context) (registry.ModelSyncResult, error) {
 	return registry.ModelSyncResult{Providers: map[string]registry.ProviderModelSyncStats{}, SyncedAt: time.Now().UTC()}, nil
 }
-func (c *e2eControlPlane) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error) {
-	return []storage.AppConfigSummary{}, nil, 0, nil
-}
-func (c *e2eControlPlane) CreateConfig(context.Context, string, registry.CreateConfigInput) (registry.ConfigCreateResult, error) {
-	return registry.ConfigCreateResult{ID: 1, Name: "v1", ConfigMode: storage.ConfigModeInline, Activated: true, Agents: []string{"assistant"}}, nil
-}
-func (c *e2eControlPlane) ActivateConfig(context.Context, string, int64) (registry.ActivateConfigResult, error) {
-	return registry.ActivateConfigResult{ActiveConfigID: 1, Agents: []string{"assistant"}}, nil
-}
-func (c *e2eControlPlane) ValidateConfig(context.Context, string, registry.ValidateConfigInput) (registry.ValidateConfigResult, error) {
-	return registry.ValidateConfigResult{Valid: true, Agents: []string{"assistant"}}, nil
-}
 func (c *e2eControlPlane) RuntimeStatus(context.Context, string) (registry.RuntimeStatus, error) {
-	return registry.RuntimeStatus{ActiveConfigID: 1, ConfigSource: "live"}, nil
+	return registry.RuntimeStatus{ConfigSource: "live"}, nil
 }
 func (c *e2eControlPlane) ListAgents(_ context.Context, appID string) ([]registry.AgentSummary, error) {
 	c.mu.Lock()
@@ -485,15 +246,21 @@ func (c *e2eControlPlane) ListTools(context.Context, string) ([]registry.ToolSum
 	return []registry.ToolSummary{{Name: "refund", Scope: "private", Source: "mcp"}}, nil
 }
 func (c *e2eControlPlane) Ready(context.Context) error { return nil }
-func (c *e2eControlPlane) lookupByTokenHash(ctx context.Context, hash string) (auth.AppRecord, bool, error) {
-	app, err := c.store.GetAppByTokenHash(ctx, hash)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return auth.AppRecord{}, false, nil
+func (c *e2eControlPlane) getApp(appID string) (storage.App, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	app, ok := c.apps[appID]
+	return app, ok
+}
+func (c *e2eControlPlane) lookupByTokenHash(_ context.Context, hash string) (auth.AppRecord, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, app := range c.apps {
+		if app.TokenHash == hash {
+			return auth.AppRecord{AppID: app.AppID, Active: app.Status == storage.AppStatusActive}, true, nil
 		}
-		return auth.AppRecord{}, false, err
 	}
-	return auth.AppRecord{AppID: app.AppID, Active: app.Status == storage.AppStatusActive}, true, nil
+	return auth.AppRecord{}, false, nil
 }
 
 type e2eProvider struct {
@@ -626,7 +393,20 @@ func TestHTTPAPIAndSessionServiceEndToEnd(t *testing.T) {
 	cfg.Limits.SSEHeartbeatInterval = 50 * time.Millisecond
 
 	ctrl := &e2eControlPlane{
-		store:    st,
+		apps: map[string]storage.App{
+			"app-e2e": {
+				AppID:     "app-e2e",
+				Name:      "E2E",
+				TokenHash: auth.HashAppToken("app-e2e-tok"),
+				AppPolicy: storage.AppPolicy{
+					AllowedModels:         []string{"openai/m1"},
+					MaxQPS:                100,
+					MaxConcurrentRuns:     20,
+					MaxUserConcurrentRuns: 5,
+				},
+				Status: storage.AppStatusActive,
+			},
+		},
 		runtimes: make(map[string]*runtime.Runtime),
 	}
 
@@ -635,6 +415,7 @@ func TestHTTPAPIAndSessionServiceEndToEnd(t *testing.T) {
 		Config:       cfg,
 		Store:        st,
 		SessionStore: st.sessionStoreProvider(),
+		GetApp:       ctrl.getApp,
 		GetRuntime: func(appID string) (*runtime.Runtime, error) {
 			ctrl.mu.Lock()
 			rt := ctrl.runtimes[appID]
@@ -828,37 +609,12 @@ func TestHTTPAPIAndSessionServiceEndToEnd(t *testing.T) {
 		return resp
 	}
 
-	// 1. 开通业务线并轮换令牌：旧令牌立即 401，新令牌生效。
-	resp := doReq(http.MethodPost, "/admin/v1/apps", `{"app_id":"app-e2e","name":"E2E","allowed_models":["openai/m1"],"max_qps":100,"max_concurrent_runs":20,"max_user_concurrent_runs":5}`, map[string]string{
-		auth.HeaderAdminToken: adminSecret,
-	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create app status=%d", resp.StatusCode)
-	}
-	var createdApp registry.CreateAppResult
-	if err := json.NewDecoder(resp.Body).Decode(&createdApp); err != nil {
-		t.Fatalf("decode create app failed: %v", err)
-	}
-	_ = resp.Body.Close()
-	oldToken := createdApp.AppToken
-
-	resp = doReq(http.MethodPost, "/admin/v1/apps/app-e2e/rotate-token", "", map[string]string{
-		auth.HeaderAdminToken: adminSecret,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("rotate token status=%d", resp.StatusCode)
-	}
-	var rotated registry.RotateTokenResult
-	if err := json.NewDecoder(resp.Body).Decode(&rotated); err != nil {
-		t.Fatalf("decode rotate token failed: %v", err)
-	}
-	_ = resp.Body.Close()
-	appToken := rotated.AppToken
-
-	resp = doReq(http.MethodGet, "/v1/agents", "", map[string]string{auth.HeaderAuthorization: "Bearer " + oldToken})
+	// 1. 使用声明式业务令牌鉴权：无效令牌 401，有效令牌可进入 /v1/*。
+	appToken := "app-e2e-tok"
+	resp := doReq(http.MethodGet, "/v1/agents", "", map[string]string{auth.HeaderAuthorization: "Bearer bad-token"})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("old token should be 401, got %d", resp.StatusCode)
+		t.Fatalf("bad token should be 401, got %d", resp.StatusCode)
 	}
 
 	userHdrs := map[string]string{

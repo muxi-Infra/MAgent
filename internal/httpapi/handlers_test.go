@@ -22,45 +22,12 @@ import (
 )
 
 type mockControl struct {
-	createAppFn      func(context.Context, registry.CreateAppInput) (registry.CreateAppResult, error)
-	listAppsFn       func(context.Context, storage.AppFilter) ([]storage.AppView, int, error)
-	patchAppFn       func(context.Context, string, registry.PatchAppInput) (storage.AppView, error)
-	rotateAppTokenFn func(context.Context, string) (registry.RotateTokenResult, error)
-	syncModelsFn     func(context.Context) (registry.ModelSyncResult, error)
-	listConfigsFn    func(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error)
-	createConfigFn   func(context.Context, string, registry.CreateConfigInput) (registry.ConfigCreateResult, error)
-	activateConfigFn func(context.Context, string, int64) (registry.ActivateConfigResult, error)
-	validateConfigFn func(context.Context, string, registry.ValidateConfigInput) (registry.ValidateConfigResult, error)
-	runtimeStatusFn  func(context.Context, string) (registry.RuntimeStatus, error)
-	listAgentsFn     func(context.Context, string) ([]registry.AgentSummary, error)
-	listSkillsFn     func(context.Context, string) ([]registry.SkillSummary, error)
-	listToolsFn      func(context.Context, string) ([]registry.ToolSummary, error)
-	readyErr         error
-}
-
-func (m *mockControl) CreateApp(ctx context.Context, in registry.CreateAppInput) (registry.CreateAppResult, error) {
-	if m.createAppFn == nil {
-		return registry.CreateAppResult{}, registry.ErrNotImplemented
-	}
-	return m.createAppFn(ctx, in)
-}
-func (m *mockControl) ListApps(ctx context.Context, filter storage.AppFilter) ([]storage.AppView, int, error) {
-	if m.listAppsFn == nil {
-		return nil, 0, registry.ErrNotImplemented
-	}
-	return m.listAppsFn(ctx, filter)
-}
-func (m *mockControl) PatchApp(ctx context.Context, appID string, in registry.PatchAppInput) (storage.AppView, error) {
-	if m.patchAppFn == nil {
-		return storage.AppView{}, registry.ErrNotImplemented
-	}
-	return m.patchAppFn(ctx, appID, in)
-}
-func (m *mockControl) RotateAppToken(ctx context.Context, appID string) (registry.RotateTokenResult, error) {
-	if m.rotateAppTokenFn == nil {
-		return registry.RotateTokenResult{}, registry.ErrNotImplemented
-	}
-	return m.rotateAppTokenFn(ctx, appID)
+	syncModelsFn    func(context.Context) (registry.ModelSyncResult, error)
+	runtimeStatusFn func(context.Context, string) (registry.RuntimeStatus, error)
+	listAgentsFn    func(context.Context, string) ([]registry.AgentSummary, error)
+	listSkillsFn    func(context.Context, string) ([]registry.SkillSummary, error)
+	listToolsFn     func(context.Context, string) ([]registry.ToolSummary, error)
+	readyErr        error
 }
 
 func (m *mockControl) SyncModels(ctx context.Context) (registry.ModelSyncResult, error) {
@@ -68,30 +35,6 @@ func (m *mockControl) SyncModels(ctx context.Context) (registry.ModelSyncResult,
 		return registry.ModelSyncResult{}, registry.ErrNotImplemented
 	}
 	return m.syncModelsFn(ctx)
-}
-func (m *mockControl) ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error) {
-	if m.listConfigsFn == nil {
-		return nil, nil, 0, registry.ErrNotImplemented
-	}
-	return m.listConfigsFn(ctx, appID, page, pageSize)
-}
-func (m *mockControl) CreateConfig(ctx context.Context, appID string, in registry.CreateConfigInput) (registry.ConfigCreateResult, error) {
-	if m.createConfigFn == nil {
-		return registry.ConfigCreateResult{}, registry.ErrNotImplemented
-	}
-	return m.createConfigFn(ctx, appID, in)
-}
-func (m *mockControl) ActivateConfig(ctx context.Context, appID string, configID int64) (registry.ActivateConfigResult, error) {
-	if m.activateConfigFn == nil {
-		return registry.ActivateConfigResult{}, registry.ErrNotImplemented
-	}
-	return m.activateConfigFn(ctx, appID, configID)
-}
-func (m *mockControl) ValidateConfig(ctx context.Context, appID string, in registry.ValidateConfigInput) (registry.ValidateConfigResult, error) {
-	if m.validateConfigFn == nil {
-		return registry.ValidateConfigResult{}, registry.ErrNotImplemented
-	}
-	return m.validateConfigFn(ctx, appID, in)
 }
 func (m *mockControl) RuntimeStatus(ctx context.Context, appID string) (registry.RuntimeStatus, error) {
 	if m.runtimeStatusFn == nil {
@@ -274,143 +217,10 @@ func decodeErrorCode(t *testing.T, rec *httptest.ResponseRecorder) (code, traceI
 	return body.Error.Code, body.Error.TraceID
 }
 
-func TestAdminEndpoints(t *testing.T) {
-	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
-	var gotFilter storage.AppFilter
-	var gotPatchID string
-	var gotPatch registry.PatchAppInput
-
-	ctrl := &mockControl{
-		createAppFn: func(_ context.Context, in registry.CreateAppInput) (registry.CreateAppResult, error) {
-			if in.AppID != "after-sales" || in.MaxQPS != 50 {
-				t.Fatalf("unexpected CreateAppInput: %+v", in)
-			}
-			return registry.CreateAppResult{
-				AppID:     in.AppID,
-				Name:      in.Name,
-				AppToken:  "magent_app_once",
-				Status:    storage.AppStatusActive,
-				CreatedAt: now,
-			}, nil
-		},
-		listAppsFn: func(_ context.Context, f storage.AppFilter) ([]storage.AppView, int, error) {
-			gotFilter = f
-			return nil, 0, nil
-		},
-		patchAppFn: func(_ context.Context, appID string, in registry.PatchAppInput) (storage.AppView, error) {
-			gotPatchID = appID
-			gotPatch = in
-			return storage.AppView{
-				AppID:     appID,
-				Name:      "售后",
-				Status:    storage.AppStatusDisabled,
-				UpdatedAt: now,
-			}, nil
-		},
-		rotateAppTokenFn: func(_ context.Context, appID string) (registry.RotateTokenResult, error) {
-			return registry.RotateTokenResult{
-				AppID:     appID,
-				AppToken:  "magent_app_new",
-				RotatedAt: now,
-			}, nil
-		},
-	}
-	h := newTestHandler(ctrl, &mockSessions{})
-
-	// POST /admin/v1/apps -> 201 Created
-	rec := doJSONReq(h, http.MethodPost, "/admin/v1/apps", `{"app_id":"after-sales","name":"售后","max_qps":50}`, adminHeaders())
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST /admin/v1/apps status=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// 已移除的 provider_configs 字段在 Create/Patch 均因未知字段被 400 invalid_argument 拒绝
-	for _, tc := range []struct{ method, path, body string }{
-		{http.MethodPost, "/admin/v1/apps", `{"app_id":"x","name":"x","provider_configs":{"mu-xi":{"api_key":"sk"}}}`},
-		{http.MethodPatch, "/admin/v1/apps/after-sales", `{"provider_configs":{"mu-xi":{"api_key":"sk"}}}`},
-	} {
-		rec = doJSONReq(h, tc.method, tc.path, tc.body, adminHeaders())
-		if code, _ := decodeErrorCode(t, rec); rec.Code != http.StatusBadRequest || code != "invalid_argument" {
-			t.Fatalf("%s %s with provider_configs => status=%d code=%q, want 400 invalid_argument", tc.method, tc.path, rec.Code, code)
-		}
-	}
-
-	// GET /admin/v1/apps 空列表恒为 [] 且透传筛选与分页
-	rec = doJSONReq(h, http.MethodGet, "/admin/v1/apps?status=active&page=2&page_size=10", "", adminHeaders())
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /admin/v1/apps status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if gotFilter.Status == nil || *gotFilter.Status != storage.AppStatusActive || gotFilter.Page != 2 || gotFilter.PageSize != 10 {
-		t.Fatalf("unexpected filter: %+v", gotFilter)
-	}
-	if !strings.Contains(rec.Body.String(), `"items":[]`) {
-		t.Fatalf("expected non-null empty items array, got %s", rec.Body.String())
-	}
-
-	// 非法 status / 分页参数返回 400 invalid_argument
-	for _, bad := range []string{
-		"/admin/v1/apps?status=deleted",
-		"/admin/v1/apps?status=",
-		"/admin/v1/apps?page=0",
-		"/admin/v1/apps?page=abc",
-		"/admin/v1/apps?page_size=101",
-		"/admin/v1/apps?page_size=0",
-		"/admin/v1/apps?page=1&page=2",
-	} {
-		rec = doJSONReq(h, http.MethodGet, bad, "", adminHeaders())
-		if code, _ := decodeErrorCode(t, rec); rec.Code != http.StatusBadRequest || code != "invalid_argument" {
-			t.Fatalf("GET %s => status=%d code=%q, want 400 invalid_argument", bad, rec.Code, code)
-		}
-	}
-
-	// PATCH /admin/v1/apps/:app_id 拒绝顶层 JSON null（防止静默按空更新返回 200）
-	rec = doJSONReq(h, http.MethodPatch, "/admin/v1/apps/after-sales", `null`, adminHeaders())
-	if code, _ := decodeErrorCode(t, rec); rec.Code != http.StatusBadRequest || code != "invalid_argument" {
-		t.Fatalf("PATCH null body => status=%d code=%q, want 400 invalid_argument", rec.Code, code)
-	}
-
-	// PATCH /admin/v1/apps/:app_id
-	rec = doJSONReq(h, http.MethodPatch, "/admin/v1/apps/after-sales", `{"status":"disabled","max_qps":80}`, adminHeaders())
-	if rec.Code != http.StatusOK {
-		t.Fatalf("PATCH /admin/v1/apps status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if gotPatchID != "after-sales" || gotPatch.Status == nil || *gotPatch.Status != storage.AppStatusDisabled {
-		t.Fatalf("unexpected patch: id=%q in=%+v", gotPatchID, gotPatch)
-	}
-
-	// POST /admin/v1/apps/:app_id/rotate-token 无请求体通过
-	rec = doJSONReq(h, http.MethodPost, "/admin/v1/apps/after-sales/rotate-token", "", adminHeaders())
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"magent_app_new"`) {
-		t.Fatalf("rotate-token status=%d body=%s", rec.Code, rec.Body.String())
-	}
-}
-
 func TestConfigAndCapabilityEndpoints(t *testing.T) {
-	var activeID *int64
 	ctrl := &mockControl{
-		listConfigsFn: func(_ context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error) {
-			if appID != "app-1" || page != 1 || pageSize != 20 {
-				t.Fatalf("unexpected ListConfigs args: %s %d %d", appID, page, pageSize)
-			}
-			return nil, activeID, 0, nil
-		},
-		createConfigFn: func(_ context.Context, appID string, in registry.CreateConfigInput) (registry.ConfigCreateResult, error) {
-			id := int64(102)
-			return registry.ConfigCreateResult{
-				ID:             id,
-				Name:           in.Name,
-				ConfigMode:     in.ConfigMode,
-				Activated:      in.Activate,
-				ActiveConfigID: &id,
-			}, nil
-		},
-		activateConfigFn: func(_ context.Context, _ string, configID int64) (registry.ActivateConfigResult, error) {
-			return registry.ActivateConfigResult{ActiveConfigID: configID}, nil
-		},
-		validateConfigFn: func(_ context.Context, _ string, _ registry.ValidateConfigInput) (registry.ValidateConfigResult, error) {
-			return registry.ValidateConfigResult{Valid: true}, nil
-		},
 		runtimeStatusFn: func(_ context.Context, _ string) (registry.RuntimeStatus, error) {
-			return registry.RuntimeStatus{ActiveConfigID: 102, ConfigSource: "live"}, nil
+			return registry.RuntimeStatus{ConfigSource: "live"}, nil
 		},
 		listAgentsFn: func(_ context.Context, _ string) ([]registry.AgentSummary, error) {
 			return []registry.AgentSummary{{AgentID: "a1"}}, nil
@@ -420,54 +230,24 @@ func TestConfigAndCapabilityEndpoints(t *testing.T) {
 	}
 	h := newTestHandler(ctrl, &mockSessions{})
 
-	// GET /v1/configs 无生效配置时顶层显式返回 "active_config_id":null 与 "items":[]
-	rec := doJSONReq(h, http.MethodGet, "/v1/configs", "", appHeaders())
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/configs status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), `"active_config_id":null`) || !strings.Contains(rec.Body.String(), `"items":[]`) {
-		t.Fatalf("unexpected GET /v1/configs body: %s", rec.Body.String())
-	}
-
-	// POST /v1/configs -> 201 Created 且空切片归一化为 []
-	rec = doJSONReq(h, http.MethodPost, "/v1/configs", `{"name":"v1","config_mode":"inline","config_yaml":"profiles: {}","activate":true}`, appHeaders())
-	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"agents":[]`) || !strings.Contains(rec.Body.String(), `"tools":[]`) {
-		t.Fatalf("POST /v1/configs status=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// POST /v1/configs/:id/activate 合法与非法路径 ID
-	rec = doJSONReq(h, http.MethodPost, "/v1/configs/102/activate", "", appHeaders())
-	if rec.Code != http.StatusOK {
-		t.Fatalf("activate status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	for _, bad := range []string{"/v1/configs/0/activate", "/v1/configs/-3/activate", "/v1/configs/abc/activate"} {
-		rec = doJSONReq(h, http.MethodPost, bad, "", appHeaders())
-		if code, _ := decodeErrorCode(t, rec); rec.Code != http.StatusBadRequest || code != "invalid_argument" {
-			t.Fatalf("POST %s => status=%d code=%q", bad, rec.Code, code)
-		}
-	}
-
-	// POST /v1/configs/validate 二选一互斥校验
-	for _, badBody := range []string{
-		`{}`,
-		`{"config_id":1,"config_yaml":"profiles: {}"}`,
-		`{"config_id":1,"config_yaml":""}`,
-		`{"config_id":1,"config_yaml":"   "}`,
-		`{"config_id":0}`,
-		`{"config_yaml":"   "}`,
+	// 已移除的 /admin/v1/apps 与 /v1/configs 路由应返回 404
+	for _, tc := range []struct {
+		method, path string
+		headers      map[string]string
+	}{
+		{http.MethodPost, "/admin/v1/apps", adminHeaders()},
+		{http.MethodGet, "/admin/v1/apps", adminHeaders()},
+		{http.MethodGet, "/v1/configs", appHeaders()},
+		{http.MethodPost, "/v1/configs", appHeaders()},
 	} {
-		rec = doJSONReq(h, http.MethodPost, "/v1/configs/validate", badBody, appHeaders())
-		if code, _ := decodeErrorCode(t, rec); rec.Code != http.StatusBadRequest || code != "invalid_argument" {
-			t.Fatalf("validate body=%s => status=%d code=%q", badBody, rec.Code, code)
+		rec := doJSONReq(h, tc.method, tc.path, "", tc.headers)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s %s => status=%d, want 404", tc.method, tc.path, rec.Code)
 		}
-	}
-	rec = doJSONReq(h, http.MethodPost, "/v1/configs/validate", `{"config_yaml":"profiles: {}"}`, appHeaders())
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"errors":[]`) {
-		t.Fatalf("validate valid status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// GET /v1/runtime/status、/v1/agents、/v1/skills、/v1/tools
-	rec = doJSONReq(h, http.MethodGet, "/v1/runtime/status", "", appHeaders())
+	rec := doJSONReq(h, http.MethodGet, "/v1/runtime/status", "", appHeaders())
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mcp_servers":[]`) {
 		t.Fatalf("runtime status=%d body=%s", rec.Code, rec.Body.String())
 	}

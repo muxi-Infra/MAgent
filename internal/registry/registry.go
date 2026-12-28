@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -36,9 +35,8 @@ var (
 )
 
 const (
-	configSourceLive     = "live"
-	configSourceSnapshot = "snapshot"
-	configSourceNone     = "none"
+	configSourceLive = "live"
+	configSourceNone = "none"
 
 	capabilityScopePublic    = "public"
 	capabilityScopePrivate   = "private"
@@ -78,86 +76,6 @@ type RegistryDependencies struct {
 	SkillClient       SkillRegistryClient
 }
 
-// CreateAppInput 描述开通业务线请求的领域入参。
-// 模型凭据与端点完全由平台 server.yaml 托管网关统一供给，业务侧不再接受任何模型凭据字段。
-type CreateAppInput struct {
-	AppID      string                           `json:"app_id"`
-	Name       string                           `json:"name"`
-	MCPConfigs map[string]storage.MCPCredential `json:"mcp_configs"`
-	storage.AppPolicy
-}
-
-// CreateAppResult 描述开通业务线成功返回（含一次性明文 app_token）。
-type CreateAppResult struct {
-	AppID     string            `json:"app_id"`
-	Name      string            `json:"name"`
-	AppToken  string            `json:"app_token"`
-	Status    storage.AppStatus `json:"status"`
-	CreatedAt time.Time         `json:"created_at"`
-}
-
-// PatchAppInput 描述局部修改业务配置与配额的领域入参。
-type PatchAppInput struct {
-	AllowedModels         *[]string                         `json:"allowed_models,omitempty"`
-	MCPConfigs            *map[string]storage.MCPCredential `json:"mcp_configs,omitempty"`
-	AllowedNacosGroups    *[]string                         `json:"allowed_nacos_groups,omitempty"`
-	MaxQPS                *int                              `json:"max_qps,omitempty"`
-	MaxConcurrentRuns     *int                              `json:"max_concurrent_runs,omitempty"`
-	MaxUserConcurrentRuns *int                              `json:"max_user_concurrent_runs,omitempty"`
-	DailyTokenLimit       *int64                            `json:"daily_token_limit,omitempty"`
-	Status                *storage.AppStatus                `json:"status,omitempty"`
-}
-
-// RotateTokenResult 描述令牌轮换后一次性返回的新明文令牌。
-type RotateTokenResult struct {
-	AppID     string    `json:"app_id"`
-	AppToken  string    `json:"app_token"`
-	RotatedAt time.Time `json:"rotated_at"`
-}
-
-// CreateConfigInput 描述创建 inline 或 nacos 配置版本的领域入参。
-type CreateConfigInput struct {
-	Name           string             `json:"name"`
-	ConfigMode     storage.ConfigMode `json:"config_mode"`
-	ConfigYAML     string             `json:"config_yaml,omitempty"`
-	NacosNamespace string             `json:"nacos_namespace,omitempty"`
-	NacosGroup     string             `json:"nacos_group,omitempty"`
-	NacosDataID    string             `json:"nacos_data_id,omitempty"`
-	Activate       bool               `json:"activate"`
-}
-
-// ConfigCreateResult 描述创建配置后的结果摘要。
-type ConfigCreateResult struct {
-	ID             int64              `json:"id"`
-	Name           string             `json:"name"`
-	ConfigMode     storage.ConfigMode `json:"config_mode"`
-	Activated      bool               `json:"activated"`
-	ActiveConfigID *int64             `json:"active_config_id,omitempty"`
-	Agents         []string           `json:"agents"`
-	Tools          []string           `json:"tools"`
-}
-
-// ActivateConfigResult 描述激活/回滚/强刷配置后的结果摘要。
-type ActivateConfigResult struct {
-	ActiveConfigID int64    `json:"active_config_id"`
-	Agents         []string `json:"agents"`
-	Tools          []string `json:"tools"`
-}
-
-// ValidateConfigInput 描述干跑预检请求的领域入参（ConfigID 与 ConfigYAML 二选一）。
-type ValidateConfigInput struct {
-	ConfigID   *int64 `json:"config_id,omitempty"`
-	ConfigYAML string `json:"config_yaml,omitempty"`
-}
-
-// ValidateConfigResult 描述干跑预检的结构化输出。
-type ValidateConfigResult struct {
-	Valid  bool     `json:"valid"`
-	Agents []string `json:"agents"`
-	Tools  []string `json:"tools"`
-	Errors []string `json:"errors"`
-}
-
 // MCPServerStatus 描述单个业务 MCP 服务的实时探针状态。
 type MCPServerStatus struct {
 	Name      string `json:"name"`
@@ -166,9 +84,8 @@ type MCPServerStatus struct {
 	ToolCount int    `json:"tool_count"`
 }
 
-// RuntimeStatus 描述业务当前激活配置的运行与降级健康状态。
+// RuntimeStatus 描述业务当前配置的运行与降级健康状态。
 type RuntimeStatus struct {
-	ActiveConfigID  int64             `json:"active_config_id"`
 	Degraded        bool              `json:"degraded"`
 	ConfigSource    string            `json:"config_source"`
 	MCPServers      []MCPServerStatus `json:"mcp_servers"`
@@ -222,11 +139,12 @@ type AppRegistry struct {
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
 
-	mu      sync.RWMutex
-	started bool
-	closed  bool
-	apps    map[string]*appSlot
-	retired map[*runtimeEntry]struct{}
+	mu         sync.RWMutex
+	started    bool
+	closed     bool
+	apps       map[string]*appSlot
+	tokenIndex map[string]storage.App
+	retired    map[*runtimeEntry]struct{}
 
 	nowFn func() time.Time
 }
@@ -253,6 +171,7 @@ func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
 		bgCancel:     bgCancel,
 		syncedModels: make(map[string][]config.ModelDefinition),
 		apps:         make(map[string]*appSlot),
+		tokenIndex:   make(map[string]storage.App),
 		retired:      make(map[*runtimeEntry]struct{}),
 		nowFn:        time.Now,
 	}
@@ -292,8 +211,7 @@ func (r *AppRegistry) ensureCatalog() (*config.ModelCatalog, error) {
 	return loaded, nil
 }
 
-// Start 执行冷启动全量装配（配置容灾回退 snapshots，必填 MCP 不可达时降级拉起并后台重连）。
-// 仅全局基础设施（模型目录加载、MySQL 查询）失败时返回致命错误；单业务故障隔离不阻断进程启动。
+// Start 从 server.yaml 的 apps 声明加载并编译所有业务 Runtime（支持 file / nacos 双模式）。
 func (r *AppRegistry) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -303,18 +221,12 @@ func (r *AppRegistry) Start(ctx context.Context) error {
 	}
 	r.loadModelCatalogCache(ctx)
 	r.coldSyncModels(ctx)
-	if r.deps.Store != nil {
-		apps, err := r.deps.Store.ListActiveApps(ctx)
-		if err != nil {
-			return fmt.Errorf("registry: list active apps on cold start: %w", err)
+	for _, appCfg := range r.deps.Config.Apps {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for _, app := range apps {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if app.ActiveConfigID != nil {
-				r.coldStartApp(ctx, app)
-			}
+		if err := r.loadDeclaredApp(ctx, appCfg); err != nil {
+			return err
 		}
 	}
 	r.mu.Lock()
@@ -323,73 +235,46 @@ func (r *AppRegistry) Start(ctx context.Context) error {
 	return nil
 }
 
-// coldStartApp 执行单个业务线的冷启动分级容灾装配。
-func (r *AppRegistry) coldStartApp(ctx context.Context, app storage.App) {
+func (r *AppRegistry) loadDeclaredApp(ctx context.Context, appCfg config.DeclaredAppConfig) error {
+	app, cfgRecord, err := buildDeclaredAppAndConfig(appCfg)
+	if err != nil {
+		return err
+	}
+	if err := validateMCPCredentials(app.MCPConfigs); err != nil {
+		return fmt.Errorf("app %q: %w", app.AppID, err)
+	}
+	if err := validateAppPolicy(app.AppPolicy, true); err != nil {
+		return fmt.Errorf("app %q: %w", app.AppID, err)
+	}
+
 	slot := r.getOrCreateSlot(app.AppID)
 	slot.opMu.Lock()
 	defer slot.opMu.Unlock()
 
-	if app.ActiveConfigID == nil {
-		return
-	}
-	configID := *app.ActiveConfigID
+	slot.stateMu.Lock()
+	slot.app = app
+	slot.cfg = cfgRecord
+	slot.hasCfg = true
+	slot.stateMu.Unlock()
 
-	cfgRecord, cfgErr := r.deps.Store.GetConfig(ctx, app.AppID, configID)
-	var (
-		built   *builtRuntime
-		liveErr error
-	)
-	if cfgErr != nil {
-		liveErr = fmt.Errorf("load active config %d: %w", configID, cfgErr)
-	} else {
-		built, liveErr = r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-			allowSkillFetch: true,
-			viewID:          slot.nextViewID(),
-			configSource:    configSourceLive,
-		})
-	}
+	r.mu.Lock()
+	r.tokenIndex[app.TokenHash] = app
+	r.mu.Unlock()
 
-	if liveErr == nil {
-		// 冷启动并行探测全部 MCP：既识别 optional: false 离线降级态，又触发后台退避重连 watchLoop。
-		_ = built.entry.rt.ProbeMCPServers(ctx)
-		_, _ = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
-			persistSnapshot: true,
-			syncListeners:   true,
-		})
-		return
-	}
-
-	slog.WarnContext(ctx, "registry: live cold start failed, attempting snapshot fallback",
-		"app_id", app.AppID, "config_id", configID, "error", liveErr)
-	snap, snapErr := r.deps.Store.GetSnapshot(ctx, app.AppID)
-	if snapErr != nil {
-		slot.setReloadFailure(configID, fmt.Sprintf("live load failed (%v); snapshot unavailable (%v)", liveErr, snapErr))
-		slog.ErrorContext(ctx, "registry: cold start failed with no usable snapshot",
-			"app_id", app.AppID, "config_id", configID, "live_error", liveErr, "snapshot_error", snapErr)
-		return
-	}
-
-	built, err := r.buildRuntimeFromSnapshot(ctx, app, snap, slot.nextViewID())
+	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
+		enforceAllowedModels: true,
+		probeRequiredMCPs:    true,
+		allowSkillFetch:      true,
+		viewID:               slot.nextViewID(),
+		configSource:         configSourceLive,
+	})
 	if err != nil {
-		slot.setReloadFailure(configID, fmt.Sprintf("live load failed (%v); snapshot load failed (%v)", liveErr, err))
-		slog.ErrorContext(ctx, "registry: cold start snapshot build failed",
-			"app_id", app.AppID, "config_id", snap.ConfigID, "live_error", liveErr, "snapshot_error", err)
-		return
+		return fmt.Errorf("load app %q: %w", app.AppID, err)
 	}
-
-	_ = built.entry.rt.ProbeMCPServers(ctx)
-	committed, _ := r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{})
-	if !committed {
-		return
-	}
-	slot.setSyncError(watchKindMain, liveErr.Error())
-
-	// 降级至快照时，为 Nacos 主配置或 inline 配置中引用的 Nacos 提示词/Schema 挂接恢复监听以实现自愈。
-	if cfgErr == nil {
-		if recoveryKeys := r.extractRecoveryWatchKeys(app, cfgRecord); len(recoveryKeys) > 0 {
-			r.syncListenersForSlot(app.AppID, slot, recoveryKeys)
-		}
-	}
+	_, err = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
+		syncListeners: true,
+	})
+	return err
 }
 
 // RuntimeStatus 查询当前业务运行态健康度与同步报错。
@@ -404,11 +289,10 @@ func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeSta
 	}
 
 	slot.stateMu.RLock()
-	entry, activeConfigID, syncErrs := slot.active, slot.activeConfigID, slot.syncErrors
+	entry, syncErrs := slot.active, slot.syncErrors
 	slot.stateMu.RUnlock()
 
 	status := RuntimeStatus{
-		ActiveConfigID:  activeConfigID,
 		ConfigSource:    configSourceNone,
 		MCPServers:      []MCPServerStatus{},
 		LastReloadError: syncErrs[watchKindMain],
@@ -417,14 +301,12 @@ func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeSta
 		SkillSyncError:  syncErrs[watchKindSkill],
 	}
 	if entry == nil {
-		status.Degraded = activeConfigID > 0 && status.LastReloadError != ""
+		status.Degraded = status.LastReloadError != ""
 		return status, nil
 	}
 
 	rtStatus := entry.rt.Status()
-	status.ActiveConfigID = entry.configID
 	status.ConfigSource = entry.configSource
-	status.Degraded = entry.configSource == configSourceSnapshot
 	status.MCPServers = make([]MCPServerStatus, 0, len(rtStatus.MCPServers))
 	for _, srv := range rtStatus.MCPServers {
 		opt := entry.mcpOptional[srv.Name]
@@ -457,12 +339,10 @@ func (r *AppRegistry) ListAgents(ctx context.Context, appID string) ([]AgentSumm
 	defer release()
 
 	var allowedModels []string
-	if r.deps.Store != nil {
-		app, err := r.deps.Store.GetApp(ctx, appID)
-		if err != nil {
-			return nil, mapStorageError(err)
-		}
-		allowedModels = app.AllowedModels
+	if slot := r.getSlot(appID); slot != nil {
+		slot.stateMu.RLock()
+		allowedModels = slices.Clone(slot.app.AllowedModels)
+		slot.stateMu.RUnlock()
 	}
 
 	mcpReady := mcpReadyMap(entry.rt.Status())
@@ -619,15 +499,14 @@ func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string
 	}
 
 	var allowedModels []string
-	if r.deps.Store != nil {
-		app, err := r.deps.Store.GetApp(ctx, appID)
-		if err != nil {
-			return mapStorageError(err)
-		}
-		if app.Status == storage.AppStatusDisabled {
+	if slot := r.getSlot(appID); slot != nil {
+		slot.stateMu.RLock()
+		if slot.app.Status == storage.AppStatusDisabled {
+			slot.stateMu.RUnlock()
 			return fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
 		}
-		allowedModels = app.AllowedModels
+		allowedModels = slices.Clone(slot.app.AllowedModels)
+		slot.stateMu.RUnlock()
 	}
 	return checkProfileReady(profile, allowedModels, entry.profileMCPs[agentID], mcpReadyMap(entry.rt.Status()))
 }
@@ -684,17 +563,25 @@ func (r *AppRegistry) AcquireRuntime(appID string) (*runtime.Runtime, func(), er
 	return entry.rt, release, nil
 }
 
-// LookupAppByTokenHash 供鉴权中间件按令牌哈希查询激活态。
-func (r *AppRegistry) LookupAppByTokenHash(ctx context.Context, tokenHash string) (auth.AppRecord, bool, error) {
-	if r.deps.Store == nil {
-		return auth.AppRecord{}, false, ErrNotImplemented
+// GetApp 按 app_id 返回内存中的声明式业务档案。
+func (r *AppRegistry) GetApp(appID string) (storage.App, bool) {
+	slot := r.getSlot(appID)
+	if slot == nil {
+		return storage.App{}, false
 	}
-	app, err := r.deps.Store.GetAppByTokenHash(ctx, tokenHash)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return auth.AppRecord{}, false, nil
-		}
-		return auth.AppRecord{}, false, err
+	slot.stateMu.RLock()
+	app, ok := slot.app, slot.hasCfg
+	slot.stateMu.RUnlock()
+	return app, ok
+}
+
+// LookupAppByTokenHash 供鉴权中间件按令牌哈希查询已声明的业务线激活态（纯内存查表）。
+func (r *AppRegistry) LookupAppByTokenHash(_ context.Context, tokenHash string) (auth.AppRecord, bool, error) {
+	r.mu.RLock()
+	app, ok := r.tokenIndex[tokenHash]
+	r.mu.RUnlock()
+	if !ok {
+		return auth.AppRecord{}, false, nil
 	}
 	return auth.AppRecord{AppID: app.AppID, Active: app.Status == storage.AppStatusActive}, true, nil
 }
@@ -777,21 +664,6 @@ func mcpReadyMap(st runtime.RuntimeStatus) map[string]bool {
 		out[srv.Name] = srv.Ready
 	}
 	return out
-}
-
-func mapStorageError(err error) error {
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, storage.ErrNotFound):
-		return fmt.Errorf("%w: %w", ErrNotFound, err)
-	case errors.Is(err, storage.ErrForbidden):
-		return fmt.Errorf("%w: %w", ErrForbidden, err)
-	case errors.Is(err, storage.ErrInvalidInput):
-		return fmt.Errorf("%w: %w", ErrInvalidArgument, err)
-	default:
-		return err
-	}
 }
 
 func derefString(p *string) string {

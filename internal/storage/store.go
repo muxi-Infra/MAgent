@@ -1,5 +1,5 @@
-// Package storage 定义中台 9 张平台治理表的领域模型、加解密隔离与持久层契约。
-// 秘钥加解密完全收口在本包内部：调用方读写 App / SandboxAccount 仅接触明文或脱敏视图，不感知密文格式。
+// Package storage 定义中台 6 张运行时平台表的领域模型、加解密隔离与持久层契约。
+// 秘钥加解密完全收口在本包内部：调用方读写 SandboxAccount 仅接触明文，不感知密文格式。
 package storage
 
 import (
@@ -74,16 +74,17 @@ const (
 	ApprovalDecisionAborted  ApprovalDecision = "aborted"
 )
 
-// MCPCredential 保存业务线托管的下游 MCP 服务间认证凭据（由 storage 在落库边界透明加密）。
+const (
+	DefaultAppMaxQPS                = 50
+	DefaultAppMaxConcurrentRuns     = 100
+	DefaultAppMaxUserConcurrentRuns = 3
+	DefaultAppDailyTokenLimit       = 10_000_000
+)
+
+// MCPCredential 保存业务线配置的下游 MCP 服务间认证凭据。
 type MCPCredential struct {
 	BearerToken string            `json:"bearer_token,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
-}
-
-// MCPCredentialView 为列表与响应使用的脱敏 MCP 凭据视图，仅暴露 Bearer 存在性与非敏感 Header 键名。
-type MCPCredentialView struct {
-	HasBearerToken bool     `json:"has_bearer_token"`
-	HeaderKeys     []string `json:"header_keys,omitempty"`
 }
 
 // AppPolicy 描述跨 App / AppView / Registry 复用的白名单与限流配额配置组。
@@ -104,52 +105,17 @@ type TokenUsage struct {
 	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
-// App 对应 platform_apps 表完整领域实体（供内部 Registry/Service 使用，已自动完成凭据加解密）。
+// App 描述运行期业务线领域实体（由 server.yaml 声明式配置加载）。
 type App struct {
-	AppID     string
-	Name      string
-	TokenHash string
-	// 模型凭据与端点完全由平台 server.yaml 托管网关统一供给，业务侧不再存储任何模型凭据。
+	AppID      string
+	Name       string
+	TokenHash  string
 	MCPConfigs map[string]MCPCredential
 	AppPolicy
-	ActiveConfigID *int64
-	Status         AppStatus
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	Status AppStatus
 }
 
-// AppView 对应向管理接口 GET/PATCH 返回的脱敏业务档案（对齐 server-api.md 3.2/3.3）。
-type AppView struct {
-	AppID      string                       `json:"app_id"`
-	Name       string                       `json:"name"`
-	MCPConfigs map[string]MCPCredentialView `json:"mcp_configs"`
-	AppPolicy
-	ActiveConfigID *int64    `json:"active_config_id,omitempty"`
-	Status         AppStatus `json:"status"`
-	UpdatedAt      time.Time `json:"updated_at"`
-}
-
-// AppFilter 描述分页查询业务列表的条件。
-type AppFilter struct {
-	Status   *AppStatus
-	Page     int
-	PageSize int
-}
-
-// AppPatch 描述对业务档案的局部更新，nil 字段保持原值。
-type AppPatch struct {
-	AllowedModels         *[]string
-	MCPConfigs            *map[string]MCPCredential
-	AllowedNacosGroups    *[]string
-	MaxQPS                *int
-	MaxConcurrentRuns     *int
-	MaxUserConcurrentRuns *int
-	DailyTokenLimit       *int64
-	Status                *AppStatus
-	UpdatedAt             time.Time
-}
-
-// AppConfig 对应 platform_app_configs 表完整存储实体。
+// AppConfig 描述内存中的业务配置声明。
 type AppConfig struct {
 	ID             int64
 	AppID          string
@@ -159,27 +125,6 @@ type AppConfig struct {
 	NacosNamespace *string
 	NacosGroup     *string
 	NacosDataID    *string
-	CreatedAt      time.Time
-}
-
-// AppConfigSummary 对应 GET /v1/configs 返回的裁剪配置条目（不含 app_id 与完整 config_yaml）。
-type AppConfigSummary struct {
-	ID             int64      `json:"id"`
-	Name           string     `json:"name"`
-	ConfigMode     ConfigMode `json:"config_mode"`
-	NacosNamespace *string    `json:"nacos_namespace,omitempty"`
-	NacosGroup     *string    `json:"nacos_group,omitempty"`
-	NacosDataID    *string    `json:"nacos_data_id,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-}
-
-// AppSnapshot 对应 platform_app_snapshots 表（冷启动 last_known_good 容灾快照）。
-type AppSnapshot struct {
-	AppID         string
-	ConfigID      int64
-	ResolvedYAML  string
-	SkillManifest string
-	UpdatedAt     time.Time
 }
 
 // SandboxAccount 对应 platform_sandbox_accounts 表，APIKey 为解密后的明文。
@@ -273,28 +218,11 @@ type ApprovalLog struct {
 	DecidedAt  time.Time
 }
 
-// PlatformStore 定义中台 9 张平台表的统一存储接缝。
+// PlatformStore 定义中台 6 张运行时平台表的统一存储接缝。
 // 实现层（MySQL）在边界处负责主密钥加解密、事务一致性（含 sessions 与 platform_sessions 同库事务双写）与固定平台时区按日计数。
 type PlatformStore interface {
 	Ping(ctx context.Context) error
 	Close() error
-
-	// 业务档案（platform_apps）
-	CreateApp(ctx context.Context, app App) (AppView, error)
-	GetApp(ctx context.Context, appID string) (App, error)
-	GetAppByTokenHash(ctx context.Context, tokenHash string) (App, error)
-	ListActiveApps(ctx context.Context) ([]App, error)
-	ListApps(ctx context.Context, filter AppFilter) ([]AppView, int, error)
-	PatchApp(ctx context.Context, appID string, patch AppPatch) (AppView, error)
-	RotateAppToken(ctx context.Context, appID, newTokenHash string, rotatedAt time.Time) error
-
-	// 配置与冷启动快照（platform_app_configs / platform_app_snapshots）
-	CreateConfig(ctx context.Context, cfg AppConfig) (AppConfigSummary, error)
-	GetConfig(ctx context.Context, appID string, configID int64) (AppConfig, error)
-	ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]AppConfigSummary, int, error)
-	SetActiveConfig(ctx context.Context, appID string, configID int64) error
-	GetSnapshot(ctx context.Context, appID string) (AppSnapshot, error)
-	UpsertSnapshot(ctx context.Context, snap AppSnapshot) error
 
 	// 沙箱账号映射（platform_sandbox_accounts）
 	GetOrCreateSandboxAccount(ctx context.Context, appID, userID string, initFn func(ctx context.Context) (SandboxAccount, error)) (SandboxAccount, error)

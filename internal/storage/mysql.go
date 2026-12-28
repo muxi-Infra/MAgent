@@ -15,7 +15,7 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
-// EnsureSchema 幂等创建九张治理表并校验租户列排序规则，不要求 DSN 开启 multiStatements。
+// EnsureSchema 幂等创建六张治理表并校验租户列排序规则，不要求 DSN 开启 multiStatements。
 // SDK 的 sessions 和 entries 另由 mysqlstore.EnsureSchema 创建。
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
@@ -40,8 +40,6 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 // IF NOT EXISTS 不会修正旧表。只检查参与租户隔离和凭据查找的列，不能用表默认值代替。
 func checkTenantCollations(ctx context.Context, db *sql.DB) error {
 	columns := [][2]string{
-		{"platform_apps", "app_id"}, {"platform_apps", "token_hash"},
-		{"platform_app_configs", "app_id"}, {"platform_app_snapshots", "app_id"},
 		{"platform_sandbox_accounts", "account_id"}, {"platform_sandbox_accounts", "app_id"}, {"platform_sandbox_accounts", "user_id"},
 		{"platform_sessions", "app_id"}, {"platform_sessions", "user_id"},
 		{"platform_runs", "app_id"}, {"platform_runs", "user_id"},
@@ -85,6 +83,8 @@ func checkTenantCollations(ctx context.Context, db *sql.DB) error {
 	}
 	return nil
 }
+
+const appMatch = "app_id = ?"
 
 // MySQLPlatformStore 通过同一个连接池管理 SDK 会话头、治理数据与审计流水。
 type MySQLPlatformStore struct {
@@ -184,10 +184,6 @@ func isDeadlock(err error) bool {
 	return errors.As(err, &me) && me.Number == 1213
 }
 
-func aadMCPConfigs(appID string) []byte {
-	return []byte("platform_apps:" + appID + ":mcp_configs")
-}
-
 func aadSandboxAPIKey(appID, userID, accountID string) []byte {
 	return []byte(fmt.Sprintf("platform_sandbox_accounts:%d:%s:%d:%s:%s:api_key", len(appID), appID, len(userID), userID, accountID))
 }
@@ -244,11 +240,6 @@ func validSafeIDs(limit int, fields ...string) bool {
 		}
 	}
 	return true
-}
-
-func validDisplayName(value string, limit int) bool {
-	return value != "" && value == strings.TrimSpace(value) && utf8.ValidString(value) &&
-		utf8.RuneCountInString(value) <= limit && strings.IndexFunc(value, unicode.IsControl) < 0
 }
 
 const maxMySQLTextBytes = 65535

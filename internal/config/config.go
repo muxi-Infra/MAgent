@@ -220,6 +220,36 @@ type ProviderConfig struct {
 	DefaultMaxTokens     int    `yaml:"defaultMaxTokens"`
 }
 
+// DeclaredMCPConfig 描述 server.yaml 中声明的业务 MCP 凭据。
+type DeclaredMCPConfig struct {
+	BearerToken string            `yaml:"bearerToken" json:"-"`
+	Headers     map[string]string `yaml:"headers"`
+}
+
+// DeclaredAppSourceConfig 描述声明式业务配置的来源（nacos 或 file 二选一）。
+type DeclaredAppSourceConfig struct {
+	Name   string `yaml:"name"`
+	Mode   string `yaml:"mode"`
+	File   string `yaml:"file"`
+	Group  string `yaml:"group"`
+	DataID string `yaml:"dataId"`
+}
+
+// DeclaredAppConfig 描述在 server.yaml 中声明式注册并同步的业务线档案。
+type DeclaredAppConfig struct {
+	AppID                 string                       `yaml:"appId"`
+	Name                  string                       `yaml:"name"`
+	Token                 string                       `yaml:"token" json:"-"`
+	AllowedModels         []string                     `yaml:"allowedModels"`
+	AllowedNacosGroups    []string                     `yaml:"allowedNacosGroups"`
+	MaxQPS                int                          `yaml:"maxQps"`
+	MaxConcurrentRuns     int                          `yaml:"maxConcurrentRuns"`
+	MaxUserConcurrentRuns int                          `yaml:"maxUserConcurrentRuns"`
+	DailyTokenLimit       int64                        `yaml:"dailyTokenLimit"`
+	MCPConfigs            map[string]DeclaredMCPConfig `yaml:"mcpConfigs"`
+	Config                DeclaredAppSourceConfig      `yaml:"config"`
+}
+
 // Config 描述中台进程启动所需的平台级静态配置。
 type Config struct {
 	Server          ServerConfig              `yaml:"server"`
@@ -234,6 +264,7 @@ type Config struct {
 	ModelsFile      string                    `yaml:"modelsFile"`
 	DefaultProvider string                    `yaml:"defaultProvider"`
 	DefaultModel    string                    `yaml:"defaultModel"`
+	Apps            []DeclaredAppConfig       `yaml:"apps"`
 }
 
 // Default 返回带默认值的配置对象。
@@ -417,6 +448,71 @@ func (c *Config) Validate() error {
 	if err := validateProviders(c.Providers); err != nil {
 		return err
 	}
+	if err := validateDeclaredApps(c.Apps); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDeclaredApps(apps []DeclaredAppConfig) error {
+	seenIDs := make(map[string]struct{}, len(apps))
+	seenTokens := make(map[string]struct{}, len(apps))
+	for i, app := range apps {
+		id := strings.TrimSpace(app.AppID)
+		if id == "" || strings.TrimSpace(app.Name) == "" || strings.TrimSpace(app.Token) == "" {
+			return fmt.Errorf("config: apps[%d] requires appId, name and token", i)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return fmt.Errorf("config: duplicate appId %q in apps", id)
+		}
+		seenIDs[id] = struct{}{}
+		if _, dup := seenTokens[app.Token]; dup {
+			return fmt.Errorf("config: duplicate token detected in apps.%s", id)
+		}
+		seenTokens[app.Token] = struct{}{}
+		if app.MaxQPS < 0 || app.DailyTokenLimit < 0 || app.MaxConcurrentRuns < 0 || app.MaxUserConcurrentRuns < 0 {
+			return fmt.Errorf("config: apps.%s quota and concurrency limits must be non-negative", id)
+		}
+		maxConc := app.MaxConcurrentRuns
+		if maxConc == 0 {
+			maxConc = 100
+		}
+		maxUserConc := app.MaxUserConcurrentRuns
+		if maxUserConc == 0 {
+			maxUserConc = 3
+		}
+		if maxUserConc > maxConc {
+			return fmt.Errorf("config: apps.%s maxUserConcurrentRuns (%d) exceeds maxConcurrentRuns (%d)", id, maxUserConc, maxConc)
+		}
+		for _, m := range app.AllowedModels {
+			if strings.TrimSpace(m) == "" {
+				return fmt.Errorf("config: apps.%s.allowedModels contains empty entry", id)
+			}
+		}
+		for _, g := range app.AllowedNacosGroups {
+			if strings.TrimSpace(g) == "" {
+				return fmt.Errorf("config: apps.%s.allowedNacosGroups contains empty entry", id)
+			}
+		}
+		switch strings.TrimSpace(app.Config.Mode) {
+		case "file":
+			if strings.TrimSpace(app.Config.File) == "" {
+				return fmt.Errorf("config: apps.%s.config.file is required when mode is file", id)
+			}
+			if strings.TrimSpace(app.Config.Group) != "" || strings.TrimSpace(app.Config.DataID) != "" {
+				return fmt.Errorf("config: apps.%s.config cannot set group/dataId when mode is file", id)
+			}
+		case "nacos":
+			if strings.TrimSpace(app.Config.Group) == "" || strings.TrimSpace(app.Config.DataID) == "" {
+				return fmt.Errorf("config: apps.%s.config.group and dataId are required when mode is nacos", id)
+			}
+			if strings.TrimSpace(app.Config.File) != "" {
+				return fmt.Errorf("config: apps.%s.config.file cannot be set when mode is nacos", id)
+			}
+		default:
+			return fmt.Errorf("config: apps.%s.config.mode must be \"file\" or \"nacos\"", id)
+		}
+	}
 	return nil
 }
 
@@ -501,6 +597,19 @@ func (c *Config) expandStringFields() {
 		p.BaseURL = os.ExpandEnv(p.BaseURL)
 		p.APIKey = os.ExpandEnv(p.APIKey)
 		c.Providers[name] = p
+	}
+	for i := range c.Apps {
+		c.Apps[i].Token = os.ExpandEnv(c.Apps[i].Token)
+		c.Apps[i].Config.File = os.ExpandEnv(c.Apps[i].Config.File)
+		c.Apps[i].Config.Group = os.ExpandEnv(c.Apps[i].Config.Group)
+		c.Apps[i].Config.DataID = os.ExpandEnv(c.Apps[i].Config.DataID)
+		for alias, mcp := range c.Apps[i].MCPConfigs {
+			mcp.BearerToken = os.ExpandEnv(mcp.BearerToken)
+			for k, v := range mcp.Headers {
+				mcp.Headers[k] = os.ExpandEnv(v)
+			}
+			c.Apps[i].MCPConfigs[alias] = mcp
+		}
 	}
 	for _, f := range fields {
 		if *f != "" {
@@ -628,6 +737,11 @@ func (c *Config) ValidateForServe() error {
 	}
 	if strings.TrimSpace(pc.APIKey) == "" {
 		return fmt.Errorf("config: providers.%s.apiKey is required for defaultProvider", defaultProvider)
+	}
+	for _, app := range c.Apps {
+		if strings.TrimSpace(app.Config.Mode) == "nacos" && strings.TrimSpace(c.Nacos.ServerAddr) == "" {
+			return fmt.Errorf("config: nacos.serverAddr is required when apps.%s.config.mode is nacos", app.AppID)
+		}
 	}
 	return nil
 }

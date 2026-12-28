@@ -100,3 +100,24 @@ modelsFile: configs/models.yaml
 # 上线前按网关 /v1/models 实际返回的 ID 填写。
 defaultProvider: mu-xi
 defaultModel: "" # 例如 gpt-4o-mini；留空启动 fail-fast
+
+# 可选：声明式业务接入（适合初版 Demo 固定 3~4 个业务，启动时幂等注册并激活；留空则仅使用 /admin/v1/apps 管理）
+# apps:
+#   - appId: mall
+#     name: 电商客服
+#     token: "${APP_TOKEN_MALL}"
+#     allowedModels: ["mu-xi/deepseek-chat"]
+#     mcpConfigs:
+#       order_api:
+#         bearerToken: "${MALL_MCP_TOKEN}"
+#     config:
+#       mode: nacos          # nacos 复用上方 nacos 配置；file 读取本地 YAML 文件
+#       group: mall-group
+#       dataId: mall-agent.yaml
+#   - appId: demo-local
+#     name: 本地调试业务
+#     token: "dev-demo-token"
+#     allowedModels: ["mu-xi/gpt-4o-mini"]
+#     config:
+#       mode: file
+#       file: configs/apps/demo-local.yaml

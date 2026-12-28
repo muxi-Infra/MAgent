@@ -53,6 +53,9 @@ type RuntimeLeaseProvider func(appID string) (*runtime.Runtime, func(), error)
 // AgentReadyChecker 校验目标 AgentProfile 可用性（Profile 存在、模型在白名单且 optional: false MCP 就绪）。
 type AgentReadyChecker func(ctx context.Context, appID, agentID string) error
 
+// AppProvider 按 app_id 提供声明式业务策略与启停状态（不查数据库）。
+type AppProvider func(appID string) (storage.App, bool)
+
 // ServiceDependencies 汇聚构造 SessionService 所需的注入依赖。
 type ServiceDependencies struct {
 	RootCtx         context.Context
@@ -63,6 +66,7 @@ type ServiceDependencies struct {
 	GetRuntime      RuntimeProvider
 	AcquireRuntime  RuntimeLeaseProvider
 	CheckAgentReady AgentReadyChecker
+	GetApp          AppProvider
 }
 
 // ImageInput 表示对话输入中的单张 Base64 图片。
@@ -286,6 +290,13 @@ func NewSessionService(deps ServiceDependencies) *SessionService {
 		deps.RootCtx = context.Background()
 	}
 	deps.Config.ApplyDefaults()
+	if deps.GetApp == nil {
+		declared := BuildDeclaredAppIndex(deps.Config.Apps)
+		deps.GetApp = func(appID string) (storage.App, bool) {
+			app, ok := declared[appID]
+			return app, ok
+		}
+	}
 	loc, err := time.LoadLocation(deps.Config.Server.Timezone)
 	if err != nil {
 		loc = time.UTC
@@ -320,6 +331,35 @@ func (s *SessionService) newID(prefix string) string {
 		return prefix + "_" + hex.EncodeToString(raw[:])
 	}
 	return fmt.Sprintf("%s_%016x", prefix, s.idSeq.Add(1))
+}
+
+// BuildDeclaredAppIndex 将配置中的 apps 列表索引为内存 App 映射（供单测或无 Registry 注入时兜底）。
+func BuildDeclaredAppIndex(apps []config.DeclaredAppConfig) map[string]storage.App {
+	out := make(map[string]storage.App, len(apps))
+	for _, a := range apps {
+		maxConc := a.MaxConcurrentRuns
+		if maxConc == 0 {
+			maxConc = storage.DefaultAppMaxConcurrentRuns
+		}
+		maxUserConc := a.MaxUserConcurrentRuns
+		if maxUserConc == 0 {
+			maxUserConc = storage.DefaultAppMaxUserConcurrentRuns
+		}
+		out[a.AppID] = storage.App{
+			AppID: a.AppID,
+			Name:  a.Name,
+			AppPolicy: storage.AppPolicy{
+				AllowedModels:         a.AllowedModels,
+				AllowedNacosGroups:    a.AllowedNacosGroups,
+				MaxQPS:                a.MaxQPS,
+				MaxConcurrentRuns:     maxConc,
+				MaxUserConcurrentRuns: maxUserConc,
+				DailyTokenLimit:       a.DailyTokenLimit,
+			},
+			Status: storage.AppStatusActive,
+		}
+	}
+	return out
 }
 
 func mapStorageError(err error) error {

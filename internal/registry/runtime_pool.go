@@ -2,7 +2,6 @@ package registry
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -50,7 +49,6 @@ type skillRef struct {
 type runtimeEntry struct {
 	rt             *runtime.Runtime
 	gen            uint64
-	configID       int64
 	configSource   string
 	mcpOptional    map[string]bool
 	profileMCPs    map[string][]string
@@ -65,10 +63,9 @@ type runtimeEntry struct {
 	drainedCh chan struct{}
 }
 
-func newRuntimeEntry(rt *runtime.Runtime, configID int64, configSource string) *runtimeEntry {
+func newRuntimeEntry(rt *runtime.Runtime, configSource string) *runtimeEntry {
 	return &runtimeEntry{
 		rt:           rt,
-		configID:     configID,
 		configSource: configSource,
 		mcpOptional:  make(map[string]bool),
 		profileMCPs:  make(map[string][]string),
@@ -130,9 +127,11 @@ type appSlot struct {
 
 	// stateMu 仅保护内存指针、epoch 与状态字段读写，持锁期间不做任何网络或磁盘 I/O。
 	stateMu        sync.RWMutex
+	app            storage.App
+	cfg            storage.AppConfig
+	hasCfg         bool
 	epoch          uint64
 	active         *runtimeEntry
-	activeConfigID int64
 	syncErrors     [watchKindCount]string
 	watched        []listenKey
 	lastSkillCheck time.Time
@@ -147,13 +146,6 @@ func (s *appSlot) currentEpoch() uint64 {
 	ep := s.epoch
 	s.stateMu.RUnlock()
 	return ep
-}
-
-func (s *appSlot) setReloadFailure(configID int64, msg string) {
-	s.stateMu.Lock()
-	s.activeConfigID = configID
-	s.syncErrors[watchKindMain] = msg
-	s.stateMu.Unlock()
 }
 
 func (s *appSlot) setSyncError(kind watchKind, msg string) {
@@ -203,27 +195,21 @@ func (r *AppRegistry) acquireEntry(appID string) (*runtimeEntry, func(), error) 
 }
 
 type builtRuntime struct {
-	entry         *runtimeEntry
-	resolvedYAML  string
-	skillManifest string
-	watchKeys     []watchedConfig
-	agents        []string
-	tools         []string
+	entry     *runtimeEntry
+	watchKeys []watchedConfig
+	agents    []string
+	tools     []string
 }
 
 type commitOptions struct {
-	persistSnapshot     bool
-	syncListeners       bool
-	expectedEpoch       *uint64
-	checkActiveConfigID bool
-	setActiveConfig     bool
-	verifyAppActive     bool
+	syncListeners bool
+	expectedEpoch *uint64
 }
 
 // commitBuiltRuntimeLocked 在调用方持有 slot.opMu 的前提下统一执行：
-// 关闭检查 -> 最新业务态/代际校验 -> 写库 SetActiveConfig -> 落快照 -> 原子替换指针 -> 同步监听 -> 排空旧实例。
+// 关闭检查 -> 代际校验 -> 原子替换指针 -> 同步监听 -> 排空旧实例。
 func (r *AppRegistry) commitBuiltRuntimeLocked(
-	ctx context.Context,
+	_ context.Context,
 	slot *appSlot,
 	appID string,
 	built *builtRuntime,
@@ -238,43 +224,6 @@ func (r *AppRegistry) commitBuiltRuntimeLocked(
 		return false, nil
 	}
 
-	if r.deps.Store != nil && (opts.verifyAppActive || opts.checkActiveConfigID) {
-		curApp, err := r.deps.Store.GetApp(ctx, appID)
-		if err != nil {
-			r.discardBuiltRuntime(built)
-			return false, mapStorageError(err)
-		}
-		if curApp.Status != storage.AppStatusActive {
-			r.discardBuiltRuntime(built)
-			return false, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
-		}
-		if opts.checkActiveConfigID && (curApp.ActiveConfigID == nil || *curApp.ActiveConfigID != built.entry.configID) {
-			r.discardBuiltRuntime(built)
-			return false, nil
-		}
-	}
-
-	if opts.setActiveConfig && r.deps.Store != nil {
-		if err := r.deps.Store.SetActiveConfig(ctx, appID, built.entry.configID); err != nil {
-			r.discardBuiltRuntime(built)
-			return false, mapStorageError(err)
-		}
-	}
-
-	if opts.persistSnapshot && r.deps.Store != nil {
-		snap := storage.AppSnapshot{
-			AppID:         appID,
-			ConfigID:      built.entry.configID,
-			ResolvedYAML:  built.resolvedYAML,
-			SkillManifest: built.skillManifest,
-			UpdatedAt:     r.now().UTC(),
-		}
-		if err := r.deps.Store.UpsertSnapshot(ctx, snap); err != nil {
-			slog.WarnContext(ctx, "registry: upsert app snapshot failed",
-				"app_id", appID, "config_id", built.entry.configID, "error", err)
-		}
-	}
-
 	r.skillCache.setSnapshotProtected(appID, built.entry.skillCacheDirs)
 
 	slot.stateMu.Lock()
@@ -282,7 +231,6 @@ func (r *AppRegistry) commitBuiltRuntimeLocked(
 	built.entry.gen = slot.epoch
 	oldEntry := slot.active
 	slot.active = built.entry
-	slot.activeConfigID = built.entry.configID
 	slot.syncErrors = [watchKindCount]string{}
 	slot.lastSkillCheck = r.now().UTC()
 	slot.stateMu.Unlock()
@@ -294,17 +242,6 @@ func (r *AppRegistry) commitBuiltRuntimeLocked(
 		r.retireEntry(oldEntry)
 	}
 	return true, nil
-}
-
-func (r *AppRegistry) detachActiveRuntimeLocked(slot *appSlot) {
-	slot.stateMu.Lock()
-	slot.epoch++
-	oldEntry := slot.active
-	slot.active = nil
-	slot.stateMu.Unlock()
-	if oldEntry != nil {
-		r.retireEntry(oldEntry)
-	}
 }
 
 func (r *AppRegistry) discardBuiltRuntime(built *builtRuntime) {
@@ -424,27 +361,19 @@ func (r *AppRegistry) triggerAsyncReload(appID string, kind watchKind) {
 	})
 }
 
-// reloadActiveConfig 执行锁外预编译与探针、锁内校验 epoch/状态并原子热切换，失败保留旧 Runtime。
+// reloadActiveConfig 执行锁外预编译与探针、锁内校验 epoch 并原子热切换，失败保留旧 Runtime。
 func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind watchKind, forceSkillRefresh bool) {
-	if r.deps.Store == nil {
+	slot := r.getSlot(appID)
+	if slot == nil {
 		return
 	}
-	slot := r.getOrCreateSlot(appID)
+	slot.stateMu.RLock()
+	app, cfgRecord, hasCfg := slot.app, slot.cfg, slot.hasCfg
+	slot.stateMu.RUnlock()
+	if !hasCfg || app.Status != storage.AppStatusActive {
+		return
+	}
 	startEpoch := slot.currentEpoch()
-
-	app, err := r.deps.Store.GetApp(ctx, appID)
-	if err != nil {
-		slot.setSyncError(kind, err.Error())
-		return
-	}
-	if app.Status != storage.AppStatusActive || app.ActiveConfigID == nil {
-		return
-	}
-	cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, *app.ActiveConfigID)
-	if err != nil {
-		slot.setSyncError(kind, err.Error())
-		return
-	}
 
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
 		probeRequiredMCPs: true,
@@ -461,11 +390,8 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 	slot.opMu.Lock()
 	defer slot.opMu.Unlock()
 	_, _ = r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
-		persistSnapshot:     true,
-		syncListeners:       true,
-		expectedEpoch:       &startEpoch,
-		checkActiveConfigID: true,
-		verifyAppActive:     true,
+		syncListeners: true,
+		expectedEpoch: &startEpoch,
 	})
 }
 
@@ -643,23 +569,4 @@ func (h *listenHub) closeAll() {
 		h.cancelEntryLocked(k, e)
 		e.mu.Unlock()
 	}
-}
-
-func encodeSkillManifest(refs []skillRef) string {
-	if len(refs) == 0 {
-		return "[]"
-	}
-	raw, err := json.Marshal(refs)
-	if err != nil {
-		return "[]"
-	}
-	return string(raw)
-}
-
-func decodeSkillManifest(raw string) ([]skillRef, error) {
-	if raw == "" {
-		return nil, nil
-	}
-	var refs []skillRef
-	return refs, json.Unmarshal([]byte(raw), &refs)
 }

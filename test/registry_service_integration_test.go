@@ -174,9 +174,47 @@ func TestRegistryServiceHotReloadAndLeaseDrainIntegration(t *testing.T) {
 	}
 	cfg.Nacos.Namespace = "prod"
 	cfg.Nacos.CacheDir = filepath.Join(t.TempDir(), "nacos-cache")
+	cfg.Apps = []config.DeclaredAppConfig{{
+		AppID:              "mall",
+		Name:               "电商客服",
+		Token:              "tok-mall",
+		AllowedModels:      []string{"deepseek/deepseek-chat"},
+		AllowedNacosGroups: []string{"mall-cn"},
+		MCPConfigs: map[string]config.DeclaredMCPConfig{
+			"order_api": {BearerToken: "mcp-secret-99", Headers: map[string]string{"X-Caller-App": "magent"}},
+		},
+		Config: config.DeclaredAppSourceConfig{Mode: "nacos", Group: "mall-cn", DataID: "runtime.yaml"},
+	}}
 
 	platStore := newIntegPlatformStore()
 	nacosCfg := newIntegConfigClient()
+	nacosCfg.Set("prod", "mall-cn", "prompt.md", "SYSTEM_PROMPT_V1")
+	nacosCfg.Set("prod", "mall-cn", "runtime.yaml", fmt.Sprintf(`mcpServers:
+  order_api:
+    transport: http
+    url: %s
+    optional: false
+    forwardHeaders: ["X-User-Id", "X-Trace-Id"]
+    tools:
+      - name: query
+        description: 查询订单
+        inputSchema:
+          type: object
+          properties:
+            order_id:
+              type: string
+          required: [order_id]
+profiles:
+  cs:
+    provider: deepseek
+    model: deepseek-chat
+    tools: ["order_api__*"]
+    systemPromptSource:
+      from: nacos
+      namespace: prod
+      group: mall-cn
+      dataId: prompt.md
+`, mcpHTTP.URL))
 	sessFactory := memory.NewFactory()
 	platStore.factory = sessFactory
 
@@ -220,59 +258,6 @@ func TestRegistryServiceHotReloadAndLeaseDrainIntegration(t *testing.T) {
 
 	if err := reg.Start(ctx); err != nil {
 		t.Fatalf("reg.Start: %v", err)
-	}
-
-	if _, err := reg.CreateApp(ctx, registry.CreateAppInput{
-		AppID: "mall",
-		Name:  "电商客服",
-		MCPConfigs: map[string]storage.MCPCredential{
-			"order_api": {BearerToken: "mcp-secret-99", Headers: map[string]string{"X-Caller-App": "magent"}},
-		},
-		AppPolicy: storage.AppPolicy{
-			AllowedModels:      []string{"deepseek/deepseek-chat"},
-			AllowedNacosGroups: []string{"mall-cn"},
-		},
-	}); err != nil {
-		t.Fatalf("CreateApp: %v", err)
-	}
-
-	nacosCfg.Set("prod", "mall-cn", "prompt.md", "SYSTEM_PROMPT_V1")
-	nacosCfg.Set("prod", "mall-cn", "runtime.yaml", fmt.Sprintf(`mcpServers:
-  order_api:
-    transport: http
-    url: %s
-    optional: false
-    forwardHeaders: ["X-User-Id", "X-Trace-Id"]
-    tools:
-      - name: query
-        description: 查询订单
-        inputSchema:
-          type: object
-          properties:
-            order_id:
-              type: string
-          required: [order_id]
-profiles:
-  cs:
-    provider: deepseek
-    model: deepseek-chat
-    tools: ["order_api__*"]
-    systemPromptSource:
-      from: nacos
-      namespace: prod
-      group: mall-cn
-      dataId: prompt.md
-`, mcpHTTP.URL))
-
-	if _, err := reg.CreateConfig(ctx, "mall", registry.CreateConfigInput{
-		Name:           "nacos-v1",
-		ConfigMode:     storage.ConfigModeNacos,
-		NacosNamespace: "prod",
-		NacosGroup:     "mall-cn",
-		NacosDataID:    "runtime.yaml",
-		Activate:       true,
-	}); err != nil {
-		t.Fatalf("CreateConfig: %v", err)
 	}
 
 	oldRT, err := reg.GetRuntime("mall")
@@ -351,7 +336,7 @@ profiles:
 		t.Fatalf("expected V1 -> V2 prompt progression, got %v", promptsCopy)
 	}
 
-	// 6. 冷启动 MCP 离线降级经胶水翻译返回 service.ErrMCPUnavailable。
+	// 6. 必填 MCP 离线时 Start 启动期探针失败并 fail-fast。
 	mcpFail.Store(true)
 	coldReg := registry.NewAppRegistry(registry.RegistryDependencies{
 		Config:        cfg,
@@ -360,27 +345,8 @@ profiles:
 		ConfigClient:  nacosCfg,
 	})
 	defer coldReg.CloseAll(ctx)
-	if err := coldReg.Start(ctx); err != nil {
-		t.Fatalf("coldReg.Start: %v", err)
-	}
-	coldSvc := service.NewSessionService(service.ServiceDependencies{
-		RootCtx:      ctx,
-		Config:       cfg,
-		Store:        platStore,
-		SessionStore: integSessionStoreProvider{factory: sessFactory},
-		AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
-			return coldReg.AcquireRuntime(appID)
-		},
-		CheckAgentReady: func(c context.Context, appID, agentID string) error {
-			err := coldReg.CheckAgentReady(c, appID, agentID)
-			if errors.Is(err, registry.ErrMCPUnavailable) {
-				return service.ErrMCPUnavailable
-			}
-			return err
-		},
-	})
-	if _, err := coldSvc.StartSessionRun(reqCtx, "mall", "user-42", stream1.SessionID, service.UserInput{Text: "mcp down"}); !errors.Is(err, service.ErrMCPUnavailable) {
-		t.Fatalf("expected service.ErrMCPUnavailable during degraded cold start, got %v", err)
+	if err := coldReg.Start(ctx); !errors.Is(err, registry.ErrConfigValidation) {
+		t.Fatalf("coldReg.Start with offline required MCP = %v, want ErrConfigValidation", err)
 	}
 }
 
@@ -444,118 +410,19 @@ func (c *integConfigClient) CancelListenConfig(_ context.Context, ns, g, d strin
 }
 
 type integPlatformStore struct {
-	mu        sync.Mutex
-	apps      map[string]storage.App
-	configs   map[string]map[int64]storage.AppConfig
-	snapshots map[string]storage.AppSnapshot
-	sessions  map[string]storage.SessionRecord
-	nextID    int64
-	factory   store.Factory
+	mu       sync.Mutex
+	sessions map[string]storage.SessionRecord
+	factory  store.Factory
 }
 
 func newIntegPlatformStore() *integPlatformStore {
 	return &integPlatformStore{
-		apps:      make(map[string]storage.App),
-		configs:   make(map[string]map[int64]storage.AppConfig),
-		snapshots: make(map[string]storage.AppSnapshot),
-		sessions:  make(map[string]storage.SessionRecord),
+		sessions: make(map[string]storage.SessionRecord),
 	}
 }
 
 func (s *integPlatformStore) Ping(context.Context) error { return nil }
 func (s *integPlatformStore) Close() error               { return nil }
-func (s *integPlatformStore) CreateApp(_ context.Context, app storage.App) (storage.AppView, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.apps[app.AppID] = app
-	return storage.BuildAppView(app), nil
-}
-func (s *integPlatformStore) GetApp(_ context.Context, appID string) (storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app, ok := s.apps[appID]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-func (s *integPlatformStore) GetAppByTokenHash(_ context.Context, h string) (storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, a := range s.apps {
-		if a.TokenHash == h {
-			return a, nil
-		}
-	}
-	return storage.App{}, storage.ErrNotFound
-}
-func (s *integPlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []storage.App
-	for _, a := range s.apps {
-		if a.Status == storage.AppStatusActive {
-			out = append(out, a)
-		}
-	}
-	return out, nil
-}
-func (s *integPlatformStore) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
-	return nil, 0, nil
-}
-func (s *integPlatformStore) PatchApp(context.Context, string, storage.AppPatch) (storage.AppView, error) {
-	return storage.AppView{}, nil
-}
-func (s *integPlatformStore) RotateAppToken(context.Context, string, string, time.Time) error {
-	return nil
-}
-func (s *integPlatformStore) CreateConfig(_ context.Context, cfg storage.AppConfig) (storage.AppConfigSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextID++
-	cfg.ID = s.nextID
-	if s.configs[cfg.AppID] == nil {
-		s.configs[cfg.AppID] = make(map[int64]storage.AppConfig)
-	}
-	s.configs[cfg.AppID][cfg.ID] = cfg
-	return storage.AppConfigSummary{ID: cfg.ID, Name: cfg.Name, ConfigMode: cfg.ConfigMode}, nil
-}
-func (s *integPlatformStore) GetConfig(_ context.Context, appID string, id int64) (storage.AppConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cfg, ok := s.configs[appID][id]
-	if !ok {
-		return storage.AppConfig{}, storage.ErrNotFound
-	}
-	return cfg, nil
-}
-func (s *integPlatformStore) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, int, error) {
-	return nil, 0, nil
-}
-func (s *integPlatformStore) SetActiveConfig(_ context.Context, appID string, id int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	app := s.apps[appID]
-	v := id
-	app.ActiveConfigID = &v
-	s.apps[appID] = app
-	return nil
-}
-func (s *integPlatformStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	snap, ok := s.snapshots[appID]
-	if !ok {
-		return storage.AppSnapshot{}, storage.ErrNotFound
-	}
-	return snap, nil
-}
-func (s *integPlatformStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snapshots[snap.AppID] = snap
-	return nil
-}
 func (s *integPlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }

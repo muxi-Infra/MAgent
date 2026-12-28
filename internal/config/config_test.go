@@ -690,3 +690,66 @@ func TestSandboxLocalRootDirValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclaredAppsConfigEnvAndValidation(t *testing.T) {
+	t.Setenv("TEST_APP_TOK", "tok-mall-123")
+	t.Setenv("TEST_MCP_TOK", "mcp-secret")
+	loaded, err := Load(configFile(t, `apps:
+  - appId: mall
+    name: 电商客服
+    token: "${TEST_APP_TOK}"
+    allowedModels: ["mu-xi/deepseek-chat"]
+    mcpConfigs:
+      order_api:
+        bearerToken: "${TEST_MCP_TOK}"
+        headers:
+          X-App: mall
+    config:
+      mode: file
+      file: configs/apps/mall.yaml
+`))
+	if err != nil {
+		t.Fatalf("Load declared apps config failed: %v", err)
+	}
+	if len(loaded.Apps) != 1 || loaded.Apps[0].Token != "tok-mall-123" ||
+		loaded.Apps[0].MCPConfigs["order_api"].BearerToken != "mcp-secret" {
+		t.Fatalf("unexpected declared apps: %+v", loaded.Apps)
+	}
+
+	// 校验非法模式、缺少必填字段、模式与参数冲突、重复 appId / token 以及非法配额
+	for _, bad := range []string{
+		`apps: [{appId: a, name: A, token: "", config: {mode: file, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: invalid}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: file, group: g, dataId: d}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: nacos, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: file, file: a.yaml}}, {appId: a, name: B, token: t2, config: {mode: file, file: b.yaml}}]`,
+		`apps: [{appId: a, name: A, token: same-tok, config: {mode: file, file: a.yaml}}, {appId: b, name: B, token: same-tok, config: {mode: file, file: b.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, maxQps: -1, config: {mode: file, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, maxConcurrentRuns: 2, config: {mode: file, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, allowedModels: [""], config: {mode: file, file: a.yaml}}]`,
+	} {
+		if _, err := Load(configFile(t, bad)); err == nil {
+			t.Errorf("expected rejection of %s", bad)
+		} else if strings.Contains(err.Error(), "same-tok") {
+			t.Errorf("token error must not echo plaintext token, got: %v", err)
+		}
+	}
+
+	// ValidateForServe: mode=nacos 时必须配置 nacos.serverAddr
+	cfg := Default()
+	cfg.Server.AdminToken = "adm"
+	cfg.Server.MasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+	cfg.DefaultProvider = "gw"
+	cfg.DefaultModel = "m"
+	cfg.Providers = map[string]ProviderConfig{
+		"gw": {API: "openai-completions", BaseURL: "https://gw.test/v1", APIKey: "k", DefaultContextWindow: 100, DefaultMaxTokens: 10},
+	}
+	cfg.Apps = []DeclaredAppConfig{{
+		AppID: "mall", Name: "Mall", Token: "tok",
+		Config: DeclaredAppSourceConfig{Mode: "nacos", Group: "g", DataID: "d"},
+	}}
+	if err := cfg.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "nacos.serverAddr") {
+		t.Fatalf("expected nacos.serverAddr error in ValidateForServe, got: %v", err)
+	}
+}

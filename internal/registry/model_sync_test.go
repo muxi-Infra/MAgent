@@ -153,22 +153,19 @@ func TestPlatformCredentialFallbackAndModelSync(t *testing.T) {
 		t.Fatal("SyncedAt must be set")
 	}
 
-	// 业务线不传 provider_configs 也能开通并激活使用平台托管网关模型。
-	if _, err := rig.reg.CreateApp(ctx, CreateAppInput{
-		AppID: "no-creds-app",
-		Name:  "无凭据业务",
-	}); err != nil {
-		t.Fatalf("CreateApp without provider_configs: %v", err)
+	// 业务线通过 Config.Apps 声明后 Start 自动编译并激活。
+	yamlFile := writeDeclaredAppFile(t, "profiles:\n  helper:\n    provider: mu-xi\n    model: ark-code-latest\n    systemPrompt: hi\n")
+	app := storage.App{AppID: "no-creds-app"}
+	cfgRec := storage.AppConfig{
+		ID: 1, AppID: "no-creds-app", Name: "v1", ConfigMode: storage.ConfigModeInline,
+		ConfigYAML: ptrString("profiles:\n  helper:\n    provider: mu-xi\n    model: ark-code-latest\n    systemPrompt: hi\n"),
 	}
-	cfgRes, err := rig.reg.CreateConfig(ctx, "no-creds-app", CreateConfigInput{
-		Name:       "v1",
-		ConfigMode: storage.ConfigModeInline,
-		ConfigYAML: "profiles:\n  helper:\n    provider: mu-xi\n    model: ark-code-latest\n    systemPrompt: hi\n",
-		Activate:   true,
-	})
-	if err != nil || !cfgRes.Activated {
-		t.Fatalf("CreateConfig with platform credentials: (%+v, %v)", cfgRes, err)
+	built, err := rig.reg.buildRuntimeForConfig(ctx, app, cfgRec, buildOptions{probeRequiredMCPs: true, allowSkillFetch: true, configSource: configSourceLive})
+	if err != nil {
+		t.Fatalf("buildRuntimeForConfig with platform credentials: %v", err)
 	}
+	rig.reg.discardBuiltRuntime(built)
+	_ = yamlFile
 
 	catalog, err := rig.reg.effectiveCatalog()
 	if err != nil {
@@ -223,12 +220,6 @@ func TestPlatformBaseURLAppOverride(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	// 业务侧不再存在 base_url 覆盖来源：模型端点始终来自平台托管网关配置。
-	if _, err := rig.reg.CreateApp(ctx, CreateAppInput{
-		AppID: "override-app",
-		Name:  "覆盖地址",
-	}); err != nil {
-		t.Fatalf("CreateApp: %v", err)
-	}
 	catalog, err := rig.reg.effectiveCatalog()
 	if err != nil {
 		t.Fatalf("effectiveCatalog: %v", err)
@@ -247,39 +238,16 @@ func TestPlatformBaseURLAppOverride(t *testing.T) {
 // 业务配置引用未托管 provider 时编译期直接拒绝，且错误消息明确指向平台 providers 缺配。
 func TestUnmanagedProviderRejectedAtCompileTime(t *testing.T) {
 	ctx := context.Background()
-	rig := newTestRig(t)
-	if err := rig.reg.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if _, err := rig.reg.CreateApp(ctx, CreateAppInput{AppID: "direct-app", Name: "直连业务"}); err != nil {
-		t.Fatalf("CreateApp: %v", err)
-	}
-
-	_, err := rig.reg.CreateConfig(ctx, "direct-app", CreateConfigInput{
-		Name:       "v1",
-		ConfigMode: storage.ConfigModeInline,
-		ConfigYAML: "profiles:\n  helper:\n    provider: shadow-gw\n    model: any-model\n",
-		Activate:   false,
+	badFile := writeDeclaredAppFile(t, "profiles:\n  helper:\n    provider: shadow-gw\n    model: any-model\n")
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID: "direct-app", Name: "直连业务", Token: "tok",
+			Config: config.DeclaredAppSourceConfig{Mode: "file", File: badFile},
+		}}
 	})
+	err := rig.reg.Start(ctx)
 	if !errors.Is(err, ErrConfigValidation) || !strings.Contains(err.Error(), "not managed by platform providers") {
-		t.Fatalf("unmanaged provider CreateConfig = %v, want ErrConfigValidation with managed-provider message", err)
-	}
-
-	// 干跑预检同样要报出该错误（Valid=false 且 errors 含托管校验说明）。
-	valRes, valErr := rig.reg.ValidateConfig(ctx, "direct-app", ValidateConfigInput{
-		ConfigYAML: "profiles:\n  helper:\n    provider: shadow-gw\n    model: any-model\n",
-	})
-	if valErr != nil || valRes.Valid {
-		t.Fatalf("ValidateConfig = (%+v, %v), want valid=false", valRes, valErr)
-	}
-	found := false
-	for _, e := range valRes.Errors {
-		if strings.Contains(e, "not managed by platform providers") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("dry-run errors should mention unmanaged provider, got %v", valRes.Errors)
+		t.Fatalf("unmanaged provider Start = %v, want ErrConfigValidation with managed-provider message", err)
 	}
 }
 
@@ -299,27 +267,21 @@ func TestModelSyncFailureKeepsExistingCatalogAndColdStartFallback(t *testing.T) 
     contextWindow: 10000
     maxTokens: 2000
 `)
+	appFile := writeDeclaredAppFile(t, "profiles:\n  helper:\n    provider: mu-xi\n    model: static-model\n")
 	rig := newTestRig(t, func(d *RegistryDependencies) {
 		d.Config.ModelsFile = modelsPath
 		d.Config.Providers = map[string]config.ProviderConfig{
 			"mu-xi": platformProvider(srv.URL+"/v1", true),
 		}
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID: "fb-app", Name: "降级业务", Token: "tok",
+			Config: config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
+		}}
 	})
 
 	// 冷启动拉取失败不阻塞启动，自动降级沿用 models.yaml 静态模型。
 	if err := rig.reg.Start(ctx); err != nil {
 		t.Fatalf("Start should not be blocked by gateway failure: %v", err)
-	}
-	if _, err := rig.reg.CreateApp(ctx, CreateAppInput{AppID: "fb-app", Name: "降级业务"}); err != nil {
-		t.Fatalf("CreateApp: %v", err)
-	}
-	if _, err := rig.reg.CreateConfig(ctx, "fb-app", CreateConfigInput{
-		Name:       "v1",
-		ConfigMode: storage.ConfigModeInline,
-		ConfigYAML: "profiles:\n  helper:\n    provider: mu-xi\n    model: static-model\n",
-		Activate:   true,
-	}); err != nil {
-		t.Fatalf("CreateConfig with models.yaml fallback: %v", err)
 	}
 
 	// 网关恢复后手动同步成功，刷新内存目录并替换受影响 Runtime。
@@ -497,80 +459,6 @@ func TestModelCatalogCachePersistsAcrossRestart(t *testing.T) {
 	}
 	if _, ok := catalog.Find("mu-xi", "static-model"); ok {
 		t.Fatal("cached synced catalog should take precedence over models.yaml fallback")
-	}
-}
-
-func TestModelSyncRefreshesSnapshotDegradedRuntime(t *testing.T) {
-	ctx := context.Background()
-	gw := &fakeGateway{models: []string{"static-model"}}
-	srv := httptest.NewServer(http.HandlerFunc(gw.handler))
-	t.Cleanup(srv.Close)
-
-	modelsPath := writeModelsFile(t, `models:
-  - provider: mu-xi
-    id: static-model
-    api: openai-completions
-    baseUrl: https://dictionary.invalid/v1
-    contextWindow: 10000
-    maxTokens: 2000
-`)
-	rig := newTestRig(t, func(d *RegistryDependencies) {
-		d.Config.ModelsFile = modelsPath
-		d.Config.Providers = map[string]config.ProviderConfig{
-			"mu-xi": platformProvider(srv.URL+"/v1", true),
-		}
-	})
-	now := rig.now
-	if _, err := rig.store.CreateApp(ctx, storage.App{
-		AppID: "degraded-app", Name: "降级业务", TokenHash: "hash",
-		AppPolicy: storage.AppPolicy{AllowedNacosGroups: []string{"degraded"}},
-		Status:    storage.AppStatusActive, CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("CreateApp: %v", err)
-	}
-	nacosCfg, err := rig.store.CreateConfig(ctx, storage.AppConfig{
-		AppID: "degraded-app", Name: "nacos-cfg", ConfigMode: storage.ConfigModeNacos,
-		NacosGroup: ptrString("degraded"), NacosDataID: ptrString("runtime.yaml"), CreatedAt: now,
-	})
-	if err != nil {
-		t.Fatalf("CreateConfig: %v", err)
-	}
-	if err := rig.store.SetActiveConfig(ctx, "degraded-app", nacosCfg.ID); err != nil {
-		t.Fatalf("SetActiveConfig: %v", err)
-	}
-	resolvedYAML := "profiles:\n  helper:\n    provider: mu-xi\n    model: static-model\n"
-	if err := rig.store.UpsertSnapshot(ctx, storage.AppSnapshot{
-		AppID: "degraded-app", ConfigID: nacosCfg.ID, ResolvedYAML: resolvedYAML, SkillManifest: "[]", UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("UpsertSnapshot: %v", err)
-	}
-
-	if err := rig.reg.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	status, err := rig.reg.RuntimeStatus(ctx, "degraded-app")
-	if err != nil || status.ConfigSource != configSourceSnapshot {
-		t.Fatalf("expected snapshot-degraded runtime, status=%+v err=%v", status, err)
-	}
-	oldRT, err := rig.reg.GetRuntime("degraded-app")
-	if err != nil {
-		t.Fatalf("GetRuntime before sync: %v", err)
-	}
-
-	gw.setModels("static-model", "new-model")
-	if _, err := rig.reg.SyncModels(ctx); err != nil {
-		t.Fatalf("SyncModels: %v", err)
-	}
-	newRT, err := rig.reg.GetRuntime("degraded-app")
-	if err != nil {
-		t.Fatalf("GetRuntime after sync: %v", err)
-	}
-	if newRT == oldRT {
-		t.Fatal("snapshot-degraded runtime must be refreshed after model sync")
-	}
-	status, err = rig.reg.RuntimeStatus(ctx, "degraded-app")
-	if err != nil || status.ConfigSource != configSourceSnapshot {
-		t.Fatalf("refreshed runtime should keep snapshot source, status=%+v err=%v", status, err)
 	}
 }
 

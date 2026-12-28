@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,7 +16,6 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/muxi-Infra/MAgent/internal/auth"
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
@@ -26,22 +24,12 @@ import (
 )
 
 type fakePlatformStore struct {
-	mu           sync.Mutex
-	apps         map[string]storage.App
-	configs      map[string]map[int64]storage.AppConfig
-	snapshots    map[string]storage.AppSnapshot
-	nextConfigID int64
-	pingErr      error
-	listAppsErr  error
-	patchErr     error
+	mu      sync.Mutex
+	pingErr error
 }
 
 func newFakePlatformStore() *fakePlatformStore {
-	return &fakePlatformStore{
-		apps:      make(map[string]storage.App),
-		configs:   make(map[string]map[int64]storage.AppConfig),
-		snapshots: make(map[string]storage.AppSnapshot),
-	}
+	return &fakePlatformStore{}
 }
 
 func (f *fakePlatformStore) Ping(context.Context) error {
@@ -50,219 +38,6 @@ func (f *fakePlatformStore) Ping(context.Context) error {
 	return f.pingErr
 }
 func (f *fakePlatformStore) Close() error { return nil }
-
-func (f *fakePlatformStore) CreateApp(_ context.Context, app storage.App) (storage.AppView, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, exists := f.apps[app.AppID]; exists {
-		return storage.AppView{}, storage.ErrAlreadyExists
-	}
-	f.apps[app.AppID] = app
-	return storage.BuildAppView(app), nil
-}
-
-func (f *fakePlatformStore) GetApp(_ context.Context, appID string) (storage.App, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	app, ok := f.apps[appID]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-
-func (f *fakePlatformStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, app := range f.apps {
-		if app.TokenHash == tokenHash {
-			return app, nil
-		}
-	}
-	return storage.App{}, storage.ErrNotFound
-}
-
-func (f *fakePlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.listAppsErr != nil {
-		return nil, f.listAppsErr
-	}
-	var out []storage.App
-	for _, app := range f.apps {
-		if app.Status == storage.AppStatusActive {
-			out = append(out, app)
-		}
-	}
-	slices.SortFunc(out, func(a, b storage.App) int {
-		return strings.Compare(a.AppID, b.AppID)
-	})
-	return out, nil
-}
-
-func (f *fakePlatformStore) ListApps(_ context.Context, filter storage.AppFilter) ([]storage.AppView, int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var all []storage.AppView
-	for _, app := range f.apps {
-		if filter.Status != nil && app.Status != *filter.Status {
-			continue
-		}
-		all = append(all, storage.BuildAppView(app))
-	}
-	slices.SortFunc(all, func(a, b storage.AppView) int {
-		return strings.Compare(a.AppID, b.AppID)
-	})
-	total := len(all)
-	start := (filter.Page - 1) * filter.PageSize
-	if start >= total {
-		return []storage.AppView{}, total, nil
-	}
-	end := min(start+filter.PageSize, total)
-	return all[start:end], total, nil
-}
-
-func (f *fakePlatformStore) PatchApp(_ context.Context, appID string, patch storage.AppPatch) (storage.AppView, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.patchErr != nil {
-		return storage.AppView{}, f.patchErr
-	}
-	app, ok := f.apps[appID]
-	if !ok {
-		return storage.AppView{}, storage.ErrNotFound
-	}
-	if patch.AllowedModels != nil {
-		app.AllowedModels = slices.Clone(*patch.AllowedModels)
-	}
-	if patch.MCPConfigs != nil {
-		app.MCPConfigs = cloneMCPCreds(*patch.MCPConfigs)
-	}
-	if patch.AllowedNacosGroups != nil {
-		app.AllowedNacosGroups = slices.Clone(*patch.AllowedNacosGroups)
-	}
-	if patch.MaxQPS != nil {
-		app.MaxQPS = *patch.MaxQPS
-	}
-	if patch.MaxConcurrentRuns != nil {
-		app.MaxConcurrentRuns = *patch.MaxConcurrentRuns
-	}
-	if patch.MaxUserConcurrentRuns != nil {
-		app.MaxUserConcurrentRuns = *patch.MaxUserConcurrentRuns
-	}
-	if patch.DailyTokenLimit != nil {
-		app.DailyTokenLimit = *patch.DailyTokenLimit
-	}
-	if patch.Status != nil {
-		app.Status = *patch.Status
-	}
-	app.UpdatedAt = patch.UpdatedAt
-	f.apps[appID] = app
-	return storage.BuildAppView(app), nil
-}
-
-func (f *fakePlatformStore) RotateAppToken(_ context.Context, appID, newTokenHash string, rotatedAt time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	app, ok := f.apps[appID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	app.TokenHash = newTokenHash
-	app.UpdatedAt = rotatedAt
-	f.apps[appID] = app
-	return nil
-}
-
-func (f *fakePlatformStore) CreateConfig(_ context.Context, cfg storage.AppConfig) (storage.AppConfigSummary, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.nextConfigID++
-	cfg.ID = f.nextConfigID
-	if f.configs[cfg.AppID] == nil {
-		f.configs[cfg.AppID] = make(map[int64]storage.AppConfig)
-	}
-	f.configs[cfg.AppID][cfg.ID] = cfg
-	return storage.AppConfigSummary{
-		ID:             cfg.ID,
-		Name:           cfg.Name,
-		ConfigMode:     cfg.ConfigMode,
-		NacosNamespace: cfg.NacosNamespace,
-		NacosGroup:     cfg.NacosGroup,
-		NacosDataID:    cfg.NacosDataID,
-		CreatedAt:      cfg.CreatedAt,
-	}, nil
-}
-
-func (f *fakePlatformStore) GetConfig(_ context.Context, appID string, configID int64) (storage.AppConfig, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	cfg, ok := f.configs[appID][configID]
-	if !ok {
-		return storage.AppConfig{}, storage.ErrNotFound
-	}
-	return cfg, nil
-}
-
-func (f *fakePlatformStore) ListConfigs(_ context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var all []storage.AppConfigSummary
-	for _, cfg := range f.configs[appID] {
-		all = append(all, storage.AppConfigSummary{
-			ID:             cfg.ID,
-			Name:           cfg.Name,
-			ConfigMode:     cfg.ConfigMode,
-			NacosNamespace: cfg.NacosNamespace,
-			NacosGroup:     cfg.NacosGroup,
-			NacosDataID:    cfg.NacosDataID,
-			CreatedAt:      cfg.CreatedAt,
-		})
-	}
-	slices.SortFunc(all, func(a, b storage.AppConfigSummary) int {
-		return int(b.ID - a.ID)
-	})
-	total := len(all)
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []storage.AppConfigSummary{}, total, nil
-	}
-	end := min(start+pageSize, total)
-	return all[start:end], total, nil
-}
-
-func (f *fakePlatformStore) SetActiveConfig(_ context.Context, appID string, configID int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	app, ok := f.apps[appID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	if _, exists := f.configs[appID][configID]; !exists {
-		return storage.ErrNotFound
-	}
-	id := configID
-	app.ActiveConfigID = &id
-	f.apps[appID] = app
-	return nil
-}
-
-func (f *fakePlatformStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	snap, ok := f.snapshots[appID]
-	if !ok {
-		return storage.AppSnapshot{}, storage.ErrNotFound
-	}
-	return snap, nil
-}
-
-func (f *fakePlatformStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.snapshots[snap.AppID] = snap
-	return nil
-}
 
 func (f *fakePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
@@ -302,6 +77,15 @@ func (f *fakePlatformStore) AddDailyUsage(context.Context, string, string, int64
 }
 func (f *fakePlatformStore) AppendUsageLog(context.Context, storage.UsageLog) error       { return nil }
 func (f *fakePlatformStore) AppendApprovalLog(context.Context, storage.ApprovalLog) error { return nil }
+
+func writeDeclaredAppFile(t *testing.T, yamlContent string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "app.yaml")
+	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 type fakeConfigClient struct {
 	mu           sync.Mutex
@@ -655,15 +439,6 @@ func (r *testRig) advance(d time.Duration) {
 	r.nowMu.Lock()
 	r.now = r.now.Add(d)
 	r.nowMu.Unlock()
-}
-
-func newTestSSRFValidator(t *testing.T, domains ...string) *auth.EndpointValidator {
-	t.Helper()
-	v, err := auth.NewEndpointValidator(config.SSRFConfig{AllowedDomains: domains})
-	if err != nil {
-		t.Fatalf("NewEndpointValidator: %v", err)
-	}
-	return v
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {

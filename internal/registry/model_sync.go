@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
+	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
 )
 
@@ -319,33 +320,23 @@ func buildSyncedModelDefs(base *config.ModelCatalog, provider string, pc config.
 
 // refreshRuntimesForProviders 重建引用了被同步 provider 的活跃业务 Runtime，失败时保留旧实例。
 func (r *AppRegistry) refreshRuntimesForProviders(ctx context.Context, providers map[string]struct{}) {
-	if r.deps.Store == nil || len(providers) == 0 {
+	if len(providers) == 0 {
 		return
 	}
-	apps, err := r.deps.Store.ListActiveApps(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "registry: list active apps for model refresh failed", "error", err)
-		return
+	r.mu.RLock()
+	slots := make([]*appSlot, 0, len(r.apps))
+	for _, s := range r.apps {
+		slots = append(slots, s)
 	}
-	for _, app := range apps {
-		if app.ActiveConfigID == nil {
-			continue
-		}
-		slot := r.getSlot(app.AppID)
-		if slot == nil {
-			continue
-		}
+	r.mu.RUnlock()
+
+	for _, slot := range slots {
 		slot.stateMu.RLock()
+		app, cfgRecord, hasCfg := slot.app, slot.cfg, slot.hasCfg
 		entry := slot.active
 		startEpoch := slot.epoch
 		slot.stateMu.RUnlock()
-		if entry == nil || entry.rt == nil || !runtimeUsesAnyProvider(entry.rt, providers) {
-			continue
-		}
-		cfgRecord, err := r.deps.Store.GetConfig(ctx, app.AppID, *app.ActiveConfigID)
-		if err != nil {
-			slog.WarnContext(ctx, "registry: load active config for model refresh failed",
-				"app_id", app.AppID, "error", err)
+		if !hasCfg || app.Status != storage.AppStatusActive || entry == nil || entry.rt == nil || !runtimeUsesAnyProvider(entry.rt, providers) {
 			continue
 		}
 		built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
@@ -353,29 +344,15 @@ func (r *AppRegistry) refreshRuntimesForProviders(ctx context.Context, providers
 			viewID:          slot.nextViewID(),
 			configSource:    configSourceLive,
 		})
-		commitOpts := commitOptions{
-			expectedEpoch:       &startEpoch,
-			checkActiveConfigID: true,
-			verifyAppActive:     true,
-		}
-		if err != nil && entry.configSource == configSourceSnapshot {
-			// Nacos 不可用时业务以快照运行，模型同步后仍需基于同一快照刷新模型目录。
-			snap, snapErr := r.deps.Store.GetSnapshot(ctx, app.AppID)
-			if snapErr == nil && snap.ConfigID == entry.configID {
-				built, err = r.buildRuntimeFromSnapshot(ctx, app, snap, slot.nextViewID())
-				commitOpts = commitOptions{
-					expectedEpoch:   &startEpoch,
-					verifyAppActive: true,
-				}
-			}
-		}
 		if err != nil {
 			slog.WarnContext(ctx, "registry: rebuild runtime for model refresh failed, keeping old runtime",
 				"app_id", app.AppID, "error", err)
 			continue
 		}
 		slot.opMu.Lock()
-		_, err = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOpts)
+		_, err = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
+			expectedEpoch: &startEpoch,
+		})
 		slot.opMu.Unlock()
 		if err != nil {
 			slog.WarnContext(ctx, "registry: commit refreshed runtime failed",

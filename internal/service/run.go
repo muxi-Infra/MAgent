@@ -986,9 +986,9 @@ func (s *SessionService) acquireRuntime(appID string) (*runtime.Runtime, func(),
 
 // admitRun 在入口执行业务启用态、allowed_models 白名单、日配额前置核验与四级速率/并发准入。
 func (s *SessionService) admitRun(ctx context.Context, appID, userID string, profile *runtime.AgentProfile) error {
-	app, err := s.deps.Store.GetApp(ctx, appID)
-	if err != nil {
-		return mapStorageError(err)
+	app, ok := s.deps.GetApp(appID)
+	if !ok {
+		return fmt.Errorf("%w: app %q not found", ErrNotFound, appID)
 	}
 	if app.Status == storage.AppStatusDisabled {
 		return fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
@@ -1022,10 +1022,8 @@ func (s *SessionService) admitRun(ctx context.Context, appID, userID string, pro
 }
 
 func (s *SessionService) checkMidRunQuota(ctx context.Context, run *activeRun) error {
-	app, err := s.deps.Store.GetApp(ctx, run.appID)
-	if err != nil {
-		slog.ErrorContext(ctx, "service: check mid-run quota get app failed",
-			"run_id", run.runID, "app_id", run.appID, "error", err)
+	app, ok := s.deps.GetApp(run.appID)
+	if !ok {
 		return nil
 	}
 	if app.DailyTokenLimit <= 0 {

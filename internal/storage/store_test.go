@@ -7,11 +7,8 @@ import (
 	"testing"
 )
 
-func TestPlatformSchemaSQLContainsAllNineTables(t *testing.T) {
+func TestPlatformSchemaSQLContainsAllSixTables(t *testing.T) {
 	wantTables := []string{
-		"platform_apps",
-		"platform_app_configs",
-		"platform_app_snapshots",
 		"platform_sandbox_accounts",
 		"platform_sessions",
 		"platform_runs",
@@ -25,7 +22,7 @@ func TestPlatformSchemaSQLContainsAllNineTables(t *testing.T) {
 		}
 	}
 	// 确认关键新增列已同步。
-	for _, col := range []string{"mcp_configs", "max_concurrent_runs", "usage_type", "cache_read_tokens"} {
+	for _, col := range []string{"usage_type", "cache_read_tokens"} {
 		if !strings.Contains(PlatformSchemaSQL, col) {
 			t.Fatalf("PlatformSchemaSQL 缺少列 %s", col)
 		}

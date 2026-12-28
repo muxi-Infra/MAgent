@@ -84,28 +84,68 @@ type mcpServerSpec struct {
 	Reconnect      *mcp.ReconnectPolicy `yaml:"reconnect,omitempty"`
 }
 
+type compactionPolicySpec struct {
+	Disabled           bool   `yaml:"disabled,omitempty"`
+	ReserveTokens      int    `yaml:"reserveTokens,omitempty"`
+	KeepRecentTokens   int    `yaml:"keepRecentTokens,omitempty"`
+	CustomInstructions string `yaml:"customInstructions,omitempty"`
+}
+
+func (c *compactionPolicySpec) toSession() *session.CompactionPolicy {
+	if c == nil {
+		return nil
+	}
+	return &session.CompactionPolicy{
+		Disabled:           c.Disabled,
+		ReserveTokens:      c.ReserveTokens,
+		KeepRecentTokens:   c.KeepRecentTokens,
+		CustomInstructions: c.CustomInstructions,
+	}
+}
+
+type retryPolicySpec struct {
+	MaxTransportRetries *int `yaml:"maxTransportRetries,omitempty"`
+	MaxRunRetries       *int `yaml:"maxRunRetries,omitempty"`
+}
+
+func (r *retryPolicySpec) toSession() *session.RetryPolicy {
+	if r == nil {
+		return nil
+	}
+	out := &session.RetryPolicy{}
+	if r.MaxTransportRetries != nil {
+		v := *r.MaxTransportRetries
+		out.MaxTransportRetries = &v
+	}
+	if r.MaxRunRetries != nil {
+		v := *r.MaxRunRetries
+		out.MaxRunRetries = &v
+	}
+	return out
+}
+
 type profileSpec struct {
-	Description          string                    `yaml:"description,omitempty"`
-	Provider             ai.ProviderID             `yaml:"provider,omitempty"`
-	Model                ai.ModelID                `yaml:"model,omitempty"`
-	ThinkingLevel        ai.ThinkingLevel          `yaml:"thinkingLevel,omitempty"`
-	Temperature          *float64                  `yaml:"temperature,omitempty"`
-	MaxTokens            int                       `yaml:"maxTokens,omitempty"`
-	CacheRetention       ai.CacheRetention         `yaml:"cacheRetention,omitempty"`
-	SamplingParams       config.SamplingParams     `yaml:"samplingParams,omitempty"`
-	Tools                []string                  `yaml:"tools,omitempty"`
-	Skills               []string                  `yaml:"skills,omitempty"`
-	Sandbox              bool                      `yaml:"sandbox,omitempty"`
-	Approval             *runtime.ApprovalPolicy   `yaml:"approval,omitempty"`
-	Compaction           *session.CompactionPolicy `yaml:"compaction,omitempty"`
-	Retry                *session.RetryPolicy      `yaml:"retry,omitempty"`
-	ToolExecution        agent.ToolExecutionMode   `yaml:"toolExecution,omitempty"`
-	MaxTurns             int                       `yaml:"maxTurns,omitempty"`
-	MaxToolCalls         int                       `yaml:"maxToolCalls,omitempty"`
-	MaxRepeatedToolCalls int                       `yaml:"maxRepeatedToolCalls,omitempty"`
-	ToolTimeout          time.Duration             `yaml:"toolTimeout,omitempty"`
-	SystemPrompt         string                    `yaml:"systemPrompt,omitempty"`
-	SystemPromptSource   *nacosRefSpec             `yaml:"systemPromptSource,omitempty"`
+	Description          string                  `yaml:"description,omitempty"`
+	Provider             ai.ProviderID           `yaml:"provider,omitempty"`
+	Model                ai.ModelID              `yaml:"model,omitempty"`
+	ThinkingLevel        ai.ThinkingLevel        `yaml:"thinkingLevel,omitempty"`
+	Temperature          *float64                `yaml:"temperature,omitempty"`
+	MaxTokens            int                     `yaml:"maxTokens,omitempty"`
+	CacheRetention       ai.CacheRetention       `yaml:"cacheRetention,omitempty"`
+	SamplingParams       map[string]yamlJSONRaw  `yaml:"samplingParams,omitempty"`
+	Tools                []string                `yaml:"tools,omitempty"`
+	Skills               []string                `yaml:"skills,omitempty"`
+	Sandbox              bool                    `yaml:"sandbox,omitempty"`
+	Approval             *runtime.ApprovalPolicy `yaml:"approval,omitempty"`
+	Compaction           *compactionPolicySpec   `yaml:"compaction,omitempty"`
+	Retry                *retryPolicySpec        `yaml:"retry,omitempty"`
+	ToolExecution        agent.ToolExecutionMode `yaml:"toolExecution,omitempty"`
+	MaxTurns             int                     `yaml:"maxTurns,omitempty"`
+	MaxToolCalls         int                     `yaml:"maxToolCalls,omitempty"`
+	MaxRepeatedToolCalls int                     `yaml:"maxRepeatedToolCalls,omitempty"`
+	ToolTimeout          time.Duration           `yaml:"toolTimeout,omitempty"`
+	SystemPrompt         string                  `yaml:"systemPrompt,omitempty"`
+	SystemPromptSource   *nacosRefSpec           `yaml:"systemPromptSource,omitempty"`
 }
 
 type runtimeDocument struct {
@@ -119,7 +159,7 @@ type buildOptions struct {
 	probeRequiredMCPs    bool
 	allowSkillFetch      bool
 	forceSkillRefresh    bool
-	gen                  uint64
+	viewID               uint64
 	configSource         string
 	pinnedSkills         []skillRef
 }
@@ -177,6 +217,9 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 	if err != nil {
 		return ConfigCreateResult{}, mapStorageError(err)
 	}
+	if app.Status == storage.AppStatusDisabled {
+		return ConfigCreateResult{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+	}
 
 	cfgRecord, err := buildAppConfigRecord(appID, name, in, r.now().UTC())
 	if err != nil {
@@ -184,7 +227,6 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 	}
 
 	slot := r.getOrCreateSlot(appID)
-	candidateGen := slot.nextGen()
 
 	// 锁外完成静态预检、Skill 按需拉取与（activate=true 时的）必填 MCP 连通性探针。
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
@@ -192,8 +234,8 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 		probeRequiredMCPs:    in.Activate,
 		allowSkillFetch:      true,
 		forceSkillRefresh:    false,
-		gen:                  candidateGen,
-		configSource:         "live",
+		viewID:               slot.nextViewID(),
+		configSource:         configSourceLive,
 	})
 	if err != nil {
 		return ConfigCreateResult{}, err
@@ -227,19 +269,35 @@ func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateC
 	slot.opMu.Lock()
 	defer slot.opMu.Unlock()
 
+	if r.isClosed() {
+		r.discardBuiltRuntime(built)
+		return ConfigCreateResult{}, ErrNotReady
+	}
+	curApp, err := r.deps.Store.GetApp(ctx, appID)
+	if err != nil {
+		r.discardBuiltRuntime(built)
+		return ConfigCreateResult{}, mapStorageError(err)
+	}
+	if curApp.Status != storage.AppStatusActive {
+		r.discardBuiltRuntime(built)
+		return ConfigCreateResult{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+	}
+
 	summary, err := r.deps.Store.CreateConfig(ctx, cfgRecord)
 	if err != nil {
 		r.discardBuiltRuntime(built)
 		return ConfigCreateResult{}, mapStorageError(err)
 	}
-	if err := r.deps.Store.SetActiveConfig(ctx, appID, summary.ID); err != nil {
-		r.discardBuiltRuntime(built)
-		return ConfigCreateResult{}, mapStorageError(err)
-	}
 
 	built.entry.configID = summary.ID
-	r.commitBuiltRuntime(ctx, slot, appID, built, true)
-	r.syncListenersForSlot(appID, slot, built.watchKeys)
+	if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
+		persistSnapshot: true,
+		syncListeners:   true,
+		setActiveConfig: true,
+		verifyAppActive: true,
+	}); err != nil {
+		return ConfigCreateResult{}, err
+	}
 
 	activeID := summary.ID
 	return ConfigCreateResult{
@@ -267,6 +325,9 @@ func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID
 	if err != nil {
 		return ActivateConfigResult{}, mapStorageError(err)
 	}
+	if app.Status == storage.AppStatusDisabled {
+		return ActivateConfigResult{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+	}
 	cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, configID)
 	if err != nil {
 		return ActivateConfigResult{}, mapStorageError(err)
@@ -274,7 +335,6 @@ func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID
 
 	slot := r.getOrCreateSlot(appID)
 	forceRefresh := app.ActiveConfigID != nil && *app.ActiveConfigID == configID
-	candidateGen := slot.nextGen()
 
 	// 锁外完成新 Runtime 编译与全部 optional: false MCP 探针，失败保留旧 Runtime 并记录最近错误。
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
@@ -282,8 +342,8 @@ func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID
 		probeRequiredMCPs:    true,
 		allowSkillFetch:      true,
 		forceSkillRefresh:    forceRefresh,
-		gen:                  candidateGen,
-		configSource:         "live",
+		viewID:               slot.nextViewID(),
+		configSource:         configSourceLive,
 	})
 	if err != nil {
 		slot.setLastReloadError(err.Error())
@@ -293,13 +353,14 @@ func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID
 	slot.opMu.Lock()
 	defer slot.opMu.Unlock()
 
-	if err := r.deps.Store.SetActiveConfig(ctx, appID, configID); err != nil {
-		r.discardBuiltRuntime(built)
-		return ActivateConfigResult{}, mapStorageError(err)
+	if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
+		persistSnapshot: true,
+		syncListeners:   true,
+		setActiveConfig: true,
+		verifyAppActive: true,
+	}); err != nil {
+		return ActivateConfigResult{}, err
 	}
-
-	r.commitBuiltRuntime(ctx, slot, appID, built, true)
-	r.syncListenersForSlot(appID, slot, built.watchKeys)
 
 	return ActivateConfigResult{
 		ActiveConfigID: configID,
@@ -354,8 +415,8 @@ func (r *AppRegistry) ValidateConfig(ctx context.Context, appID string, in Valid
 		probeRequiredMCPs:    true,
 		allowSkillFetch:      true,
 		forceSkillRefresh:    false,
-		gen:                  slot.nextGen(),
-		configSource:         "live",
+		viewID:               slot.nextViewID(),
+		configSource:         configSourceLive,
 	})
 	if err != nil {
 		return ValidateConfigResult{
@@ -508,7 +569,60 @@ func (r *AppRegistry) fetchNacosConfig(ctx context.Context, app storage.App, ref
 	return content, listenKey{Namespace: ns, Group: group, DataID: dataID}, nil
 }
 
-func (r *AppRegistry) buildRuntimeFromSnapshot(ctx context.Context, app storage.App, snap storage.AppSnapshot, gen uint64) (*builtRuntime, error) {
+func (r *AppRegistry) extractRecoveryWatchKeys(app storage.App, cfgRecord storage.AppConfig) []watchedConfig {
+	switch cfgRecord.ConfigMode {
+	case storage.ConfigModeNacos:
+		group := strings.TrimSpace(derefString(cfgRecord.NacosGroup))
+		dataID := strings.TrimSpace(derefString(cfgRecord.NacosDataID))
+		if group == "" || dataID == "" || checkNacosGroupAllowed(app, group) != nil {
+			return nil
+		}
+		return []watchedConfig{{
+			key:  listenKey{Namespace: r.resolveNamespace(derefString(cfgRecord.NacosNamespace)), Group: group, DataID: dataID},
+			kind: watchKindMain,
+		}}
+	case storage.ConfigModeInline:
+		if cfgRecord.ConfigYAML == nil {
+			return nil
+		}
+		doc, err := decodeRuntimeDocument(*cfgRecord.ConfigYAML)
+		if err != nil {
+			return nil
+		}
+		var keys []watchedConfig
+		for _, srv := range doc.MCPServers {
+			if srv.SchemaSource != nil && strings.TrimSpace(srv.SchemaSource.From) == "nacos" &&
+				checkNacosGroupAllowed(app, srv.SchemaSource.Group) == nil && strings.TrimSpace(srv.SchemaSource.DataID) != "" {
+				keys = append(keys, watchedConfig{
+					key: listenKey{
+						Namespace: r.resolveNamespace(srv.SchemaSource.Namespace),
+						Group:     strings.TrimSpace(srv.SchemaSource.Group),
+						DataID:    strings.TrimSpace(srv.SchemaSource.DataID),
+					},
+					kind: watchKindSchema,
+				})
+			}
+		}
+		for _, prof := range doc.Profiles {
+			if prof.SystemPromptSource != nil && strings.TrimSpace(prof.SystemPromptSource.From) == "nacos" &&
+				checkNacosGroupAllowed(app, prof.SystemPromptSource.Group) == nil && strings.TrimSpace(prof.SystemPromptSource.DataID) != "" {
+				keys = append(keys, watchedConfig{
+					key: listenKey{
+						Namespace: r.resolveNamespace(prof.SystemPromptSource.Namespace),
+						Group:     strings.TrimSpace(prof.SystemPromptSource.Group),
+						DataID:    strings.TrimSpace(prof.SystemPromptSource.DataID),
+					},
+					kind: watchKindPrompt,
+				})
+			}
+		}
+		return keys
+	default:
+		return nil
+	}
+}
+
+func (r *AppRegistry) buildRuntimeFromSnapshot(ctx context.Context, app storage.App, snap storage.AppSnapshot, viewID uint64) (*builtRuntime, error) {
 	pinned, err := decodeSkillManifest(snap.SkillManifest)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode snapshot skill_manifest: %v", ErrConfigValidation, err)
@@ -524,10 +638,10 @@ func (r *AppRegistry) buildRuntimeFromSnapshot(ctx context.Context, app storage.
 	return r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
 		enforceAllowedModels: false,
 		probeRequiredMCPs:    false,
-		allowSkillFetch:      true, // 本地缓存缺失时允许兜底同步拉取一次
+		allowSkillFetch:      true,
 		forceSkillRefresh:    false,
-		gen:                  gen,
-		configSource:         "snapshot",
+		viewID:               viewID,
+		configSource:         configSourceSnapshot,
 		pinnedSkills:         pinned,
 	})
 }
@@ -745,8 +859,8 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 			}
 		}
 
-		if spec.MaxTurns < 0 || spec.MaxToolCalls < 0 {
-			return nil, fmt.Errorf("%w: profiles.%s maxTurns and maxToolCalls must be non-negative", ErrConfigValidation, name)
+		if spec.MaxTurns < 0 || spec.MaxToolCalls < 0 || spec.ToolTimeout < 0 {
+			return nil, fmt.Errorf("%w: profiles.%s maxTurns, maxToolCalls and toolTimeout must be non-negative", ErrConfigValidation, name)
 		}
 		maxTurns := clampIntLimit(spec.MaxTurns, r.deps.Config.Limits.MaxTurns)
 		maxToolCalls := clampIntLimit(spec.MaxToolCalls, r.deps.Config.Limits.MaxToolCalls)
@@ -761,7 +875,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		if len(spec.SamplingParams) > 0 {
 			sampling = make(map[string]json.RawMessage, len(spec.SamplingParams))
 			for k, v := range spec.SamplingParams {
-				sampling[k] = bytes.Clone(v)
+				sampling[k] = bytes.Clone([]byte(v))
 			}
 		}
 
@@ -779,8 +893,8 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 			Skills:               slices.Clone(spec.Skills),
 			Sandbox:              spec.Sandbox,
 			Approval:             spec.Approval,
-			Compaction:           spec.Compaction,
-			Retry:                spec.Retry,
+			Compaction:           spec.Compaction.toSession(),
+			Retry:                spec.Retry.toSession(),
 			ToolExecution:        spec.ToolExecution,
 			MaxTurns:             maxTurns,
 			MaxToolCalls:         maxToolCalls,
@@ -796,7 +910,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	}
 
 	// 4. 解析私有 Skill、构建去重只读硬链接视图并与公共 Skill 合并（严格拦截重名）。
-	skillRes, err := r.prepareAppSkills(ctx, app.AppID, opts.gen, doc.SkillSources, requiredSkillNames, opts)
+	skillRes, err := r.prepareAppSkills(ctx, app.AppID, opts.viewID, doc.SkillSources, requiredSkillNames, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -887,7 +1001,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		return nil, fmt.Errorf("registry: marshal resolved snapshot yaml: %w", err)
 	}
 
-	entry := newRuntimeEntry(rt, opts.gen, cfgRecord.ID, opts.configSource)
+	entry := newRuntimeEntry(rt, cfgRecord.ID, opts.configSource)
 	entry.mcpOptional = mcpOptional
 	entry.profileMCPs = computeProfileRequiredMCPs(profiles, mcpOptional)
 	entry.skillViewDir = skillRes.viewDir
@@ -1008,8 +1122,9 @@ func validateForwardHeaders(alias string, headers []string) error {
 			return fmt.Errorf("%w: mcpServers.%s.forwardHeaders contains empty header", ErrConfigValidation, alias)
 		}
 		switch strings.ToLower(h) {
-		case "authorization", "proxy-authorization":
-			return fmt.Errorf("%w: mcpServers.%s.forwardHeaders must not include %q", ErrConfigValidation, alias, h)
+		case "x-user-id", "x-trace-id":
+		default:
+			return fmt.Errorf("%w: mcpServers.%s.forwardHeaders only allows X-User-Id and X-Trace-Id (got %q)", ErrConfigValidation, alias, h)
 		}
 	}
 	return nil

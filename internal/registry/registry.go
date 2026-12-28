@@ -34,6 +34,21 @@ var (
 	ErrNotReady           = errors.New("registry: not ready")
 )
 
+const (
+	configSourceLive     = "live"
+	configSourceSnapshot = "snapshot"
+	configSourceNone     = "none"
+
+	capabilityScopePublic  = "public"
+	capabilityScopePrivate = "private"
+
+	capabilitySourcePlatform = "platform"
+	capabilitySourceNacos    = "nacos"
+	capabilitySourceBuiltin  = "builtin"
+	capabilitySourceMCP      = "mcp"
+	capabilitySourceSandbox  = "sandbox"
+)
+
 // ConfigClient 抽象对接 Nacos Config 中心的配置拉取与热推监听（生产 Nacos SDK 与测试 fake 共用）。
 type ConfigClient interface {
 	GetConfig(ctx context.Context, namespace, group, dataID string) (string, error)
@@ -210,7 +225,7 @@ type AppRegistry struct {
 	started bool
 	closed  bool
 	apps    map[string]*appSlot
-	retired []*runtimeEntry
+	retired map[*runtimeEntry]struct{}
 
 	nowFn func() time.Time
 }
@@ -229,7 +244,7 @@ func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
 		}
 	}
 
-	r := &AppRegistry{
+	return &AppRegistry{
 		deps:         deps,
 		skillCache:   newSkillCache(cacheDir, deps.SkillClient),
 		ownsCacheDir: ownsCacheDir,
@@ -238,9 +253,9 @@ func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
 		apps:         make(map[string]*appSlot),
+		retired:      make(map[*runtimeEntry]struct{}),
 		nowFn:        time.Now,
 	}
-	return r
 }
 
 func (r *AppRegistry) now() time.Time {
@@ -248,6 +263,13 @@ func (r *AppRegistry) now() time.Time {
 		return r.nowFn()
 	}
 	return time.Now()
+}
+
+func (r *AppRegistry) isClosed() bool {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	return closed
 }
 
 func (r *AppRegistry) ensureCatalog() (*config.ModelCatalog, error) {
@@ -326,12 +348,12 @@ func (r *AppRegistry) coldStartApp(ctx context.Context, app storage.App) {
 	}
 
 	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: false, // 冷启动不因撤回单个模型阻断整个业务线拉起
-		probeRequiredMCPs:    false, // 冷启动必填 MCP 离线走静态 Schema 降级 + 后台重连
+		enforceAllowedModels: false,
+		probeRequiredMCPs:    false,
 		allowSkillFetch:      true,
 		forceSkillRefresh:    false,
-		gen:                  slot.nextGen(),
-		configSource:         "live",
+		viewID:               slot.nextViewID(),
+		configSource:         configSourceLive,
 	})
 	if err != nil {
 		r.coldStartFromSnapshot(ctx, slot, app, configID, err)
@@ -341,8 +363,10 @@ func (r *AppRegistry) coldStartApp(ctx context.Context, app storage.App) {
 	// 冷启动统一并行探测全部 MCP：既识别 optional: false 离线降级态，又触发 pkg/runtime/mcp 后台退避重连 watchLoop。
 	_ = built.entry.rt.ProbeMCPServers(ctx)
 
-	r.commitBuiltRuntime(ctx, slot, app.AppID, built, true)
-	r.syncListenersForSlot(app.AppID, slot, built.watchKeys)
+	_, _ = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
+		persistSnapshot: true,
+		syncListeners:   true,
+	})
 }
 
 func (r *AppRegistry) coldStartFromSnapshot(ctx context.Context, slot *appSlot, app storage.App, configID int64, liveErr error) {
@@ -357,7 +381,7 @@ func (r *AppRegistry) coldStartFromSnapshot(ctx context.Context, slot *appSlot, 
 		return
 	}
 
-	built, err := r.buildRuntimeFromSnapshot(ctx, app, snap, slot.nextGen())
+	built, err := r.buildRuntimeFromSnapshot(ctx, app, snap, slot.nextViewID())
 	if err != nil {
 		slot.setReloadFailure(configID, fmt.Sprintf("live load failed (%v); snapshot load failed (%v)", liveErr, err))
 		slog.ErrorContext(ctx, "registry: cold start snapshot build failed",
@@ -366,19 +390,19 @@ func (r *AppRegistry) coldStartFromSnapshot(ctx context.Context, slot *appSlot, 
 	}
 
 	_ = built.entry.rt.ProbeMCPServers(ctx)
-	r.commitBuiltRuntime(ctx, slot, app.AppID, built, false)
+	committed, _ := r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
+		persistSnapshot: false,
+		syncListeners:   false,
+	})
+	if !committed {
+		return
+	}
 	slot.setLastReloadError(liveErr.Error())
 
-	// 若主配置为 Nacos 模式，即便当前降级至快照仍挂接主配置监听，待 Nacos 恢复推送后可自动自愈。
-	if cfgRecord, cfgErr := r.deps.Store.GetConfig(ctx, app.AppID, configID); cfgErr == nil && cfgRecord.ConfigMode == storage.ConfigModeNacos {
-		ns := r.resolveNamespace(derefString(cfgRecord.NacosNamespace))
-		key := listenKey{
-			Namespace: ns,
-			Group:     derefString(cfgRecord.NacosGroup),
-			DataID:    derefString(cfgRecord.NacosDataID),
-		}
-		if key.Group != "" && key.DataID != "" {
-			r.syncListenersForSlot(app.AppID, slot, []watchedConfig{{key: key, kind: watchKindMain}})
+	// 降级至快照时，同时为 Nacos 主配置或 inline 配置中引用的 Nacos 提示词/Schema 挂接恢复监听，待 Nacos 恢复自动自愈。
+	if cfgRecord, cfgErr := r.deps.Store.GetConfig(ctx, app.AppID, configID); cfgErr == nil {
+		if recoveryKeys := r.extractRecoveryWatchKeys(app, cfgRecord); len(recoveryKeys) > 0 {
+			r.syncListenersForSlot(app.AppID, slot, recoveryKeys)
 		}
 	}
 }
@@ -392,7 +416,7 @@ func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeSta
 	slot := r.getSlot(appID)
 	if slot == nil {
 		return RuntimeStatus{
-			ConfigSource: "none",
+			ConfigSource: configSourceNone,
 			MCPServers:   []MCPServerStatus{},
 		}, nil
 	}
@@ -410,7 +434,7 @@ func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeSta
 		return RuntimeStatus{
 			ActiveConfigID:  activeConfigID,
 			Degraded:        activeConfigID > 0 && lastErr != "",
-			ConfigSource:    "none",
+			ConfigSource:    configSourceNone,
 			MCPServers:      []MCPServerStatus{},
 			LastReloadError: lastErr,
 			PromptSyncError: promptErr,
@@ -421,7 +445,7 @@ func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeSta
 
 	rtStatus := entry.rt.Status()
 	mcpList := make([]MCPServerStatus, 0, len(rtStatus.MCPServers))
-	degraded := entry.configSource == "snapshot"
+	degraded := entry.configSource == configSourceSnapshot
 	for _, srv := range rtStatus.MCPServers {
 		opt := entry.mcpOptional[srv.Name]
 		if !opt && !srv.Ready {
@@ -541,8 +565,8 @@ func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSumm
 			out = append(out, SkillSummary{
 				Name:        m.Name,
 				Description: m.Description,
-				Scope:       "public",
-				Source:      "platform",
+				Scope:       capabilityScopePublic,
+				Source:      capabilitySourcePlatform,
 			})
 		}
 	}
@@ -563,8 +587,8 @@ func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSumm
 		out = append(out, SkillSummary{
 			Name:        m.Name,
 			Description: m.Description,
-			Scope:       "private",
-			Source:      "nacos",
+			Scope:       capabilityScopePrivate,
+			Source:      capabilitySourceNacos,
 		})
 	}
 	return out, nil
@@ -603,8 +627,8 @@ func (r *AppRegistry) defaultToolsSummary(appID string) []ToolSummary {
 		out = append(out, ToolSummary{
 			Name:        decl.Name,
 			Description: decl.Description,
-			Scope:       "public",
-			Source:      "platform",
+			Scope:       capabilityScopePublic,
+			Source:      capabilitySourcePlatform,
 		})
 	}
 	if r.deps.Offload != nil {
@@ -614,16 +638,16 @@ func (r *AppRegistry) defaultToolsSummary(appID string) []ToolSummary {
 			out = append(out, ToolSummary{
 				Name:        readDecl.Name,
 				Description: readDecl.Description,
-				Scope:       "public",
-				Source:      "builtin",
+				Scope:       capabilityScopePublic,
+				Source:      capabilitySourceBuiltin,
 			})
 			if searcher, ok := scoped.(tools.OffloadSearcher); ok {
 				grepDecl := tools.NewGrepOffloadTool(searcher).Declaration()
 				out = append(out, ToolSummary{
 					Name:        grepDecl.Name,
 					Description: grepDecl.Description,
-					Scope:       "public",
-					Source:      "builtin",
+					Scope:       capabilityScopePublic,
+					Source:      capabilitySourceBuiltin,
 				})
 			}
 		}
@@ -638,17 +662,17 @@ func mapToolInfoToSummary(info runtime.ToolInfo) ToolSummary {
 	}
 	switch info.Scope {
 	case runtime.ToolScopeMCP:
-		summary.Scope = "private"
-		summary.Source = "mcp"
+		summary.Scope = capabilityScopePrivate
+		summary.Source = capabilitySourceMCP
 	case runtime.ToolScopeSandbox:
-		summary.Scope = "public"
-		summary.Source = "sandbox"
+		summary.Scope = capabilityScopePublic
+		summary.Source = capabilitySourceSandbox
 	default:
-		summary.Scope = "public"
+		summary.Scope = capabilityScopePublic
 		if info.Source == string(runtime.ToolSourceBuiltin) {
-			summary.Source = "builtin"
+			summary.Source = capabilitySourceBuiltin
 		} else {
-			summary.Source = "platform"
+			summary.Source = capabilitySourcePlatform
 		}
 	}
 	return summary
@@ -787,8 +811,6 @@ func (r *AppRegistry) CloseAll(ctx context.Context) {
 	for _, s := range r.apps {
 		slots = append(slots, s)
 	}
-	retired := slices.Clone(r.retired)
-	r.retired = nil
 	r.mu.Unlock()
 
 	r.bgCancel()
@@ -805,17 +827,23 @@ func (r *AppRegistry) CloseAll(ctx context.Context) {
 	case <-ctx.Done():
 	}
 
-	var activeEntries []*runtimeEntry
+	var allEntries []*runtimeEntry
 	for _, slot := range slots {
 		slot.stateMu.Lock()
 		if slot.active != nil {
-			activeEntries = append(activeEntries, slot.active)
+			allEntries = append(allEntries, slot.active)
 			slot.active = nil
 		}
 		slot.stateMu.Unlock()
 	}
 
-	allEntries := append(retired, activeEntries...)
+	r.mu.Lock()
+	for entry := range r.retired {
+		allEntries = append(allEntries, entry)
+	}
+	clear(r.retired)
+	r.mu.Unlock()
+
 	for _, entry := range allEntries {
 		r.forceCloseEntry(ctx, entry)
 	}

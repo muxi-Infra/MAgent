@@ -14,6 +14,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/config_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
 )
@@ -28,6 +29,7 @@ type NacosConfigClient struct {
 	cfg           config.NacosConfig
 	serverConfigs []constant.ServerConfig
 
+	initSF  singleflight.Group
 	mu      sync.Mutex
 	closed  bool
 	clients map[string]config_client.IConfigClient
@@ -55,43 +57,65 @@ func (c *NacosConfigClient) clientForNamespace(namespace string) (config_client.
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return nil, fmt.Errorf("registry: nacos config client is closed")
 	}
 	if cli, ok := c.clients[ns]; ok {
+		c.mu.Unlock()
 		return cli, nil
 	}
+	c.mu.Unlock()
 
-	opts := []constant.ClientOption{
-		constant.WithNamespaceId(ns),
-		constant.WithTimeoutMs(5000),
-		constant.WithNotLoadCacheAtStart(true),
-		constant.WithLogLevel("warn"),
-	}
-	if c.cfg.Username != "" {
-		opts = append(opts, constant.WithUsername(c.cfg.Username), constant.WithPassword(c.cfg.Password))
-	}
-	if c.cfg.AccessKey != "" {
-		opts = append(opts, constant.WithAccessKey(c.cfg.AccessKey), constant.WithSecretKey(c.cfg.SecretKey))
-	}
-	if cacheDir := strings.TrimSpace(c.cfg.CacheDir); cacheDir != "" {
-		opts = append(opts,
-			constant.WithCacheDir(filepath.Join(cacheDir, "sdk-cache")),
-			constant.WithLogDir(filepath.Join(cacheDir, "sdk-log")),
-		)
-	}
+	// 在锁外通过 singleflight 初始化底层 gRPC 连接，避免慢建连阻塞其他 namespace 或 Close()。
+	val, err, _ := c.initSF.Do(ns, func() (any, error) {
+		opts := []constant.ClientOption{
+			constant.WithNamespaceId(ns),
+			constant.WithTimeoutMs(5000),
+			constant.WithNotLoadCacheAtStart(true),
+			constant.WithLogLevel("warn"),
+		}
+		if c.cfg.Username != "" {
+			opts = append(opts, constant.WithUsername(c.cfg.Username), constant.WithPassword(c.cfg.Password))
+		}
+		if c.cfg.AccessKey != "" {
+			opts = append(opts, constant.WithAccessKey(c.cfg.AccessKey), constant.WithSecretKey(c.cfg.SecretKey))
+		}
+		if cacheDir := strings.TrimSpace(c.cfg.CacheDir); cacheDir != "" {
+			opts = append(opts,
+				constant.WithCacheDir(filepath.Join(cacheDir, "sdk-cache")),
+				constant.WithLogDir(filepath.Join(cacheDir, "sdk-log")),
+			)
+		}
 
-	clientCfg := *constant.NewClientConfig(opts...)
-	cli, err := clients.NewConfigClient(vo.NacosClientParam{
-		ClientConfig:  &clientCfg,
-		ServerConfigs: c.serverConfigs,
+		clientCfg := *constant.NewClientConfig(opts...)
+		cli, err := clients.NewConfigClient(vo.NacosClientParam{
+			ClientConfig:  &clientCfg,
+			ServerConfigs: c.serverConfigs,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("registry: create nacos config client (namespace=%q): %w", ns, err)
+		}
+
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			cli.CloseClient()
+			return nil, fmt.Errorf("registry: nacos config client is closed")
+		}
+		if existing, ok := c.clients[ns]; ok {
+			c.mu.Unlock()
+			cli.CloseClient()
+			return existing, nil
+		}
+		c.clients[ns] = cli
+		c.mu.Unlock()
+		return cli, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("registry: create nacos config client (namespace=%q): %w", ns, err)
+		return nil, err
 	}
-	c.clients[ns] = cli
-	return cli, nil
+	return val.(config_client.IConfigClient), nil
 }
 
 // GetConfig 从 Nacos Config 拉取指定 (namespace, group, dataID) 配置正文。
@@ -194,22 +218,27 @@ func parseNacosServerConfigs(serverAddr string) ([]constant.ServerConfig, error)
 			}
 		}
 
-		host := hostport
+		var host string
 		port := uint64(defaultNacosHTTPPort)
-		if strings.Contains(hostport, ":") {
-			h, pStr, err := net.SplitHostPort(hostport)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid nacos host:port %q", ErrInvalidArgument, item)
-			}
+		if h, pStr, splitErr := net.SplitHostPort(hostport); splitErr == nil {
 			parsedPort, err := strconv.ParseUint(pStr, 10, 16)
 			if err != nil || parsedPort == 0 {
 				return nil, fmt.Errorf("%w: invalid nacos port in %q", ErrInvalidArgument, item)
 			}
 			host = h
 			port = parsedPort
+		} else {
+			// 无端口 IPv6 字面量（如 "[::1]" 或 "::1"）允许剥离方括号后使用默认 8848 端口。
+			host = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+			if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+				return nil, fmt.Errorf("%w: invalid nacos host:port %q", ErrInvalidArgument, item)
+			}
 		}
 		if strings.TrimSpace(host) == "" {
 			return nil, fmt.Errorf("%w: empty nacos host in %q", ErrInvalidArgument, item)
+		}
+		if port+nacosGRPCOffset > 65535 {
+			return nil, fmt.Errorf("%w: nacos grpc port (%d) exceeds 65535 for %q", ErrInvalidArgument, port+nacosGRPCOffset, item)
 		}
 
 		sc := *constant.NewServerConfig(

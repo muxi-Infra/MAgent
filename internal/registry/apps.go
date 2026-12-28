@@ -165,7 +165,7 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 			return storage.AppView{}, mapStorageError(err)
 		}
 		r.syncListenersForSlot(appID, slot, nil)
-		r.detachActiveRuntime(slot)
+		r.detachActiveRuntimeLocked(slot)
 		return view, nil
 	}
 
@@ -175,6 +175,9 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 			(in.Status != nil && curApp.Status != storage.AppStatusActive))
 
 	if needsRebuild {
+		if r.isClosed() {
+			return storage.AppView{}, ErrNotReady
+		}
 		cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, *nextApp.ActiveConfigID)
 		if err != nil {
 			return storage.AppView{}, mapStorageError(err)
@@ -184,8 +187,8 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 			probeRequiredMCPs:    true,
 			allowSkillFetch:      true,
 			forceSkillRefresh:    false,
-			gen:                  slot.nextGen(),
-			configSource:         "live",
+			viewID:               slot.nextViewID(),
+			configSource:         configSourceLive,
 		})
 		if err != nil {
 			return storage.AppView{}, err
@@ -196,8 +199,12 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 			r.discardBuiltRuntime(built)
 			return storage.AppView{}, mapStorageError(err)
 		}
-		r.commitBuiltRuntime(ctx, slot, appID, built, true)
-		r.syncListenersForSlot(appID, slot, built.watchKeys)
+		if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
+			persistSnapshot: true,
+			syncListeners:   true,
+		}); err != nil {
+			return storage.AppView{}, err
+		}
 		return view, nil
 	}
 

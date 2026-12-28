@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +32,13 @@ const (
 	defaultSkillTokenTTLSecond = 18000
 )
 
+type cachedSkillToken struct {
+	token  string
+	expiry time.Time
+}
+
 // Nacos3xSkillClient 基于 net/http 对接 Nacos 3.2+ Skill Registry Open API，
-// 支持登录鉴权令牌缓存与 401/403 自动刷新、版本查询与防 zip-slip 安全解压下载。
+// 支持按节点缓存登录鉴权令牌与 401/403 自动刷新、多节点故障转移、版本查询与防 zip-slip 安全解压下载。
 type Nacos3xSkillClient struct {
 	baseURLs   []string
 	defaultNS  string
@@ -40,9 +47,8 @@ type Nacos3xSkillClient struct {
 	httpClient *http.Client
 	nowFn      func() time.Time
 
-	tokenMu     sync.Mutex
-	accessToken string
-	tokenExpiry time.Time
+	tokenMu sync.Mutex
+	tokens  map[string]cachedSkillToken
 }
 
 var _ SkillRegistryClient = (*Nacos3xSkillClient)(nil)
@@ -63,6 +69,7 @@ func NewNacos3xSkillClient(cfg config.NacosConfig, httpClient *http.Client) (*Na
 		password:   cfg.Password,
 		httpClient: httpClient,
 		nowFn:      time.Now,
+		tokens:     make(map[string]cachedSkillToken, len(baseURLs)),
 	}, nil
 }
 
@@ -158,29 +165,39 @@ func (c *Nacos3xSkillClient) DownloadSkill(ctx context.Context, namespace, group
 		return extractZipSafely(body, destDir)
 	}
 
-	// 2. 兼容返回 JSON（含 skillMd / content 字段）或纯 Markdown 文本的简化服务端实现。
+	// 2. 兼容返回 JSON（含 skillMd / content 字段）或纯 Markdown 文本的简化服务端实现；
+	// 若为 JSON 信封，必须先校验 Nacos 业务错误码且存在 Markdown 内容字段，禁止将错误 JSON 静默写入 SKILL.md。
 	content := body
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '{' {
-		if md, ok := extractSkillMarkdownFromJSON(trimmed); ok {
-			content = []byte(md)
+		md, err := parseSkillDownloadJSON(trimmed, skillName)
+		if err != nil {
+			return err
 		}
+		content = []byte(md)
 	}
 	return os.WriteFile(filepath.Join(destDir, "SKILL.md"), content, 0o644)
 }
 
 func (c *Nacos3xSkillClient) doAuthedGET(ctx context.Context, apiPath string, q url.Values) ([]byte, int, error) {
-	var lastErr error
+	var (
+		lastBody   []byte
+		lastStatus int
+		lastErr    error
+	)
 	for _, baseURL := range c.baseURLs {
 		body, status, err := c.doSingleBaseGET(ctx, baseURL, apiPath, q)
-		if err == nil {
+		if err == nil && status < http.StatusInternalServerError {
 			return body, status, nil
 		}
-		lastErr = err
+		lastBody, lastStatus, lastErr = body, status, err
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
 		}
 	}
-	return nil, 0, lastErr
+	if lastErr != nil {
+		return nil, 0, lastErr
+	}
+	return lastBody, lastStatus, nil
 }
 
 func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPath string, q url.Values) ([]byte, int, error) {
@@ -211,7 +228,7 @@ func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPa
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return nil, 0, fmt.Errorf("registry: nacos skill http request: %w", err)
+			return nil, 0, fmt.Errorf("registry: nacos skill http request: %w", sanitizeURLError(err, baseURL+apiPath))
 		}
 		body, readErr := readBodyWithLimit(resp.Body, maxSkillDownloadBytes)
 		_ = resp.Body.Close()
@@ -221,7 +238,7 @@ func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPa
 
 		// 若开启鉴权且遇到 401/403，刷新一次 accessToken 后重试。
 		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && c.username != "" && attempt == 0 {
-			c.invalidateToken()
+			c.invalidateToken(baseURL)
 			continue
 		}
 		return body, resp.StatusCode, nil
@@ -229,10 +246,9 @@ func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPa
 	return nil, http.StatusUnauthorized, fmt.Errorf("registry: nacos skill auth failed after token refresh")
 }
 
-func (c *Nacos3xSkillClient) invalidateToken() {
+func (c *Nacos3xSkillClient) invalidateToken(baseURL string) {
 	c.tokenMu.Lock()
-	c.accessToken = ""
-	c.tokenExpiry = time.Time{}
+	delete(c.tokens, baseURL)
 	c.tokenMu.Unlock()
 }
 
@@ -242,10 +258,9 @@ func (c *Nacos3xSkillClient) getAccessToken(ctx context.Context, baseURL string,
 	}
 	now := c.now()
 	c.tokenMu.Lock()
-	if !forceRefresh && c.accessToken != "" && now.Add(skillAuthTokenRefreshSkew).Before(c.tokenExpiry) {
-		tok := c.accessToken
+	if cached, ok := c.tokens[baseURL]; !forceRefresh && ok && cached.token != "" && now.Add(skillAuthTokenRefreshSkew).Before(cached.expiry) {
 		c.tokenMu.Unlock()
-		return tok, nil
+		return cached.token, nil
 	}
 	c.tokenMu.Unlock()
 
@@ -260,7 +275,7 @@ func (c *Nacos3xSkillClient) getAccessToken(ctx context.Context, baseURL string,
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("registry: nacos login request: %w", err)
+		return "", fmt.Errorf("registry: nacos login request: %w", sanitizeURLError(err, baseURL+"/v1/auth/login"))
 	}
 	body, readErr := readBodyWithLimit(resp.Body, 1<<20)
 	_ = resp.Body.Close()
@@ -284,10 +299,25 @@ func (c *Nacos3xSkillClient) getAccessToken(ctx context.Context, baseURL string,
 	}
 
 	c.tokenMu.Lock()
-	c.accessToken = loginResp.AccessToken
-	c.tokenExpiry = c.now().Add(time.Duration(ttlSec) * time.Second)
+	c.tokens[baseURL] = cachedSkillToken{
+		token:  loginResp.AccessToken,
+		expiry: c.now().Add(time.Duration(ttlSec) * time.Second),
+	}
 	c.tokenMu.Unlock()
 	return loginResp.AccessToken, nil
+}
+
+// sanitizeURLError 脱敏 *url.Error 中的 URL 查询串，防止 accessToken 泄漏至日志或 RuntimeStatus 接口。
+func sanitizeURLError(err error, safeURL string) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil {
+		return &url.Error{
+			Op:  ue.Op,
+			URL: safeURL,
+			Err: ue.Err,
+		}
+	}
+	return err
 }
 
 func extractSkillVersionFromJSON(raw []byte) (version string, found bool, err error) {
@@ -329,21 +359,33 @@ func extractSkillVersionFromJSON(raw []byte) (version string, found bool, err er
 	return "sha256-" + hex.EncodeToString(sum[:8]), true, nil
 }
 
-func extractSkillMarkdownFromJSON(raw []byte) (string, bool) {
+func parseSkillDownloadJSON(raw []byte, skillName string) (string, error) {
 	var envelope map[string]any
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return "", false
+		return "", fmt.Errorf("registry: invalid json skill download response for %q: %w", skillName, err)
+	}
+	if codeVal, ok := envelope["code"].(float64); ok && int(codeVal) != 0 && int(codeVal) != 200 {
+		if int(codeVal) == 404 || int(codeVal) == 20004 {
+			return "", fmt.Errorf("%w: skill %q", ErrNotFound, skillName)
+		}
+		msg, _ := envelope["message"].(string)
+		return "", fmt.Errorf("registry: nacos skill download error code=%d msg=%s", int(codeVal), msg)
 	}
 	target := envelope
-	if m, ok := envelope["data"].(map[string]any); ok {
-		target = m
+	if dataRaw, hasData := envelope["data"]; hasData {
+		if dataRaw == nil {
+			return "", fmt.Errorf("%w: skill %q", ErrNotFound, skillName)
+		}
+		if m, ok := dataRaw.(map[string]any); ok {
+			target = m
+		}
 	}
 	for _, key := range []string{"skillMd", "content", "markdown"} {
 		if s, ok := target[key].(string); ok && strings.TrimSpace(s) != "" {
-			return s, true
+			return s, nil
 		}
 	}
-	return "", false
+	return "", fmt.Errorf("registry: nacos skill download json for %q missing markdown content", skillName)
 }
 
 // extractZipSafely 解压 Skill zip 包，严格拦截 zip-slip 路径穿越、符号链接、绝对路径与 zip bomb。
@@ -439,7 +481,7 @@ func parseNacosHTTPBaseURLs(serverAddr string) ([]string, error) {
 		if ctxPath == "" {
 			ctxPath = "/nacos"
 		}
-		out = append(out, fmt.Sprintf("%s://%s:%d%s", s.Scheme, s.IpAddr, s.Port, ctxPath))
+		out = append(out, fmt.Sprintf("%s://%s%s", s.Scheme, net.JoinHostPort(s.IpAddr, strconv.FormatUint(s.Port, 10)), ctxPath))
 	}
 	if len(out) == 0 {
 		return nil, errors.New("registry: empty nacos server list")

@@ -419,7 +419,7 @@ func (c *fakeSkillClient) ResolveVersion(_ context.Context, ns, group, skillName
 	return sk.version, nil
 }
 
-func (c *fakeSkillClient) DownloadSkill(_ context.Context, ns, group, skillName, _ string, destDir string) error {
+func (c *fakeSkillClient) DownloadSkill(ctx context.Context, ns, group, skillName, _ string, destDir string) error {
 	c.downloadCalls.Add(1)
 	c.mu.Lock()
 	delay := c.downloadDelay
@@ -427,7 +427,11 @@ func (c *fakeSkillClient) DownloadSkill(_ context.Context, ns, group, skillName,
 	c.mu.Unlock()
 
 	if delay > 0 {
-		time.Sleep(delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if !ok {
 		return ErrNotFound

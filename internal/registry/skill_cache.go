@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -29,7 +30,9 @@ type skillCache struct {
 	sf      singleflight.Group
 
 	mu                sync.Mutex
-	refs              map[string]int                 // key: cacheDir
+	refs              map[string]int                 // key: cacheDir（活跃/排空中 Runtime 引用计数）
+	pins              map[string]int                 // key: cacheDir（构建期临时防 GC 保护计数）
+	pendingDelete     map[string]struct{}            // key: cacheDir（曾触发 GC 但因 pin 延后的目录）
 	snapshotProtected map[string]map[string]struct{} // key: appID -> set(cacheDir)
 	latestVersion     map[string]string              // key: ns\x00group\x00skill -> last resolved versionHash
 }
@@ -39,6 +42,8 @@ func newSkillCache(baseDir string, client SkillRegistryClient) *skillCache {
 		baseDir:           strings.TrimSpace(baseDir),
 		client:            client,
 		refs:              make(map[string]int),
+		pins:              make(map[string]int),
+		pendingDelete:     make(map[string]struct{}),
 		snapshotProtected: make(map[string]map[string]struct{}),
 		latestVersion:     make(map[string]string),
 	}
@@ -75,30 +80,34 @@ func (c *skillCache) knownVersion(ns, group, name string) (string, bool) {
 	return ver, ok
 }
 
-func (c *skillCache) recordVersion(ns, group, name, versionHash string) {
-	c.mu.Lock()
-	c.latestVersion[skillCoordKey(ns, group, name)] = versionHash
-	c.mu.Unlock()
+// ensureCached 确保指定 (namespace, group, skillName, versionHash) 已落盘至宿主机去重只读缓存，
+// 并使用 singleflight 消除并发重复下载（单个调用方取消不连累同 flight 的其他并发调用方）。
+func (c *skillCache) ensureCached(ctx context.Context, ns, group, name, versionHash string) (string, error) {
+	dir, unpin, err := c.ensureCachedPinned(ctx, ns, group, name, versionHash)
+	if err != nil {
+		return "", err
+	}
+	unpin()
+	return dir, nil
 }
 
-// ensureCached 确保指定 (namespace, group, skillName, versionHash) 已落盘至宿主机去重只读缓存，
-// 并使用 singleflight 消除并发重复下载。
-func (c *skillCache) ensureCached(ctx context.Context, ns, group, name, versionHash string) (string, error) {
+// ensureCachedPinned 在缓存命中或下载完成后在 c.mu 下立即加一次临时引用（pin），
+// 防止在 buildAppView 建立正式引用前被并发 GC 删掉目录；调用方必须在完成后执行 unpin。
+func (c *skillCache) ensureCachedPinned(ctx context.Context, ns, group, name, versionHash string) (string, func(), error) {
 	if c.baseDir == "" {
-		return "", fmt.Errorf("%w: nacos cacheDir is empty", ErrConfigValidation)
+		return "", nil, fmt.Errorf("%w: nacos cacheDir is empty", ErrConfigValidation)
 	}
 	targetDir := c.skillDirPath(ns, group, name, versionHash)
-	if info, err := os.Stat(targetDir); err == nil && info.IsDir() {
-		c.recordVersion(ns, group, name, versionHash)
-		return targetDir, nil
+	if c.tryPinExisting(targetDir, ns, group, name, versionHash) {
+		return targetDir, func() { c.unpinDir(targetDir) }, nil
 	}
 	if c.client == nil {
-		return "", fmt.Errorf("%w: skill %q (%s/%s@%s) missing from local cache and skill client is nil",
+		return "", nil, fmt.Errorf("%w: skill %q (%s/%s@%s) missing from local cache and skill client is nil",
 			ErrConfigValidation, name, ns, group, versionHash)
 	}
 
 	sfKey := ns + "\x00" + group + "\x00" + name + "\x00" + versionHash
-	val, err, _ := c.sf.Do(sfKey, func() (any, error) {
+	ch := c.sf.DoChan(sfKey, func() (any, error) {
 		if info, statErr := os.Stat(targetDir); statErr == nil && info.IsDir() {
 			return targetDir, nil
 		}
@@ -120,7 +129,11 @@ func (c *skillCache) ensureCached(ctx context.Context, ns, group, name, versionH
 			}
 		}()
 
-		if err := c.client.DownloadSkill(ctx, ns, group, name, versionHash, tmpDir); err != nil {
+		// 与单个调用方的取消解耦，防止一个等待者取消连累同 flight 下的其他并发等待者。
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+
+		if err := c.client.DownloadSkill(dlCtx, ns, group, name, versionHash, tmpDir); err != nil {
 			return "", err
 		}
 		if err := validateExtractedDirNoEscape(tmpDir); err != nil {
@@ -143,11 +156,53 @@ func (c *skillCache) ensureCached(ctx context.Context, ns, group, name, versionH
 		cleanupTmp = false
 		return targetDir, nil
 	})
-	if err != nil {
-		return "", err
+
+	select {
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return "", nil, res.Err
+		}
+		dir := res.Val.(string)
+		c.mu.Lock()
+		c.pins[dir]++
+		delete(c.pendingDelete, dir)
+		c.latestVersion[skillCoordKey(ns, group, name)] = versionHash
+		c.mu.Unlock()
+		return dir, func() { c.unpinDir(dir) }, nil
 	}
-	c.recordVersion(ns, group, name, versionHash)
-	return val.(string), nil
+}
+
+func (c *skillCache) tryPinExisting(targetDir, ns, group, name, versionHash string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if info, err := os.Stat(targetDir); err == nil && info.IsDir() {
+		c.pins[targetDir]++
+		delete(c.pendingDelete, targetDir)
+		c.latestVersion[skillCoordKey(ns, group, name)] = versionHash
+		return true
+	}
+	return false
+}
+
+func (c *skillCache) unpinDir(dir string) {
+	shouldDelete := false
+	c.mu.Lock()
+	if c.pins[dir] > 1 {
+		c.pins[dir]--
+	} else {
+		delete(c.pins, dir)
+		if _, pending := c.pendingDelete[dir]; pending && c.refs[dir] == 0 && !c.isSnapshotProtectedLocked(dir) {
+			delete(c.pendingDelete, dir)
+			shouldDelete = true
+		}
+	}
+	c.mu.Unlock()
+	if shouldDelete {
+		c.evictKnownVersionByDir(dir)
+		_ = removeReadOnlyPath(dir)
+	}
 }
 
 // buildAppView 在同文件系统下使用硬链接树（失败回退只读拷贝）拼装单业务不可变只读视图，
@@ -199,6 +254,7 @@ func (c *skillCache) buildAppView(appID string, gen uint64, refs []skillRef) (vi
 func (c *skillCache) retainCacheDir(dir string) {
 	c.mu.Lock()
 	c.refs[dir]++
+	delete(c.pendingDelete, dir)
 	c.mu.Unlock()
 }
 
@@ -215,14 +271,30 @@ func (c *skillCache) releaseCacheDirs(dirs []string) {
 		}
 		delete(c.refs, dir)
 		if !c.isSnapshotProtectedLocked(dir) {
-			toRemove = append(toRemove, dir)
+			if c.pins[dir] > 0 {
+				c.pendingDelete[dir] = struct{}{}
+			} else {
+				toRemove = append(toRemove, dir)
+			}
 		}
 	}
 	c.mu.Unlock()
 
 	for _, dir := range toRemove {
+		c.evictKnownVersionByDir(dir)
 		_ = removeReadOnlyPath(dir)
 	}
+}
+
+func (c *skillCache) evictKnownVersionByDir(dir string) {
+	c.mu.Lock()
+	for k, ver := range c.latestVersion {
+		parts := strings.Split(k, "\x00")
+		if len(parts) == 3 && c.skillDirPath(parts[0], parts[1], parts[2], ver) == dir {
+			delete(c.latestVersion, k)
+		}
+	}
+	c.mu.Unlock()
 }
 
 func (c *skillCache) setSnapshotProtected(appID string, dirs []string) {
@@ -233,6 +305,7 @@ func (c *skillCache) setSnapshotProtected(appID string, dirs []string) {
 	for _, d := range dirs {
 		if d != "" {
 			next[d] = struct{}{}
+			delete(c.pendingDelete, d)
 		}
 	}
 	if len(next) == 0 {
@@ -245,12 +318,17 @@ func (c *skillCache) setSnapshotProtected(appID string, dirs []string) {
 			continue
 		}
 		if c.refs[oldDir] == 0 && !c.isSnapshotProtectedLocked(oldDir) {
-			toRemove = append(toRemove, oldDir)
+			if c.pins[oldDir] > 0 {
+				c.pendingDelete[oldDir] = struct{}{}
+			} else {
+				toRemove = append(toRemove, oldDir)
+			}
 		}
 	}
 	c.mu.Unlock()
 
 	for _, dir := range toRemove {
+		c.evictKnownVersionByDir(dir)
 		_ = removeReadOnlyPath(dir)
 	}
 }
@@ -291,16 +369,27 @@ func (r *AppRegistry) prepareAppSkills(
 	}
 
 	// 冷启动快照回退：优先按 skill_manifest 固定版本定位本地只读缓存，缺失时兜底同步拉取一次。
+	var pins []func()
+	releasePins := func() {
+		for _, fn := range pins {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+	defer releasePins()
+
 	if len(opts.pinnedSkills) > 0 {
 		refs := make([]skillRef, 0, len(opts.pinnedSkills))
 		for _, pinned := range opts.pinnedSkills {
 			if _, dupPublic := publicNames[pinned.Name]; dupPublic {
 				return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q conflicts with public skill", ErrConfigValidation, pinned.Name)
 			}
-			cacheDir, err := r.skillCache.ensureCached(ctx, pinned.Namespace, pinned.Group, pinned.Name, pinned.VersionHash)
+			cacheDir, unpin, err := r.skillCache.ensureCachedPinned(ctx, pinned.Namespace, pinned.Group, pinned.Name, pinned.VersionHash)
 			if err != nil {
 				return preparedSkills{}, fmt.Errorf("%w: restore pinned skill %q: %v", ErrConfigValidation, pinned.Name, err)
 			}
+			pins = append(pins, unpin)
 			ref := pinned
 			ref.CacheDir = cacheDir
 			refs = append(refs, ref)
@@ -352,10 +441,11 @@ func (r *AppRegistry) prepareAppSkills(
 			return preparedSkills{}, fmt.Errorf("%w: unknown skill %q (no skillSources configured)", ErrConfigValidation, skillName)
 		}
 
-		ref, err := r.resolveAndFetchSkill(ctx, skillName, sources, opts)
+		ref, unpin, err := r.resolveAndFetchSkill(ctx, skillName, sources, opts)
 		if err != nil {
 			return preparedSkills{}, err
 		}
+		pins = append(pins, unpin)
 		if isPublic {
 			return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q conflicts with public skill", ErrConfigValidation, skillName)
 		}
@@ -365,19 +455,30 @@ func (r *AppRegistry) prepareAppSkills(
 	return r.finalizePreparedSkills(appID, gen, refs)
 }
 
-func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string, sources []skillSourceSpec, opts buildOptions) (skillRef, error) {
+func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string, sources []skillSourceSpec, opts buildOptions) (skillRef, func(), error) {
 	var matched []skillRef
+	var matchPins []func()
+	releaseAll := func() {
+		for _, fn := range matchPins {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
 	var lastErr error
 
 	for _, ss := range sources {
+		if len(ss.Skills) > 0 && !slices.Contains(ss.Skills, skillName) {
+			continue
+		}
 		ns := r.resolveNamespace(ss.Namespace)
 		group := strings.TrimSpace(ss.Group)
 
-		// 非强制刷新时，优先命中本地已有已知版本缓存；若缺失或强制刷新，则同步调用 SkillClient 拉取。
+		// 非强制刷新时，优先命中本地已有已知版本缓存并即时 pin，防止 TOCTOU 删除。
 		if !opts.forceSkillRefresh {
 			if ver, ok := r.skillCache.knownVersion(ns, group, skillName); ok {
 				dir := r.skillCache.skillDirPath(ns, group, skillName, ver)
-				if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				if r.skillCache.tryPinExisting(dir, ns, group, skillName, ver) {
 					matched = append(matched, skillRef{
 						Namespace:   ns,
 						Group:       group,
@@ -385,6 +486,8 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 						VersionHash: ver,
 						CacheDir:    dir,
 					})
+					d := dir
+					matchPins = append(matchPins, func() { r.skillCache.unpinDir(d) })
 					continue
 				}
 			}
@@ -407,9 +510,10 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 			lastErr = fmt.Errorf("empty version returned for skill %q", skillName)
 			continue
 		}
-		cacheDir, err := r.skillCache.ensureCached(ctx, ns, group, skillName, ver)
+		cacheDir, unpin, err := r.skillCache.ensureCachedPinned(ctx, ns, group, skillName, ver)
 		if err != nil {
-			return skillRef{}, fmt.Errorf("%w: download skill %q: %v", ErrConfigValidation, skillName, err)
+			releaseAll()
+			return skillRef{}, nil, fmt.Errorf("%w: download skill %q: %v", ErrConfigValidation, skillName, err)
 		}
 		matched = append(matched, skillRef{
 			Namespace:   ns,
@@ -418,18 +522,21 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 			VersionHash: ver,
 			CacheDir:    cacheDir,
 		})
+		matchPins = append(matchPins, unpin)
 	}
 
 	if len(matched) == 0 {
+		releaseAll()
 		if lastErr != nil {
-			return skillRef{}, fmt.Errorf("%w: resolve skill %q: %v", ErrConfigValidation, skillName, lastErr)
+			return skillRef{}, nil, fmt.Errorf("%w: resolve skill %q: %v", ErrConfigValidation, skillName, lastErr)
 		}
-		return skillRef{}, fmt.Errorf("%w: skill %q not found in configured skillSources", ErrConfigValidation, skillName)
+		return skillRef{}, nil, fmt.Errorf("%w: skill %q not found in configured skillSources", ErrConfigValidation, skillName)
 	}
 	if len(matched) > 1 {
-		return skillRef{}, fmt.Errorf("%w: duplicate skill %q across multiple skillSources", ErrConfigValidation, skillName)
+		releaseAll()
+		return skillRef{}, nil, fmt.Errorf("%w: duplicate skill %q across multiple skillSources", ErrConfigValidation, skillName)
 	}
-	return matched[0], nil
+	return matched[0], matchPins[0], nil
 }
 
 func (r *AppRegistry) finalizePreparedSkills(appID string, gen uint64, refs []skillRef) (preparedSkills, error) {

@@ -252,17 +252,9 @@ func (s *SessionService) StartRun(ctx context.Context, appID, userID string, req
 		return nil, err
 	}
 
-	rt, profile, releaseRT, err := s.resolveReadyProfile(ctx, appID, agentID, ErrNotFound)
+	rt, profile, release, err := s.resolveReadyProfile(ctx, appID, agentID, ErrNotFound)
 	if err != nil {
 		return nil, err
-	}
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			if releaseRT != nil {
-				releaseRT()
-			}
-		})
 	}
 	if err := s.admitRun(ctx, appID, userID, profile); err != nil {
 		release()
@@ -327,17 +319,9 @@ func (s *SessionService) StartSessionRun(ctx context.Context, appID, userID, ses
 		return nil, err
 	}
 
-	rt, profile, releaseRT, err := s.resolveReadyProfile(ctx, appID, rec.AgentID, ErrProfileUnavailable)
+	rt, profile, release, err := s.resolveReadyProfile(ctx, appID, rec.AgentID, ErrProfileUnavailable)
 	if err != nil {
 		return nil, err
-	}
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			if releaseRT != nil {
-				releaseRT()
-			}
-		})
 	}
 	if s.isSessionBusy(sessionID) {
 		release()
@@ -882,13 +866,24 @@ func (s *SessionService) checkDepsReady() error {
 
 func (s *SessionService) acquireRuntime(appID string) (*runtime.Runtime, func(), error) {
 	if s.deps.AcquireRuntime != nil {
-		return s.deps.AcquireRuntime(appID)
+		rt, rel, err := s.deps.AcquireRuntime(appID)
+		if err != nil {
+			return nil, nil, err
+		}
+		var once sync.Once
+		return rt, func() {
+			once.Do(func() {
+				if rel != nil {
+					rel()
+				}
+			})
+		}, nil
 	}
 	if s.deps.GetRuntime == nil {
 		return nil, nil, ErrNotImplemented
 	}
 	rt, err := s.deps.GetRuntime(appID)
-	return rt, nil, err
+	return rt, func() {}, err
 }
 
 // admitRun 在入口执行业务启用态、allowed_models 白名单、日配额前置核验与四级速率/并发准入。

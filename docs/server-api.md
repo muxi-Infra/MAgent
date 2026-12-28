@@ -402,7 +402,7 @@ sequenceDiagram
 ```
 
 - **关键字段枚举**：
-  - `config_source`：`"live"`（实时源正常装配）或 `"snapshot"`（冷启动因 Nacos 故障回退至 MySQL `last_known_good` 快照）。
+  - `config_source`：`"live"`（实时源正常装配）、`"snapshot"`（冷启动因 Nacos 故障回退至 MySQL `last_known_good` 快照）或 `"none"`（业务尚未激活任何配置或冷启降级亦无可用快照）。
   - `degraded`：当 `config_source == "snapshot"`，或冷启动期存在 `optional: false` 的 MCP Server `ready == false` 时为 `true`；全部恢复后自动置回 `false`。
 
 ---

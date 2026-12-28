@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -170,13 +171,13 @@ func translateRegistryReadyErr(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, registry.ErrProfileUnavailable):
-		return service.ErrProfileUnavailable
+		return fmt.Errorf("%w: %v", service.ErrProfileUnavailable, err)
 	case errors.Is(err, registry.ErrMCPUnavailable):
-		return service.ErrMCPUnavailable
+		return fmt.Errorf("%w: %v", service.ErrMCPUnavailable, err)
 	case errors.Is(err, registry.ErrForbidden):
-		return service.ErrForbidden
+		return fmt.Errorf("%w: %v", service.ErrForbidden, err)
 	case errors.Is(err, registry.ErrNotFound):
-		return service.ErrNotFound
+		return fmt.Errorf("%w: %v", service.ErrNotFound, err)
 	default:
 		return err
 	}

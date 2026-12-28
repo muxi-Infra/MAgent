@@ -326,7 +326,7 @@ func TestRunServerLifecycleGracefulDrainAndSandboxCleanup(t *testing.T) {
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	cfg := validTestServeConfig(t)
-	cfg.ShellBerth.IdleAccountDays = 30
+	cfg.Sandbox.ShellBerth.IdleAccountDays = 30
 	fixedNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 
 	st := newFakeServerStore()

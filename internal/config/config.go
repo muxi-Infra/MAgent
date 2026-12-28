@@ -39,7 +39,14 @@ const (
 	defaultOSSRegion              = "us-east-1"
 	defaultOSSTimeout             = 30 * time.Second
 	defaultShellBerthTimeout      = 30 * time.Second
+	defaultLocalSandboxTimeout    = 30 * time.Second
 	defaultSandboxIdleAccountDays = 30
+)
+
+const (
+	SandboxProviderNone       = ""
+	SandboxProviderShellBerth = "shellberth"
+	SandboxProviderLocal      = "local"
 )
 
 // ServerConfig 描述 HTTP 服务监听、停机窗口、管理令牌、主密钥与统一计日时区配置。
@@ -106,6 +113,19 @@ type ShellBerthConfig struct {
 	IdleAccountDays int           `yaml:"idleAccountDays"`
 }
 
+// LocalSandboxConfig 描述本地开发与测试使用的隔离目录沙箱配置。
+type LocalSandboxConfig struct {
+	RootDir string        `yaml:"rootDir"`
+	Timeout time.Duration `yaml:"timeout"`
+}
+
+// SandboxConfig 描述统一沙箱配置，按 provider 路由至云端 ShellBerth 或本地开发沙箱。
+type SandboxConfig struct {
+	Provider   string             `yaml:"provider"`
+	ShellBerth ShellBerthConfig   `yaml:"shellBerth"`
+	Local      LocalSandboxConfig `yaml:"local"`
+}
+
 // SSRFConfig 描述出站请求允许与禁止的域名及网段规则。
 type SSRFConfig struct {
 	AllowedDomains []string `yaml:"allowedDomains"`
@@ -129,16 +149,16 @@ type LimitsConfig struct {
 
 // Config 描述中台进程启动所需的平台级静态配置。
 type Config struct {
-	Server          ServerConfig     `yaml:"server"`
-	MySQL           MySQLConfig      `yaml:"mysql"`
-	Nacos           NacosConfig      `yaml:"nacos"`
-	OSS             OSSConfig        `yaml:"oss"`
-	ShellBerth      ShellBerthConfig `yaml:"shellBerth"`
-	SSRF            SSRFConfig       `yaml:"ssrf"`
-	Limits          LimitsConfig     `yaml:"limits"`
-	ModelsFile      string           `yaml:"modelsFile"`
-	DefaultProvider string           `yaml:"defaultProvider"`
-	DefaultModel    string           `yaml:"defaultModel"`
+	Server          ServerConfig  `yaml:"server"`
+	MySQL           MySQLConfig   `yaml:"mysql"`
+	Nacos           NacosConfig   `yaml:"nacos"`
+	OSS             OSSConfig     `yaml:"oss"`
+	Sandbox         SandboxConfig `yaml:"sandbox"`
+	SSRF            SSRFConfig    `yaml:"ssrf"`
+	Limits          LimitsConfig  `yaml:"limits"`
+	ModelsFile      string        `yaml:"modelsFile"`
+	DefaultProvider string        `yaml:"defaultProvider"`
+	DefaultModel    string        `yaml:"defaultModel"`
 }
 
 // Default 返回带默认值的配置对象。
@@ -171,11 +191,14 @@ func (c *Config) ApplyDefaults() {
 	if c.OSS.Timeout <= 0 {
 		c.OSS.Timeout = defaultOSSTimeout
 	}
-	if c.ShellBerth.Timeout <= 0 {
-		c.ShellBerth.Timeout = defaultShellBerthTimeout
+	if c.Sandbox.ShellBerth.Timeout <= 0 {
+		c.Sandbox.ShellBerth.Timeout = defaultShellBerthTimeout
 	}
-	if c.ShellBerth.IdleAccountDays <= 0 {
-		c.ShellBerth.IdleAccountDays = defaultSandboxIdleAccountDays
+	if c.Sandbox.ShellBerth.IdleAccountDays <= 0 {
+		c.Sandbox.ShellBerth.IdleAccountDays = defaultSandboxIdleAccountDays
+	}
+	if c.Sandbox.Local.Timeout <= 0 {
+		c.Sandbox.Local.Timeout = defaultLocalSandboxTimeout
 	}
 	if c.Limits.ApprovalTimeout <= 0 {
 		c.Limits.ApprovalTimeout = defaultApprovalTimeout
@@ -226,11 +249,16 @@ func (c *Config) Validate() error {
 	if err := c.Server.validateKeyVersions(); err != nil {
 		return err
 	}
-	if c.ShellBerth.Timeout <= 0 || c.ShellBerth.IdleAccountDays <= 0 || c.Nacos.SkillTTL <= 0 || c.OSS.Timeout <= 0 {
-		return fmt.Errorf("config: oss.timeout, shellBerth.timeout, shellBerth.idleAccountDays and nacos.skillTTL must be positive")
+	switch c.Sandbox.Provider {
+	case SandboxProviderNone, SandboxProviderShellBerth, SandboxProviderLocal:
+	default:
+		return fmt.Errorf("config: invalid sandbox.provider (must be \"\", %q or %q)", SandboxProviderShellBerth, SandboxProviderLocal)
 	}
-	if c.ShellBerth.BaseURL != "" && !validHTTPURL(c.ShellBerth.BaseURL) {
-		return fmt.Errorf("config: invalid shellBerth.baseUrl")
+	if c.Sandbox.ShellBerth.Timeout <= 0 || c.Sandbox.ShellBerth.IdleAccountDays <= 0 || c.Sandbox.Local.Timeout <= 0 || c.Nacos.SkillTTL <= 0 || c.OSS.Timeout <= 0 {
+		return fmt.Errorf("config: oss.timeout, sandbox.shellBerth.timeout, sandbox.shellBerth.idleAccountDays, sandbox.local.timeout and nacos.skillTTL must be positive")
+	}
+	if c.Sandbox.ShellBerth.BaseURL != "" && !validHTTPURL(c.Sandbox.ShellBerth.BaseURL) {
+		return fmt.Errorf("config: invalid sandbox.shellBerth.baseUrl")
 	}
 	if c.OSS.Endpoint != "" && !validHTTPURL(c.OSS.Endpoint) {
 		return fmt.Errorf("config: invalid oss.endpoint")
@@ -311,8 +339,10 @@ func (c *Config) expandStringFields() {
 		&c.OSS.AccessKeyID,
 		&c.OSS.AccessKeySecret,
 		&c.OSS.Prefix,
-		&c.ShellBerth.BaseURL,
-		&c.ShellBerth.AdminKey,
+		&c.Sandbox.Provider,
+		&c.Sandbox.ShellBerth.BaseURL,
+		&c.Sandbox.ShellBerth.AdminKey,
+		&c.Sandbox.Local.RootDir,
 		&c.ModelsFile,
 		&c.DefaultProvider,
 		&c.DefaultModel,
@@ -416,8 +446,20 @@ func (c *Config) ValidateForServe() error {
 			return fmt.Errorf("config: invalid oss.endpoint")
 		}
 	}
-	if (strings.TrimSpace(c.ShellBerth.BaseURL) != "") != (strings.TrimSpace(c.ShellBerth.AdminKey) != "") {
-		return fmt.Errorf("config: shellBerth requires both baseUrl and adminKey when enabled")
+	hasShellBerth := strings.TrimSpace(c.Sandbox.ShellBerth.BaseURL) != "" || strings.TrimSpace(c.Sandbox.ShellBerth.AdminKey) != ""
+	switch c.Sandbox.Provider {
+	case SandboxProviderNone:
+		if hasShellBerth {
+			return fmt.Errorf("config: sandbox.shellBerth is configured but sandbox.provider is empty; set sandbox.provider to %q explicitly", SandboxProviderShellBerth)
+		}
+	case SandboxProviderShellBerth:
+		if strings.TrimSpace(c.Sandbox.ShellBerth.BaseURL) == "" || strings.TrimSpace(c.Sandbox.ShellBerth.AdminKey) == "" {
+			return fmt.Errorf("config: sandbox.shellBerth requires both baseUrl and adminKey when sandbox.provider is %q", SandboxProviderShellBerth)
+		}
+	case SandboxProviderLocal:
+		if hasShellBerth {
+			return fmt.Errorf("config: sandbox.shellBerth cannot be set when sandbox.provider is %q", SandboxProviderLocal)
+		}
 	}
 	if strings.TrimSpace(c.Nacos.ServerAddr) != "" && strings.TrimSpace(c.Nacos.CacheDir) == "" {
 		return fmt.Errorf("config: nacos.cacheDir is required when nacos.serverAddr is set")
@@ -526,7 +568,7 @@ func (c Config) EffectiveSSRF() SSRFConfig {
 	for item := range strings.SplitSeq(c.Nacos.ServerAddr, ",") {
 		addHostIP(extractEndpointHost(item))
 	}
-	addHostIP(extractEndpointHost(c.ShellBerth.BaseURL))
+	addHostIP(extractEndpointHost(c.Sandbox.ShellBerth.BaseURL))
 	addHostIP(extractEndpointHost(c.OSS.Endpoint))
 	return out
 }

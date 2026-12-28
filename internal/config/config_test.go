@@ -106,7 +106,9 @@ func TestServerDefaultsAndExample(t *testing.T) {
 	}
 	for _, c := range []Config{Default(), cfg} {
 		if c.Server.Timezone != "Asia/Shanghai" || c.Server.ActiveKeyVersion != "v1" ||
-			c.Nacos.SkillTTL != 5*time.Minute || c.ShellBerth.Timeout != 30*time.Second || c.ShellBerth.IdleAccountDays != 30 ||
+			c.Nacos.SkillTTL != 5*time.Minute || c.Sandbox.Provider != SandboxProviderNone ||
+			c.Sandbox.ShellBerth.Timeout != 30*time.Second || c.Sandbox.ShellBerth.IdleAccountDays != 30 ||
+			c.Sandbox.Local.Timeout != 30*time.Second ||
 			c.OSS.EffectiveRegion() != "us-east-1" || !c.OSS.UsePathStyle() || c.OSS.Timeout != 30*time.Second ||
 			c.Limits.MCPToolTimeout != 30*time.Second || c.Limits.MaxMCPToolTimeout != time.Minute ||
 			c.Limits.MaxMCPResponseBytes != 5<<20 || c.Limits.ApprovalTimeout != 2*time.Minute ||
@@ -166,13 +168,13 @@ func TestOptionalDependenciesAndLimits(t *testing.T) {
 	for _, raw := range []string{"ftp://example.com", "https:///path", "https://:443", "http://user:secret@host",
 		"https://host/\nsecret", " https://host", "https://host/\u0080", "https://host/%xxsecret"} {
 		t.Setenv("TEST_SHELL_URL", raw)
-		_, err := Load(configFile(t, "shellBerth: {baseUrl: \"$TEST_SHELL_URL\"}"))
-		if err == nil || err.Error() != "config: invalid shellBerth.baseUrl" {
+		_, err := Load(configFile(t, "sandbox: {shellBerth: {baseUrl: \"$TEST_SHELL_URL\"}}"))
+		if err == nil || err.Error() != "config: invalid sandbox.shellBerth.baseUrl" {
 			t.Errorf("expected sanitized endpoint error, got %v", err)
 		}
 	}
 	for _, raw := range []string{"https://shell.example.com/v1", "http://localhost:8080"} {
-		if _, err := Load(configFile(t, "shellBerth: {baseUrl: "+raw+"}")); err != nil {
+		if _, err := Load(configFile(t, "sandbox: {shellBerth: {baseUrl: "+raw+"}}")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,21 +182,24 @@ func TestOptionalDependenciesAndLimits(t *testing.T) {
 
 func TestValidatePlatformLimits(t *testing.T) {
 	cases := map[string]func(*Config){
-		"local":        func(c *Config) { c.Server.Timezone = "Local" },
-		"tool cap":     func(c *Config) { c.Limits.MaxMCPToolTimeout = time.Minute + 1 },
-		"response cap": func(c *Config) { c.Limits.MaxMCPResponseBytes = 5<<20 + 1 },
-		"timeout":      func(c *Config) { c.ShellBerth.Timeout = 0 },
-		"idle":         func(c *Config) { c.ShellBerth.IdleAccountDays = -1 },
-		"ttl":          func(c *Config) { c.Nacos.SkillTTL = 0 },
-		"allowed":      func(c *Config) { c.SSRF.AllowedCIDRs = []string{"10.0.0.0/8", "bad"} },
-		"blocked":      func(c *Config) { c.SSRF.BlockedCIDRs = []string{"::/129"} },
-		"4in6-short":   func(c *Config) { c.SSRF.AllowedCIDRs = []string{"::ffff:10.20.0.0/16"} },
-		"active":       func(c *Config) { c.Server.ActiveKeyVersion = "v2" },
-		"empty":        func(c *Config) { c.Server.ActiveKeyVersion = "" },
-		"unknown":      func(c *Config) { c.Server.MasterKeys = map[string]string{"v2": "key"} },
-		"colon":        func(c *Config) { c.Server.MasterKeys = map[string]string{"v1": "key", "v:2": "old"} },
-		"space":        func(c *Config) { c.Server.ActiveKeyVersion = "v 1" },
-		"empty key":    func(c *Config) { c.Server.MasterKeys = map[string]string{"v1": "  "} },
+		"local":         func(c *Config) { c.Server.Timezone = "Local" },
+		"tool cap":      func(c *Config) { c.Limits.MaxMCPToolTimeout = time.Minute + 1 },
+		"response cap":  func(c *Config) { c.Limits.MaxMCPResponseBytes = 5<<20 + 1 },
+		"timeout":       func(c *Config) { c.Sandbox.ShellBerth.Timeout = 0 },
+		"idle":          func(c *Config) { c.Sandbox.ShellBerth.IdleAccountDays = -1 },
+		"local timeout": func(c *Config) { c.Sandbox.Local.Timeout = 0 },
+		"provider":      func(c *Config) { c.Sandbox.Provider = "docker" },
+		"provider pad":  func(c *Config) { c.Sandbox.Provider = " local " },
+		"ttl":           func(c *Config) { c.Nacos.SkillTTL = 0 },
+		"allowed":       func(c *Config) { c.SSRF.AllowedCIDRs = []string{"10.0.0.0/8", "bad"} },
+		"blocked":       func(c *Config) { c.SSRF.BlockedCIDRs = []string{"::/129"} },
+		"4in6-short":    func(c *Config) { c.SSRF.AllowedCIDRs = []string{"::ffff:10.20.0.0/16"} },
+		"active":        func(c *Config) { c.Server.ActiveKeyVersion = "v2" },
+		"empty":         func(c *Config) { c.Server.ActiveKeyVersion = "" },
+		"unknown":       func(c *Config) { c.Server.MasterKeys = map[string]string{"v2": "key"} },
+		"colon":         func(c *Config) { c.Server.MasterKeys = map[string]string{"v1": "key", "v:2": "old"} },
+		"space":         func(c *Config) { c.Server.ActiveKeyVersion = "v 1" },
+		"empty key":     func(c *Config) { c.Server.MasterKeys = map[string]string{"v1": "  "} },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -219,7 +224,15 @@ func TestValidatePlatformLimits(t *testing.T) {
 			t.Errorf("valid domain %q rejected: %v", good, err)
 		}
 	}
-	for _, bad := range []string{"nacos: {skillTTL: -5s}", "shellBerth: {timeout: 0s}", "shellBerth: {idleAccountDays: -1}", "limits: {maxMcpToolTimeout: 61s}"} {
+	for _, bad := range []string{
+		"nacos: {skillTTL: -5s}",
+		"sandbox: {provider: unknown}",
+		"sandbox: {provider: ' local'}",
+		"sandbox: {shellBerth: {timeout: 0s}}",
+		"sandbox: {shellBerth: {idleAccountDays: -1}}",
+		"sandbox: {local: {timeout: 0s}}",
+		"limits: {maxMcpToolTimeout: 61s}",
+	} {
 		if _, err := Load(configFile(t, bad)); err == nil {
 			t.Errorf("invalid YAML accepted: %s", bad)
 		}
@@ -233,7 +246,7 @@ func TestEffectiveSSRFMergesInfraIPs(t *testing.T) {
 	cfg.SSRF.BlockedCIDRs = []string{"10.0.0.1/32"}
 	cfg.MySQL.DSN = "user:pass@tcp(10.0.0.10:3306)/magent?parseTime=true"
 	cfg.Nacos.ServerAddr = "10.0.0.20:8848, http://[fd12::34]:8848, nacos.internal:8848, 10.0.0.1:8848"
-	cfg.ShellBerth.BaseURL = "http://10.0.0.30:8090"
+	cfg.Sandbox.ShellBerth.BaseURL = "http://10.0.0.30:8090"
 	cfg.OSS.Endpoint = "https://10.0.0.40:9000"
 
 	eff := cfg.EffectiveSSRF()
@@ -288,7 +301,7 @@ func TestResolveMasterKeysAndRedaction(t *testing.T) {
 mysql: {dsn: secret-dsn}
 nacos: {username: user, password: secret-password, accessKey: secret-access, secretKey: secret-nacos}
 oss: {accessKeyId: secret-id, accessKeySecret: secret-oss}
-shellBerth: {adminKey: secret-shell}`))
+sandbox: {shellBerth: {adminKey: secret-shell}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,10 +492,52 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 		t.Fatal("incomplete OSS config should fail ValidateForServe")
 	}
 
+	// 沙箱配置组合校验：provider 与 shellBerth 字段必须语义自洽。
+	ambiguousNone := cfg
+	ambiguousNone.Sandbox.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	if err := ambiguousNone.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "sandbox.provider") {
+		t.Fatalf("empty provider with shellBerth.baseUrl should fail ValidateForServe, got: %v", err)
+	}
+	ambiguousNoneKey := cfg
+	ambiguousNoneKey.Sandbox.ShellBerth.AdminKey = "sb-key"
+	if err := ambiguousNoneKey.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "sandbox.provider") {
+		t.Fatalf("empty provider with shellBerth.adminKey should fail ValidateForServe, got: %v", err)
+	}
+
 	halfSB := cfg
-	halfSB.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	halfSB.Sandbox.Provider = SandboxProviderShellBerth
+	halfSB.Sandbox.ShellBerth.BaseURL = "http://shellberth.internal:9000"
 	if err := halfSB.ValidateForServe(); err == nil {
-		t.Fatal("incomplete ShellBerth config should fail ValidateForServe")
+		t.Fatal("shellberth provider missing adminKey should fail ValidateForServe")
+	}
+	halfSBKey := cfg
+	halfSBKey.Sandbox.Provider = SandboxProviderShellBerth
+	halfSBKey.Sandbox.ShellBerth.AdminKey = "sb-key"
+	if err := halfSBKey.ValidateForServe(); err == nil {
+		t.Fatal("shellberth provider missing baseUrl should fail ValidateForServe")
+	}
+	fullSB := cfg
+	fullSB.Sandbox.Provider = SandboxProviderShellBerth
+	fullSB.Sandbox.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	fullSB.Sandbox.ShellBerth.AdminKey = "sb-key"
+	if err := fullSB.ValidateForServe(); err != nil {
+		t.Fatalf("valid shellberth serve config failed: %v", err)
+	}
+
+	localCfg := cfg
+	localCfg.Sandbox.Provider = SandboxProviderLocal
+	if err := localCfg.ValidateForServe(); err != nil {
+		t.Fatalf("valid local sandbox serve config failed: %v", err)
+	}
+	mixedLocal := localCfg
+	mixedLocal.Sandbox.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	if err := mixedLocal.ValidateForServe(); err == nil {
+		t.Fatal("local provider with shellBerth.baseUrl should fail ValidateForServe")
+	}
+	mixedLocalKey := localCfg
+	mixedLocalKey.Sandbox.ShellBerth.AdminKey = "sb-key"
+	if err := mixedLocalKey.ValidateForServe(); err == nil {
+		t.Fatal("local provider with shellBerth.adminKey should fail ValidateForServe")
 	}
 
 	// 模型目录：maxTokens > contextWindow 与非法 thinkingLevelMap key 必须拒绝。
@@ -538,5 +593,36 @@ func TestOSSConfigDefaultsEnvAndValidation(t *testing.T) {
 		if _, err := Load(configFile(t, raw)); err == nil {
 			t.Errorf("expected rejection of invalid OSS YAML %q", raw)
 		}
+	}
+}
+
+func TestSandboxConfigEnvExpansion(t *testing.T) {
+	t.Setenv("TEST_SANDBOX_PROVIDER", "local")
+	t.Setenv("TEST_SANDBOX_ROOT", "/tmp/magent-local-test")
+	t.Setenv("TEST_SB_URL", "https://sb.example.com")
+	t.Setenv("TEST_SB_KEY", "sb-secret")
+
+	cfg, err := Load(configFile(t, `sandbox:
+  provider: "${TEST_SANDBOX_PROVIDER}"
+  shellBerth:
+    baseUrl: "${TEST_SB_URL}"
+    adminKey: "${TEST_SB_KEY}"
+    timeout: 45s
+    idleAccountDays: 14
+  local:
+    rootDir: "${TEST_SANDBOX_ROOT}"
+    timeout: 20s
+`))
+	if err != nil {
+		t.Fatalf("Load sandbox config failed: %v", err)
+	}
+	if cfg.Sandbox.Provider != SandboxProviderLocal ||
+		cfg.Sandbox.Local.RootDir != "/tmp/magent-local-test" ||
+		cfg.Sandbox.Local.Timeout != 20*time.Second ||
+		cfg.Sandbox.ShellBerth.BaseURL != "https://sb.example.com" ||
+		cfg.Sandbox.ShellBerth.AdminKey != "sb-secret" ||
+		cfg.Sandbox.ShellBerth.Timeout != 45*time.Second ||
+		cfg.Sandbox.ShellBerth.IdleAccountDays != 14 {
+		t.Fatalf("unexpected sandbox config: %+v", cfg.Sandbox)
 	}
 }

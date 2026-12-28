@@ -226,7 +226,7 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runSandboxCleanupLoop(bgCtx, cleaner, cfg.ShellBerth.IdleAccountDays, interval, nowFn, logger)
+			runSandboxCleanupLoop(bgCtx, cleaner, cfg.Sandbox.ShellBerth.IdleAccountDays, interval, nowFn, logger)
 		}()
 	}
 
@@ -432,11 +432,11 @@ func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps
 	if deps.WorkspaceProvider != nil || deps.SandboxCleaner != nil {
 		return deps.WorkspaceProvider, deps.SandboxCleaner, nil
 	}
-	if strings.TrimSpace(cfg.ShellBerth.BaseURL) == "" {
+	if strings.TrimSpace(cfg.Sandbox.ShellBerth.BaseURL) == "" {
 		return nil, nil, nil
 	}
-	sandboxClient := &http.Client{Timeout: cfg.ShellBerth.Timeout}
-	wsProvider, err := sandbox.NewShellBerthProvider(cfg.ShellBerth, st, sandboxClient)
+	sandboxClient := &http.Client{Timeout: cfg.Sandbox.ShellBerth.Timeout}
+	wsProvider, err := sandbox.NewShellBerthProvider(cfg.Sandbox.ShellBerth, st, sandboxClient)
 	if err != nil {
 		return nil, nil, fmt.Errorf("init sandbox provider: %w", err)
 	}

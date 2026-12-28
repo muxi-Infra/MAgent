@@ -37,11 +37,18 @@ oss:
   forcePathStyle: true
   timeout: 30s
 
-shellBerth:
-  baseUrl: "${SHELLBERTH_BASE_URL}"
-  adminKey: "${SHELLBERTH_ADMIN_KEY}"
-  timeout: 30s
-  idleAccountDays: 30
+sandbox:
+  # 沙箱提供方：留空表示禁用；shellberth 接入云端沙箱网关；local 启用本地隔离目录（仅限开发与测试）。
+  provider: ""
+  shellBerth:
+    baseUrl: "${SHELLBERTH_BASE_URL}"
+    adminKey: "${SHELLBERTH_ADMIN_KEY}"
+    timeout: 30s
+    idleAccountDays: 30
+  local:
+    # 留空时默认在系统临时目录下创建 magent-sandbox 子目录。
+    rootDir: ""
+    timeout: 30s
 
 ssrf:
   allowedDomains: [api.openai.com, api.deepseek.com]

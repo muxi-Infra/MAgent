@@ -158,6 +158,8 @@ var domainErrorTable = []mappedError{
 	{target: registry.ErrNotFound, status: http.StatusNotFound, code: "not_found"},
 	{target: registry.ErrConfigValidation, status: http.StatusUnprocessableEntity, code: "config_validation_failed"},
 	{target: registry.ErrInvalidEndpointURL, status: http.StatusUnprocessableEntity, code: "invalid_endpoint_url"},
+	{target: registry.ErrProfileUnavailable, status: http.StatusConflict, code: "agent_profile_unavailable"},
+	{target: registry.ErrMCPUnavailable, status: http.StatusServiceUnavailable, code: "mcp_unavailable"},
 	{target: registry.ErrNotReady, status: http.StatusServiceUnavailable, code: "service_unavailable"},
 	{target: service.ErrInvalidArgument, status: http.StatusBadRequest, code: "invalid_argument"},
 	{target: service.ErrForbidden, status: http.StatusForbidden, code: "forbidden"},

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -87,8 +88,11 @@ func main() {
 		GetRuntime: func(appID string) (*runtime.Runtime, error) {
 			return reg.GetRuntime(appID)
 		},
+		AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
+			return reg.AcquireRuntime(appID)
+		},
 		CheckAgentReady: func(ctx context.Context, appID, agentID string) error {
-			return reg.CheckAgentReady(ctx, appID, agentID)
+			return translateRegistryReadyErr(reg.CheckAgentReady(ctx, appID, agentID))
 		},
 	})
 	reg = registry.NewAppRegistry(registry.RegistryDependencies{
@@ -159,5 +163,22 @@ func main() {
 	}
 	if exitCode != 0 {
 		os.Exit(exitCode)
+	}
+}
+
+func translateRegistryReadyErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, registry.ErrProfileUnavailable):
+		return fmt.Errorf("%w: %v", service.ErrProfileUnavailable, err)
+	case errors.Is(err, registry.ErrMCPUnavailable):
+		return fmt.Errorf("%w: %v", service.ErrMCPUnavailable, err)
+	case errors.Is(err, registry.ErrForbidden):
+		return fmt.Errorf("%w: %v", service.ErrForbidden, err)
+	case errors.Is(err, registry.ErrNotFound):
+		return fmt.Errorf("%w: %v", service.ErrNotFound, err)
+	default:
+		return err
 	}
 }

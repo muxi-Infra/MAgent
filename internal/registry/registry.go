@@ -5,13 +5,21 @@ package registry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/internal/auth"
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/storage"
+	"github.com/muxi-Infra/MAgent/pkg/agent"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
+	"github.com/muxi-Infra/MAgent/pkg/runtime/tools"
 )
 
 var (
@@ -21,7 +29,23 @@ var (
 	ErrForbidden          = errors.New("registry: forbidden")
 	ErrConfigValidation   = errors.New("registry: config validation failed")
 	ErrInvalidEndpointURL = errors.New("registry: invalid endpoint url")
+	ErrProfileUnavailable = errors.New("registry: agent profile unavailable")
+	ErrMCPUnavailable     = errors.New("registry: mcp unavailable")
 	ErrNotReady           = errors.New("registry: not ready")
+)
+
+const (
+	configSourceLive     = "live"
+	configSourceSnapshot = "snapshot"
+	configSourceNone     = "none"
+
+	capabilityScopePublic    = "public"
+	capabilityScopePrivate   = "private"
+	capabilitySourcePlatform = "platform"
+	capabilitySourceNacos    = "nacos"
+	capabilitySourceBuiltin  = "builtin"
+	capabilitySourceMCP      = "mcp"
+	capabilitySourceSandbox  = "sandbox"
 )
 
 // ConfigClient 抽象对接 Nacos Config 中心的配置拉取与热推监听（生产 Nacos SDK 与测试 fake 共用）。
@@ -46,6 +70,9 @@ type RegistryDependencies struct {
 	HTTPClient        *http.Client
 	WorkspaceProvider runtime.WorkspaceProvider
 	Offload           storage.OffloadService
+	PublicSkills      runtime.SkillRegistry
+	PublicSkillMounts []runtime.WorkspaceMount
+	PlatformTools     []agent.Tool
 	ConfigClient      ConfigClient
 	SkillClient       SkillRegistryClient
 }
@@ -180,87 +207,476 @@ type ToolSummary = CapabilitySummary
 // AppRegistry 维护 app_id -> *runtime.Runtime 隔离池与全部配置/业务治理逻辑。
 type AppRegistry struct {
 	deps RegistryDependencies
+
+	catalogMu sync.RWMutex
+	catalog   *config.ModelCatalog
+
+	skillCache   *skillCache
+	ownsCacheDir bool
+	cacheDir     string
+	hub          *listenHub
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+
+	mu      sync.RWMutex
+	started bool
+	closed  bool
+	apps    map[string]*appSlot
+	retired map[*runtimeEntry]struct{}
+
+	nowFn func() time.Time
 }
 
 // NewAppRegistry 创建多业务隔离注册池与控制面模块。
 func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
-	return &AppRegistry{deps: deps}
+	deps.Config.ApplyDefaults()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
+	cacheDir := strings.TrimSpace(deps.Config.Nacos.CacheDir)
+	ownsCacheDir := false
+	if cacheDir == "" {
+		if tmp, err := os.MkdirTemp("", "magent-registry-cache-*"); err == nil {
+			cacheDir, ownsCacheDir = tmp, true
+		}
+	}
+	return &AppRegistry{
+		deps:         deps,
+		skillCache:   newSkillCache(cacheDir, deps.SkillClient),
+		ownsCacheDir: ownsCacheDir,
+		cacheDir:     cacheDir,
+		hub:          newListenHub(deps.ConfigClient),
+		bgCtx:        bgCtx,
+		bgCancel:     bgCancel,
+		apps:         make(map[string]*appSlot),
+		retired:      make(map[*runtimeEntry]struct{}),
+		nowFn:        time.Now,
+	}
+}
+
+func (r *AppRegistry) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *AppRegistry) isClosed() bool {
+	r.mu.RLock()
+	closed := r.closed
+	r.mu.RUnlock()
+	return closed
+}
+
+func (r *AppRegistry) ensureCatalog() (*config.ModelCatalog, error) {
+	r.catalogMu.RLock()
+	cat := r.catalog
+	r.catalogMu.RUnlock()
+	if cat != nil {
+		return cat, nil
+	}
+	r.catalogMu.Lock()
+	defer r.catalogMu.Unlock()
+	if r.catalog != nil {
+		return r.catalog, nil
+	}
+	loaded, err := config.LoadModelCatalog(r.deps.Config.ModelsFile)
+	if err != nil {
+		return nil, fmt.Errorf("registry: load model catalog: %w", err)
+	}
+	r.catalog = loaded
+	return loaded, nil
 }
 
 // Start 执行冷启动全量装配（配置容灾回退 snapshots，必填 MCP 不可达时降级拉起并后台重连）。
+// 仅全局基础设施（模型目录加载、MySQL 查询）失败时返回致命错误；单业务故障隔离不阻断进程启动。
 func (r *AppRegistry) Start(ctx context.Context) error {
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := r.ensureCatalog(); err != nil {
+		return err
+	}
+	if r.deps.Store != nil {
+		apps, err := r.deps.Store.ListActiveApps(ctx)
+		if err != nil {
+			return fmt.Errorf("registry: list active apps on cold start: %w", err)
+		}
+		for _, app := range apps {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if app.ActiveConfigID != nil {
+				r.coldStartApp(ctx, app)
+			}
+		}
+	}
+	r.mu.Lock()
+	r.started = true
+	r.mu.Unlock()
+	return nil
 }
 
-// CreateApp 开通业务线，验证 SSRF 并加密落库。
-func (r *AppRegistry) CreateApp(_ context.Context, _ CreateAppInput) (CreateAppResult, error) {
-	return CreateAppResult{}, ErrNotImplemented
-}
+// coldStartApp 执行单个业务线的冷启动分级容灾装配。
+func (r *AppRegistry) coldStartApp(ctx context.Context, app storage.App) {
+	slot := r.getOrCreateSlot(app.AppID)
+	slot.opMu.Lock()
+	defer slot.opMu.Unlock()
 
-// ListApps 分页查询已入驻业务脱敏档案。
-func (r *AppRegistry) ListApps(_ context.Context, _ storage.AppFilter) ([]storage.AppView, int, error) {
-	return nil, 0, ErrNotImplemented
-}
+	if app.ActiveConfigID == nil {
+		return
+	}
+	configID := *app.ActiveConfigID
 
-// PatchApp 局部更新业务配置、配额或启停状态；变更凭据或分组时加锁原子重建 Runtime。
-func (r *AppRegistry) PatchApp(_ context.Context, _ string, _ PatchAppInput) (storage.AppView, error) {
-	return storage.AppView{}, ErrNotImplemented
-}
+	cfgRecord, cfgErr := r.deps.Store.GetConfig(ctx, app.AppID, configID)
+	var (
+		built   *builtRuntime
+		liveErr error
+	)
+	if cfgErr != nil {
+		liveErr = fmt.Errorf("load active config %d: %w", configID, cfgErr)
+	} else {
+		built, liveErr = r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
+			allowSkillFetch: true,
+			viewID:          slot.nextViewID(),
+			configSource:    configSourceLive,
+		})
+	}
 
-// RotateAppToken 轮换 app_token，立即作废旧令牌。
-func (r *AppRegistry) RotateAppToken(_ context.Context, _ string) (RotateTokenResult, error) {
-	return RotateTokenResult{}, ErrNotImplemented
-}
+	if liveErr == nil {
+		// 冷启动并行探测全部 MCP：既识别 optional: false 离线降级态，又触发后台退避重连 watchLoop。
+		_ = built.entry.rt.ProbeMCPServers(ctx)
+		_, _ = r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{
+			persistSnapshot: true,
+			syncListeners:   true,
+		})
+		return
+	}
 
-// ListConfigs 分页查询业务线配置历史版本。
-func (r *AppRegistry) ListConfigs(_ context.Context, _ string, _, _ int) ([]storage.AppConfigSummary, *int64, int, error) {
-	return nil, nil, 0, ErrNotImplemented
-}
+	slog.WarnContext(ctx, "registry: live cold start failed, attempting snapshot fallback",
+		"app_id", app.AppID, "config_id", configID, "error", liveErr)
+	snap, snapErr := r.deps.Store.GetSnapshot(ctx, app.AppID)
+	if snapErr != nil {
+		slot.setReloadFailure(configID, fmt.Sprintf("live load failed (%v); snapshot unavailable (%v)", liveErr, snapErr))
+		slog.ErrorContext(ctx, "registry: cold start failed with no usable snapshot",
+			"app_id", app.AppID, "config_id", configID, "live_error", liveErr, "snapshot_error", snapErr)
+		return
+	}
 
-// CreateConfig 预检并创建新配置版本，可选立即激活。
-func (r *AppRegistry) CreateConfig(_ context.Context, _ string, _ CreateConfigInput) (ConfigCreateResult, error) {
-	return ConfigCreateResult{}, ErrNotImplemented
-}
+	built, err := r.buildRuntimeFromSnapshot(ctx, app, snap, slot.nextViewID())
+	if err != nil {
+		slot.setReloadFailure(configID, fmt.Sprintf("live load failed (%v); snapshot load failed (%v)", liveErr, err))
+		slog.ErrorContext(ctx, "registry: cold start snapshot build failed",
+			"app_id", app.AppID, "config_id", snap.ConfigID, "live_error", liveErr, "snapshot_error", err)
+		return
+	}
 
-// ActivateConfig 激活指定配置版本（对已生效版本重入调用触发强制刷新）。
-func (r *AppRegistry) ActivateConfig(_ context.Context, _ string, _ int64) (ActivateConfigResult, error) {
-	return ActivateConfigResult{}, ErrNotImplemented
-}
+	_ = built.entry.rt.ProbeMCPServers(ctx)
+	committed, _ := r.commitBuiltRuntimeLocked(ctx, slot, app.AppID, built, commitOptions{})
+	if !committed {
+		return
+	}
+	slot.setSyncError(watchKindMain, liveErr.Error())
 
-// ValidateConfig 执行干跑预检与 MCP 连通性探针，不修改线上激活配置。
-func (r *AppRegistry) ValidateConfig(_ context.Context, _ string, _ ValidateConfigInput) (ValidateConfigResult, error) {
-	return ValidateConfigResult{}, ErrNotImplemented
+	// 降级至快照时，为 Nacos 主配置或 inline 配置中引用的 Nacos 提示词/Schema 挂接恢复监听以实现自愈。
+	if cfgErr == nil {
+		if recoveryKeys := r.extractRecoveryWatchKeys(app, cfgRecord); len(recoveryKeys) > 0 {
+			r.syncListenersForSlot(app.AppID, slot, recoveryKeys)
+		}
+	}
 }
 
 // RuntimeStatus 查询当前业务运行态健康度与同步报错。
-func (r *AppRegistry) RuntimeStatus(_ context.Context, _ string) (RuntimeStatus, error) {
-	return RuntimeStatus{}, ErrNotImplemented
+func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeStatus, error) {
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return RuntimeStatus{}, err
+	}
+	slot := r.getSlot(appID)
+	if slot == nil {
+		return RuntimeStatus{ConfigSource: configSourceNone, MCPServers: []MCPServerStatus{}}, nil
+	}
+
+	slot.stateMu.RLock()
+	entry, activeConfigID, syncErrs := slot.active, slot.activeConfigID, slot.syncErrors
+	slot.stateMu.RUnlock()
+
+	status := RuntimeStatus{
+		ActiveConfigID:  activeConfigID,
+		ConfigSource:    configSourceNone,
+		MCPServers:      []MCPServerStatus{},
+		LastReloadError: syncErrs[watchKindMain],
+		PromptSyncError: syncErrs[watchKindPrompt],
+		SchemaSyncError: syncErrs[watchKindSchema],
+		SkillSyncError:  syncErrs[watchKindSkill],
+	}
+	if entry == nil {
+		status.Degraded = activeConfigID > 0 && status.LastReloadError != ""
+		return status, nil
+	}
+
+	rtStatus := entry.rt.Status()
+	status.ActiveConfigID = entry.configID
+	status.ConfigSource = entry.configSource
+	status.Degraded = entry.configSource == configSourceSnapshot
+	status.MCPServers = make([]MCPServerStatus, 0, len(rtStatus.MCPServers))
+	for _, srv := range rtStatus.MCPServers {
+		opt := entry.mcpOptional[srv.Name]
+		if !opt && !srv.Ready {
+			status.Degraded = true
+		}
+		status.MCPServers = append(status.MCPServers, MCPServerStatus{
+			Name:      srv.Name,
+			Optional:  opt,
+			Ready:     srv.Ready,
+			ToolCount: srv.ToolCount,
+		})
+	}
+	return status, nil
 }
 
 // ListAgents 列出当前业务激活配置下可用 Agent Profile 摘要。
-func (r *AppRegistry) ListAgents(_ context.Context, _ string) ([]AgentSummary, error) {
-	return nil, ErrNotImplemented
+func (r *AppRegistry) ListAgents(ctx context.Context, appID string) ([]AgentSummary, error) {
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
+	}
+	entry, release, err := r.acquireEntry(appID)
+	if err != nil {
+		if errors.Is(err, ErrNotReady) {
+			return []AgentSummary{}, nil
+		}
+		return nil, err
+	}
+	defer release()
+
+	var allowedModels []string
+	if r.deps.Store != nil {
+		app, err := r.deps.Store.GetApp(ctx, appID)
+		if err != nil {
+			return nil, mapStorageError(err)
+		}
+		allowedModels = app.AllowedModels
+	}
+
+	mcpReady := mcpReadyMap(entry.rt.Status())
+	profiles := entry.rt.Profiles()
+	out := make([]AgentSummary, 0, len(profiles))
+	for _, p := range profiles {
+		if p == nil {
+			continue
+		}
+		toolNames := []string{}
+		if ptools, ok := entry.rt.ProfileTools(p.Name); ok {
+			toolNames = make([]string, 0, len(ptools))
+			for _, t := range ptools {
+				if t != nil {
+					toolNames = append(toolNames, t.Declaration().Name)
+				}
+			}
+		}
+		skills := slices.Clone(p.Skills)
+		if skills == nil {
+			skills = []string{}
+		}
+		out = append(out, AgentSummary{
+			AgentID:     p.Name,
+			Description: p.Description,
+			Provider:    string(p.Provider),
+			Model:       string(p.Model),
+			Sandbox:     p.Sandbox,
+			Ready:       checkProfileReady(p, allowedModels, entry.profileMCPs[p.Name], mcpReady) == nil,
+			Tools:       toolNames,
+			Skills:      skills,
+		})
+	}
+	return out, nil
 }
 
 // ListSkills 列出当前业务可用 Skill 目录。
-func (r *AppRegistry) ListSkills(_ context.Context, _ string) ([]SkillSummary, error) {
-	return nil, ErrNotImplemented
+func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSummary, error) {
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
+	}
+	r.maybeTriggerSkillTTL(appID)
+
+	out := []SkillSummary{}
+	publicNames := make(map[string]struct{})
+	if r.deps.PublicSkills != nil {
+		metas, err := r.deps.PublicSkills.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range metas {
+			publicNames[m.Name] = struct{}{}
+			out = append(out, SkillSummary{Name: m.Name, Description: m.Description, Scope: capabilityScopePublic, Source: capabilitySourcePlatform})
+		}
+	}
+
+	entry, release, err := r.acquireEntry(appID)
+	if err != nil {
+		if errors.Is(err, ErrNotReady) {
+			return out, nil
+		}
+		return nil, err
+	}
+	defer release()
+
+	for _, m := range entry.rt.Skills(ctx) {
+		if _, isPublic := publicNames[m.Name]; !isPublic {
+			out = append(out, SkillSummary{Name: m.Name, Description: m.Description, Scope: capabilityScopePrivate, Source: capabilitySourceNacos})
+		}
+	}
+	return out, nil
 }
 
 // ListTools 列出当前业务可用 Tool 目录。
-func (r *AppRegistry) ListTools(_ context.Context, _ string) ([]ToolSummary, error) {
-	return nil, ErrNotImplemented
+func (r *AppRegistry) ListTools(_ context.Context, appID string) ([]ToolSummary, error) {
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
+	}
+	entry, release, err := r.acquireEntry(appID)
+	if err != nil {
+		if errors.Is(err, ErrNotReady) {
+			return r.defaultToolsSummary(appID), nil
+		}
+		return nil, err
+	}
+	defer release()
+
+	infos, _ := entry.rt.ToolInfos("")
+	out := make([]ToolSummary, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, mapToolInfoToSummary(info))
+	}
+	return out, nil
+}
+
+func (r *AppRegistry) defaultToolsSummary(appID string) []ToolSummary {
+	out := []ToolSummary{}
+	for _, t := range r.deps.PlatformTools {
+		if t != nil {
+			decl := t.Declaration()
+			out = append(out, ToolSummary{Name: decl.Name, Description: decl.Description, Scope: capabilityScopePublic, Source: capabilitySourcePlatform})
+		}
+	}
+	if r.deps.Offload != nil {
+		if scoped := r.deps.Offload.ForSession(appID, ""); scoped != nil {
+			readDecl := tools.NewReadOffloadTool(scoped).Declaration()
+			out = append(out, ToolSummary{Name: readDecl.Name, Description: readDecl.Description, Scope: capabilityScopePublic, Source: capabilitySourceBuiltin})
+			if searcher, ok := scoped.(tools.OffloadSearcher); ok {
+				grepDecl := tools.NewGrepOffloadTool(searcher).Declaration()
+				out = append(out, ToolSummary{Name: grepDecl.Name, Description: grepDecl.Description, Scope: capabilityScopePublic, Source: capabilitySourceBuiltin})
+			}
+		}
+	}
+	return out
+}
+
+func mapToolInfoToSummary(info runtime.ToolInfo) ToolSummary {
+	scope, source := capabilityScopePublic, capabilitySourcePlatform
+	switch {
+	case info.Scope == runtime.ToolScopeMCP:
+		scope, source = capabilityScopePrivate, capabilitySourceMCP
+	case info.Scope == runtime.ToolScopeSandbox:
+		source = capabilitySourceSandbox
+	case info.Source == string(runtime.ToolSourceBuiltin):
+		source = capabilitySourceBuiltin
+	}
+	return ToolSummary{Name: info.Declaration.Name, Description: info.Declaration.Description, Scope: scope, Source: source}
 }
 
 // CheckAgentReady 校验指定 Profile 存在、模型仍在 allowed_models 白名单，且其依赖的 optional: false MCP 已就绪。
 // 供 service 在 /runs 入口判定 agent_profile_unavailable / forbidden / 503 mcp_unavailable。
-func (r *AppRegistry) CheckAgentReady(_ context.Context, _, _ string) error {
-	return ErrNotImplemented
+func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string) error {
+	appID, err := requireAppID(appID)
+	agentID = strings.TrimSpace(agentID)
+	if err != nil || agentID == "" {
+		return fmt.Errorf("%w: app_id and agent_id are required", ErrInvalidArgument)
+	}
+	r.maybeTriggerSkillTTL(appID)
+
+	entry, release, err := r.acquireEntry(appID)
+	if err != nil {
+		if errors.Is(err, ErrNotReady) {
+			return fmt.Errorf("%w: app %q has no active runtime", ErrProfileUnavailable, appID)
+		}
+		return err
+	}
+	defer release()
+
+	profile, ok := entry.rt.Profile(agentID)
+	if !ok || profile == nil {
+		return fmt.Errorf("%w: agent %q", ErrProfileUnavailable, agentID)
+	}
+
+	var allowedModels []string
+	if r.deps.Store != nil {
+		app, err := r.deps.Store.GetApp(ctx, appID)
+		if err != nil {
+			return mapStorageError(err)
+		}
+		if app.Status == storage.AppStatusDisabled {
+			return fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+		}
+		allowedModels = app.AllowedModels
+	}
+	return checkProfileReady(profile, allowedModels, entry.profileMCPs[agentID], mcpReadyMap(entry.rt.Status()))
+}
+
+// checkProfileReady 是 ListAgents 与 CheckAgentReady 共用的单一就绪裁决函数，避免两处语义漂移。
+func checkProfileReady(profile *runtime.AgentProfile, allowedModels, requiredMCPs []string, mcpReady map[string]bool) error {
+	if len(allowedModels) > 0 {
+		fullModel := fmt.Sprintf("%s/%s", profile.Provider, profile.Model)
+		if !slices.Contains(allowedModels, fullModel) {
+			return fmt.Errorf("%w: model %q is not in allowed_models", ErrForbidden, fullModel)
+		}
+	}
+	for _, reqMCP := range requiredMCPs {
+		if !mcpReady[reqMCP] {
+			return fmt.Errorf("%w: required mcp server %q is not ready", ErrMCPUnavailable, reqMCP)
+		}
+	}
+	return nil
 }
 
 // GetRuntime 返回业务当前生效的只读 Runtime 指针。
-func (r *AppRegistry) GetRuntime(_ string) (*runtime.Runtime, error) {
-	return nil, ErrNotImplemented
+func (r *AppRegistry) GetRuntime(appID string) (*runtime.Runtime, error) {
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, err
+	}
+	r.maybeTriggerSkillTTL(appID)
+
+	slot := r.getSlot(appID)
+	if slot == nil {
+		return nil, fmt.Errorf("%w: app %q has no active runtime", ErrNotReady, appID)
+	}
+	slot.stateMu.RLock()
+	entry := slot.active
+	slot.stateMu.RUnlock()
+	if entry == nil || entry.rt == nil {
+		return nil, fmt.Errorf("%w: app %q has no active runtime", ErrNotReady, appID)
+	}
+	return entry.rt, nil
+}
+
+// AcquireRuntime 借出业务当前生效的 Runtime 及归还回调，确保热切换淘汰旧实例时精准排空在途 Run。
+func (r *AppRegistry) AcquireRuntime(appID string) (*runtime.Runtime, func(), error) {
+	appID, err := requireAppID(appID)
+	if err != nil {
+		return nil, nil, err
+	}
+	r.maybeTriggerSkillTTL(appID)
+
+	entry, release, err := r.acquireEntry(appID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return entry.rt, release, nil
 }
 
 // LookupAppByTokenHash 供鉴权中间件按令牌哈希查询激活态。
@@ -275,19 +691,107 @@ func (r *AppRegistry) LookupAppByTokenHash(ctx context.Context, tokenHash string
 		}
 		return auth.AppRecord{}, false, err
 	}
-	return auth.AppRecord{
-		AppID:  app.AppID,
-		Active: app.Status == storage.AppStatusActive,
-	}, true, nil
+	return auth.AppRecord{AppID: app.AppID, Active: app.Status == storage.AppStatusActive}, true, nil
 }
 
 // Ready 检查控制面核心配置池是否完成冷启动初始化。
 func (r *AppRegistry) Ready(ctx context.Context) error {
+	r.mu.RLock()
+	ready := r.started && !r.closed
+	r.mu.RUnlock()
+	if !ready {
+		return ErrNotReady
+	}
 	if r.deps.Store != nil {
 		return r.deps.Store.Ping(ctx)
 	}
 	return nil
 }
 
-// CloseAll 优雅排空并关闭所有活跃及淘汰中的 Runtime 实例。
-func (r *AppRegistry) CloseAll(_ context.Context) {}
+// CloseAll 优雅排空并关闭所有活跃及淘汰中的 Runtime 实例、后台协程与 Nacos 监听。
+func (r *AppRegistry) CloseAll(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	slots := make([]*appSlot, 0, len(r.apps))
+	for _, s := range r.apps {
+		slots = append(slots, s)
+	}
+	r.mu.Unlock()
+
+	r.bgCancel()
+	r.hub.closeAll()
+
+	// 等待后台 TTL 检查与热推重载协程收尾，避免 Close 后仍写盘或新建 Runtime。
+	bgDone := make(chan struct{})
+	go func() {
+		r.bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-ctx.Done():
+	}
+
+	var allEntries []*runtimeEntry
+	for _, slot := range slots {
+		slot.stateMu.Lock()
+		if slot.active != nil {
+			allEntries = append(allEntries, slot.active)
+			slot.active = nil
+		}
+		slot.stateMu.Unlock()
+	}
+	r.mu.Lock()
+	for entry := range r.retired {
+		allEntries = append(allEntries, entry)
+	}
+	clear(r.retired)
+	r.mu.Unlock()
+
+	for _, entry := range allEntries {
+		r.forceCloseEntry(ctx, entry)
+	}
+	if closer, ok := r.deps.ConfigClient.(interface{ Close() }); ok {
+		closer.Close()
+	}
+	if r.ownsCacheDir && r.cacheDir != "" {
+		_ = removeReadOnlyPath(r.cacheDir)
+	}
+}
+
+func mcpReadyMap(st runtime.RuntimeStatus) map[string]bool {
+	out := make(map[string]bool, len(st.MCPServers))
+	for _, srv := range st.MCPServers {
+		out[srv.Name] = srv.Ready
+	}
+	return out
+}
+
+func mapStorageError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, storage.ErrNotFound):
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	case errors.Is(err, storage.ErrForbidden):
+		return fmt.Errorf("%w: %w", ErrForbidden, err)
+	case errors.Is(err, storage.ErrInvalidInput):
+		return fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+	default:
+		return err
+	}
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}

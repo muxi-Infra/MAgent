@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 func TestStartRunStreamingDeltaToolAndSettleOrder(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
+	env.mountRuntime("app1", []runtime.AgentProfile{
+		{Name: "assistant", Provider: "openai", Model: "m1"},
+	})
 
 	// 记录严格收尾顺序：FinishRun(落账) -> Workspace.Close(清沙箱) -> 收到 run_settled。
 	var orderMu sync.Mutex
@@ -211,6 +215,9 @@ func TestStartRunStreamingDeltaToolAndSettleOrder(t *testing.T) {
 func TestStartRunEphemeralAndOverrideRestoredModel(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
+	env.mountRuntime("app1", []runtime.AgentProfile{
+		{Name: "assistant", Provider: "openai", Model: "m1"},
+	})
 
 	var seenModels []ai.ModelID
 	var mu sync.Mutex
@@ -300,5 +307,90 @@ func TestStartRunEphemeralAndOverrideRestoredModel(t *testing.T) {
 	}
 	if _, err := env.svc.StartSessionRun(ctx, "app1", "u1", sess.SessionID, UserInput{Text: "archived"}); !errors.Is(err, ErrSessionArchived) {
 		t.Fatalf("archived session err=%v, want ErrSessionArchived", err)
+	}
+}
+
+func TestStartRunAcquireRuntimeLeaseLifecycle(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	env.mountRuntime("app1", []runtime.AgentProfile{
+		{Name: "assistant", Provider: "openai", Model: "m1"},
+	})
+
+	var activeLeases atomic.Int64
+	var acquiredCount atomic.Int64
+	var releasedCount atomic.Int64
+
+	origGet := env.svc.deps.GetRuntime
+	env.svc.deps.AcquireRuntime = func(appID string) (*runtime.Runtime, func(), error) {
+		rt, err := origGet(appID)
+		if err != nil {
+			return nil, nil, err
+		}
+		acquiredCount.Add(1)
+		activeLeases.Add(1)
+		var once sync.Once
+		return rt, func() {
+			once.Do(func() {
+				activeLeases.Add(-1)
+				releasedCount.Add(1)
+			})
+		}, nil
+	}
+
+	releaseModel := make(chan struct{})
+	modelEntered := make(chan struct{})
+	env.provider.handlers = []func(context.Context, int, *ai.Model, ai.RequestContext, *ai.AssistantMessageEventSink){
+		func(_ context.Context, _ int, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
+			close(modelEntered)
+			<-releaseModel
+			msg := &ai.AssistantMessage{
+				Provider:   model.Provider,
+				Model:      model.ID,
+				StopReason: ai.StopReasonStop,
+				Content:    []ai.Content{ai.TextContent{Text: "lease ok"}},
+				Usage:      ai.Usage{Input: 5, Output: 5, Total: 10},
+			}
+			sink.Done(msg)
+		},
+	}
+
+	stream, err := env.svc.StartRun(ctx, "app1", "u1", StartRunRequest{
+		AgentID:   "assistant",
+		Ephemeral: true,
+		Input:     UserInput{Text: "hello"},
+	})
+	if err != nil {
+		t.Fatalf("StartRun failed: %v", err)
+	}
+	defer stream.Close()
+
+	<-modelEntered
+	if got := activeLeases.Load(); got != 1 {
+		t.Fatalf("activeLeases during run = %d, want 1", got)
+	}
+	close(releaseModel)
+	collectStream(t, stream, 3*time.Second)
+
+	if got := activeLeases.Load(); got != 0 {
+		t.Fatalf("activeLeases after settle = %d, want 0", got)
+	}
+	if acquiredCount.Load() != 1 || releasedCount.Load() != 1 {
+		t.Fatalf("acquired=%d released=%d, want 1/1", acquiredCount.Load(), releasedCount.Load())
+	}
+
+	// 准入失败路径也必须释放已借出的 Runtime 租约（例如日配额已满）。
+	env.store.mu.Lock()
+	env.store.dailyUsage["app1|"+env.svc.statDate(env.svc.now().UTC())] = 10_000_000
+	env.store.mu.Unlock()
+	if _, err := env.svc.StartRun(ctx, "app1", "u1", StartRunRequest{
+		AgentID:   "assistant",
+		Ephemeral: true,
+		Input:     UserInput{Text: "quota hit"},
+	}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+	}
+	if got := activeLeases.Load(); got != 0 {
+		t.Fatalf("activeLeases after quota reject = %d, want 0", got)
 	}
 }

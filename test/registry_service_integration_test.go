@@ -67,9 +67,11 @@ func TestRegistryServiceHotReloadAndLeaseDrainIntegration(t *testing.T) {
 			http.Error(w, "mcp down", http.StatusServiceUnavailable)
 			return
 		}
-		mcpHeadersMu.Lock()
-		lastMCPHeaders = r.Header.Clone()
-		mcpHeadersMu.Unlock()
+		if r.Header.Get("Mcp-Method") == "tools/call" {
+			mcpHeadersMu.Lock()
+			lastMCPHeaders = r.Header.Clone()
+			mcpHeadersMu.Unlock()
+		}
 		mcpHandler.ServeHTTP(w, r)
 	}))
 	defer mcpHTTP.Close()

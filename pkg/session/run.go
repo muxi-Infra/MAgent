@@ -135,6 +135,7 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		System: system, Messages: messages,
 		StreamFn:             s.opts.Models.StreamSimple,
 		StreamDefaults:       defaults,
+		TraceConfig:          s.opts.TraceConfig,
 		GetAPIKey:            s.opts.GetAPIKey,
 		ToolExecution:        s.opts.ToolExecution,
 		SteeringMode:         s.opts.SteeringMode,

@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"strings"
-	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -32,66 +31,49 @@ type TraceConfig struct {
 	MaxAttributeBytes int
 }
 
-var activeTraceConfig atomic.Value
-
-func init() {
-	activeTraceConfig.Store(TraceConfig{
-		ContentCapture:    TraceCaptureRedacted,
-		MaxAttributeBytes: defaultTraceMaxAttributeBytes,
-	})
-}
-
-// SetTraceConfig updates global SDK trace capture settings (called at startup by platform telemetry).
-func SetTraceConfig(cfg TraceConfig) {
-	if strings.TrimSpace(cfg.ContentCapture) == "" {
-		cfg.ContentCapture = TraceCaptureRedacted
-	}
-	if cfg.MaxAttributeBytes <= 0 {
-		cfg.MaxAttributeBytes = defaultTraceMaxAttributeBytes
-	}
-	activeTraceConfig.Store(cfg)
-}
-
-// GetTraceConfig returns the active SDK trace capture settings.
-func GetTraceConfig() TraceConfig {
-	if v, ok := activeTraceConfig.Load().(TraceConfig); ok {
-		return v
-	}
-	return TraceConfig{
-		ContentCapture:    TraceCaptureRedacted,
-		MaxAttributeBytes: defaultTraceMaxAttributeBytes,
-	}
-}
-
 func agentTracer() trace.Tracer {
 	return otel.Tracer("github.com/muxi-Infra/MAgent/pkg/agent")
 }
 
-func traceShouldCaptureContent() (bool, int) {
-	cfg := GetTraceConfig()
-	switch strings.ToLower(strings.TrimSpace(cfg.ContentCapture)) {
+// ShouldCaptureContent 返回当前配置是否应采集 prompt/completion/tool 载荷及最大字节限制。
+func (cfg TraceConfig) ShouldCaptureContent() (bool, int) {
+	capture, _, limit := cfg.capturePolicy()
+	return capture, limit
+}
+
+func (cfg TraceConfig) capturePolicy() (capture bool, fullHistory bool, maxBytes int) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.ContentCapture))
+	switch mode {
 	case TraceCaptureOff, TraceCaptureMetadataOnly:
-		return false, 0
+		return false, false, 0
 	default:
 		limit := cfg.MaxAttributeBytes
 		if limit <= 0 {
 			limit = defaultTraceMaxAttributeBytes
 		}
-		return true, limit
+		return true, mode == TraceCaptureFull, limit
 	}
 }
 
 // ClipTraceText safely truncates s to at most maxBytes valid UTF-8 bytes and strips invalid UTF-8 sequences.
 func ClipTraceText(s string, maxBytes int) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
 	if maxBytes > 0 && len(s) > maxBytes {
-		cut := maxBytes
+		const suffix = "...(truncated)"
+		if maxBytes <= len(suffix) {
+			cut := maxBytes
+			for cut > 0 && !utf8.RuneStart(s[cut]) {
+				cut--
+			}
+			return s[:cut]
+		}
+		cut := maxBytes - len(suffix)
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
 			cut--
 		}
-		s = s[:cut] + "...(truncated)"
-	}
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "")
+		return s[:cut] + suffix
 	}
 	return s
 }
@@ -150,15 +132,15 @@ type traceModelInput struct {
 	Tools    []traceToolDef `json:"tools,omitempty"`
 }
 
-func summarizeChatInput(aiCtx ai.RequestContext, maxBytes int) string {
+func summarizeChatInput(aiCtx ai.RequestContext, maxBytes int, fullHistory bool) string {
 	if maxBytes <= 0 {
 		maxBytes = defaultTraceMaxAttributeBytes
 	}
 	sysText := strings.TrimSpace(aiCtx.System.FullText())
-	// Include tail messages (up to last 6) alongside the full system prompt so multi-turn traces stay bounded yet complete.
+	// 非 full 模式下仅保留最近 6 条消息以控制单次 Span 体积。
 	msgs := aiCtx.Messages
 	start := 0
-	if len(msgs) > 6 {
+	if !fullHistory && len(msgs) > 6 {
 		start = len(msgs) - 6
 	}
 	tail := msgs[start:]
@@ -244,16 +226,36 @@ func summarizeChatInput(aiCtx ai.RequestContext, maxBytes int) string {
 	if err != nil {
 		return ""
 	}
+	if len(raw) <= maxBytes {
+		return string(raw)
+	}
+	// 仍超出预算时丢弃 tool_calls，并只保留首条 system 与最后一条对话消息以保证最终 JSON 严格不越界。
+	for i := range payload.Messages {
+		payload.Messages[i].ToolCalls = nil
+	}
+	if len(payload.Messages) > 2 {
+		kept := make([]traceMessage, 0, 2)
+		if payload.Messages[0].Role == "system" {
+			kept = append(kept, payload.Messages[0])
+		}
+		kept = append(kept, payload.Messages[len(payload.Messages)-1])
+		payload.Messages = kept
+	}
+	perMsg := max(maxBytes/max(len(payload.Messages), 1)-64, 64)
+	for i := range payload.Messages {
+		payload.Messages[i].Content = ClipTraceText(payload.Messages[i].Content, perMsg)
+	}
+	raw, err = json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
 	return string(raw)
 }
 
-func extractAssistantTraceParts(msg *ai.AssistantMessage, maxBytes int) (string, []traceToolCall) {
-	if msg == nil {
-		return "", nil
-	}
+func extractBlocks(blocks []ai.Content, collectCalls bool, callArgLimit int) ([]string, []traceToolCall) {
 	var texts []string
 	var calls []traceToolCall
-	for _, block := range msg.Content {
+	for _, block := range blocks {
 		switch b := block.(type) {
 		case ai.TextContent:
 			if strings.TrimSpace(b.Text) != "" {
@@ -264,27 +266,37 @@ func extractAssistantTraceParts(msg *ai.AssistantMessage, maxBytes int) (string,
 				texts = append(texts, b.Text)
 			}
 		case ai.ToolCall:
-			calls = append(calls, traceToolCall{
-				ID:   b.ID,
-				Type: "function",
-				Function: traceToolCallFunction{
-					Name:      b.Name,
-					Arguments: ClipTraceText(string(b.Arguments), max(maxBytes/2, 512)),
-				},
-			})
-		case *ai.ToolCall:
-			if b != nil {
+			if collectCalls {
 				calls = append(calls, traceToolCall{
 					ID:   b.ID,
 					Type: "function",
 					Function: traceToolCallFunction{
 						Name:      b.Name,
-						Arguments: ClipTraceText(string(b.Arguments), max(maxBytes/2, 512)),
+						Arguments: ClipTraceText(string(b.Arguments), callArgLimit),
+					},
+				})
+			}
+		case *ai.ToolCall:
+			if collectCalls && b != nil {
+				calls = append(calls, traceToolCall{
+					ID:   b.ID,
+					Type: "function",
+					Function: traceToolCallFunction{
+						Name:      b.Name,
+						Arguments: ClipTraceText(string(b.Arguments), callArgLimit),
 					},
 				})
 			}
 		}
 	}
+	return texts, calls
+}
+
+func extractAssistantTraceParts(msg *ai.AssistantMessage, maxBytes int) (string, []traceToolCall) {
+	if msg == nil {
+		return "", nil
+	}
+	texts, calls := extractBlocks(msg.Content, true, max(maxBytes/2, 512))
 	return ClipTraceText(strings.Join(texts, "\n"), maxBytes), calls
 }
 
@@ -305,42 +317,15 @@ func summarizeAssistantMessage(msg *ai.AssistantMessage) string {
 	if msg == nil {
 		return ""
 	}
-	var parts []string
-	for _, block := range msg.Content {
-		switch b := block.(type) {
-		case ai.TextContent:
-			if strings.TrimSpace(b.Text) != "" {
-				parts = append(parts, b.Text)
-			}
-		case *ai.TextContent:
-			if b != nil && strings.TrimSpace(b.Text) != "" {
-				parts = append(parts, b.Text)
-			}
-		case ai.ToolCall:
-			parts = append(parts, "[tool_call "+b.Name+"("+string(b.Arguments)+")]")
-		case *ai.ToolCall:
-			if b != nil {
-				parts = append(parts, "[tool_call "+b.Name+"("+string(b.Arguments)+")]")
-			}
-		}
+	parts, calls := extractBlocks(msg.Content, true, 0)
+	for _, c := range calls {
+		parts = append(parts, "[tool_call "+c.Function.Name+"("+c.Function.Arguments+")]")
 	}
 	return strings.Join(parts, "\n")
 }
 
 func extractContentText(blocks []ai.Content) string {
-	var parts []string
-	for _, block := range blocks {
-		switch b := block.(type) {
-		case ai.TextContent:
-			if b.Text != "" {
-				parts = append(parts, b.Text)
-			}
-		case *ai.TextContent:
-			if b != nil && b.Text != "" {
-				parts = append(parts, b.Text)
-			}
-		}
-	}
+	parts, _ := extractBlocks(blocks, false, 0)
 	return strings.Join(parts, "\n")
 }
 
@@ -384,6 +369,12 @@ func finishChatSpan(span trace.Span, msg *ai.AssistantMessage, streamErr error, 
 	if streamErr != nil {
 		span.RecordError(streamErr)
 		span.SetStatus(codes.Error, streamErr.Error())
+	} else if msg != nil && msg.StopReason == ai.StopReasonError {
+		errMsg := msg.ErrorMessage
+		if errMsg == "" {
+			errMsg = string(msg.StopReason)
+		}
+		span.SetStatus(codes.Error, ClipTraceText(errMsg, 256))
 	} else {
 		span.SetStatus(codes.Ok, "")
 	}

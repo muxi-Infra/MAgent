@@ -498,6 +498,12 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 		userID:    p.userID,
 	})
 
+	traceCfg := agent.TraceConfig{
+		ContentCapture:    s.deps.Config.Telemetry.EffectiveContentCapture(),
+		MaxAttributeBytes: s.deps.Config.Telemetry.EffectiveMaxAttributeBytes(),
+	}
+	captureContent, maxAttrBytes := traceCfg.ShouldCaptureContent()
+
 	runAttrs := []attribute.KeyValue{
 		attribute.String("cozeloop.span_type", "agent"),
 		attribute.String("gen_ai.operation.name", "invoke_agent"),
@@ -515,9 +521,9 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 		attribute.Bool("magent.ephemeral", p.ephemeral),
 		attribute.Bool("magent.sandbox.enabled", p.sandbox),
 	}
-	if traceCfg := agent.GetTraceConfig(); traceCfg.ContentCapture != agent.TraceCaptureOff && traceCfg.ContentCapture != agent.TraceCaptureMetadataOnly {
+	if captureContent {
 		if promptText := extractInputTextForTrace(p.input); promptText != "" {
-			clipped := agent.ClipTraceText(promptText, traceCfg.MaxAttributeBytes)
+			clipped := agent.ClipTraceText(promptText, maxAttrBytes)
 			runAttrs = append(runAttrs,
 				attribute.String("cozeloop.input", clipped),
 				attribute.String("gen_ai.prompt", clipped),
@@ -532,12 +538,13 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 	)
 	run.traceSpan = rootSpan
 	if sc := rootSpan.SpanContext(); sc.IsValid() {
-		slog.Info("service: agent trace started", "run_id", runID, "session_id", p.sessionID, "otel_trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
+		slog.Debug("service: agent trace started", "run_id", runID, "session_id", p.sessionID, "otel_trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
 	}
 
 	overrides := []runtime.OpenOption{
 		func(o *session.Options) {
 			o.OverrideRestoredModel = true
+			o.TraceConfig = traceCfg
 			o.BeforeNextTurn = func(turnCtx context.Context, _ agent.TurnSnapshot) error {
 				return s.checkMidRunQuota(turnCtx, run)
 			}
@@ -713,8 +720,12 @@ func (s *SessionService) awaitAndSettle(run *activeRun, unsub func(), settledCh 
 			attribute.Int("gen_ai.usage.cache_read.input_tokens", totalUsage.CacheReadTokens),
 			attribute.Int("gen_ai.usage.cache_creation.input_tokens", totalUsage.CacheWriteTokens),
 		}
-		if traceCfg := agent.GetTraceConfig(); traceCfg.ContentCapture != agent.TraceCaptureOff && traceCfg.ContentCapture != agent.TraceCaptureMetadataOnly && finalAnswer != "" {
-			clipped := agent.ClipTraceText(finalAnswer, traceCfg.MaxAttributeBytes)
+		traceCfg := agent.TraceConfig{
+			ContentCapture:    s.deps.Config.Telemetry.EffectiveContentCapture(),
+			MaxAttributeBytes: s.deps.Config.Telemetry.EffectiveMaxAttributeBytes(),
+		}
+		if captureContent, maxAttrBytes := traceCfg.ShouldCaptureContent(); captureContent && finalAnswer != "" {
+			clipped := agent.ClipTraceText(finalAnswer, maxAttrBytes)
 			settleAttrs = append(settleAttrs,
 				attribute.String("cozeloop.output", clipped),
 				attribute.String("gen_ai.completion", clipped),

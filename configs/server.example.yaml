@@ -77,7 +77,7 @@ telemetry:
     cozeloop-workspace-id: "${COZELOOP_WORKSPACE_ID}"
     Authorization: "Bearer ${COZELOOP_API_TOKEN}"
   sampleRatio: 1.0
-  # off | metadata_only | redacted | full
+  # off | metadata_only | redacted(裁剪历史，不含正则脱敏) | full(保留完整历史至 maxAttributeBytes)
   contentCapture: "redacted"
   maxAttributeBytes: 32768
   exportTimeout: 5s

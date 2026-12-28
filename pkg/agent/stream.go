@@ -77,7 +77,7 @@ func (a *accumulator) update(event ai.AssistantMessageEvent) bool {
 
 func (s *runState) streamTurn(request modelRequest) (finalMsg *ai.AssistantMessage, finalErr error) {
 	startedAt := time.Now()
-	capture, maxBytes := traceShouldCaptureContent()
+	capture, fullHistory, maxBytes := s.req.TraceConfig.capturePolicy()
 	chatAttrs := []attribute.KeyValue{
 		attribute.String("cozeloop.span_type", "model"),
 		attribute.String("gen_ai.operation.name", "chat"),
@@ -93,17 +93,18 @@ func (s *runState) streamTurn(request modelRequest) (finalMsg *ai.AssistantMessa
 		if sysText := ClipTraceText(request.context.System.FullText(), max(maxBytes/2, 4096)); sysText != "" {
 			chatAttrs = append(chatAttrs, attribute.String("gen_ai.system_instructions", sysText))
 		}
-		if in := summarizeChatInput(request.context, maxBytes); in != "" {
+		if in := summarizeChatInput(request.context, maxBytes, fullHistory); in != "" {
 			chatAttrs = append(chatAttrs,
 				attribute.String("cozeloop.input", in),
 				attribute.String("gen_ai.prompt", in),
 			)
 		}
 	}
-	_, chatSpan := agentTracer().Start(s.ctx, "chat "+string(request.model.Provider)+"/"+string(request.model.ID),
+	spanCtx, chatSpan := agentTracer().Start(s.ctx, "chat "+string(request.model.Provider)+"/"+string(request.model.ID),
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(chatAttrs...),
 	)
+	_ = spanCtx
 	var (
 		hasTTFT bool
 		ttftMS  int64

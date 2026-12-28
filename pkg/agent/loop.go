@@ -382,6 +382,7 @@ func (s *runState) runTools(msg *ai.AssistantMessage) ([]ToolResult, bool, error
 			outcomes, err = runToolBatchConfig(s.ctx, calls, batchConfig{
 				Tools: s.current.Tools, Mode: s.req.ToolExecution,
 				MaxParallel: s.req.MaxParallel, ToolTimeout: s.req.ToolTimeout,
+				TraceConfig:    s.req.TraceConfig,
 				BeforeToolCall: s.req.BeforeToolCall, AfterToolCall: s.req.AfterToolCall,
 				Emit: s.emit,
 			})

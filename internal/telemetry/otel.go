@@ -18,33 +18,26 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
-	"github.com/muxi-Infra/MAgent/pkg/agent"
 )
 
 const defaultCozeLoopOTLPEndpoint = "https://api.coze.cn/v1/loop/opentelemetry/v1/traces"
 
 // Init 根据配置初始化全局 OTel TracerProvider 与 W3C TraceContext 传播器。
-// 当 telemetry.enabled=false（且未配置有效 endpoint）时返回空操作 shutdown，零额外开销。
+// 当 telemetry.enabled=false 时直接返回空操作 shutdown，不修改全局状态。
 func Init(ctx context.Context, cfg config.TelemetryConfig, logger *slog.Logger) (func(context.Context) error, error) {
 	noop := func(context.Context) error { return nil }
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	// 始终注册 W3C TraceContext 传播器，便于测试与未开启导出时的上下文透传。
+	if !cfg.Enabled {
+		return noop, nil
+	}
+
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
-
-	agent.SetTraceConfig(agent.TraceConfig{
-		ContentCapture:    cfg.EffectiveContentCapture(),
-		MaxAttributeBytes: cfg.EffectiveMaxAttributeBytes(),
-	})
-
-	if !cfg.Enabled {
-		return noop, nil
-	}
 
 	endpoint, headers := resolveEndpointAndHeaders(cfg)
 	if endpoint == "" {
@@ -116,6 +109,12 @@ func resolveEndpointAndHeaders(cfg config.TelemetryConfig) (string, map[string]s
 	headers := maps.Clone(cfg.OTLPHeaders)
 	if headers == nil {
 		headers = make(map[string]string)
+	}
+	for k, v := range headers {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || (strings.EqualFold(k, "Authorization") && strings.TrimSpace(strings.TrimPrefix(trimmed, "Bearer")) == "") {
+			delete(headers, k)
+		}
 	}
 
 	// 支持 CozeLoop 环境变量快捷注入（与配置显式 Header 共存，配置文件优先）。

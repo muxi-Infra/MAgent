@@ -20,6 +20,7 @@ type toolExecutorConfig struct {
 	Mode           ToolExecutionMode
 	MaxParallel    int           // 单批工具并发度上限，<=0 表示不限
 	ToolTimeout    time.Duration // 单次 Tool.Execute 超时，<=0 表示不限
+	TraceConfig    TraceConfig
 	BeforeToolCall func(ctx context.Context, call ToolCall) (ToolCallDecision, error)
 	AfterToolCall  func(ctx context.Context, call ToolCall, result ToolResult) (ToolResult, error)
 	Emit           func(AgentEvent) error
@@ -33,6 +34,7 @@ type toolExecutor struct {
 	mode           ToolExecutionMode
 	maxParallel    int
 	toolTimeout    time.Duration
+	traceConfig    TraceConfig
 	beforeToolCall func(ctx context.Context, call ToolCall) (ToolCallDecision, error)
 	afterToolCall  func(ctx context.Context, call ToolCall, result ToolResult) (ToolResult, error)
 	emitFn         func(AgentEvent) error
@@ -78,6 +80,7 @@ func newToolExecutor(cfg toolExecutorConfig) *toolExecutor {
 		mode:           mode,
 		maxParallel:    cfg.MaxParallel,
 		toolTimeout:    cfg.ToolTimeout,
+		traceConfig:    cfg.TraceConfig,
 		beforeToolCall: cfg.BeforeToolCall,
 		afterToolCall:  cfg.AfterToolCall,
 		emitFn:         cfg.Emit,
@@ -166,7 +169,7 @@ func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) 
 	if p.errResult != nil {
 		return *p.errResult, 0, nil
 	}
-	capture, maxBytes := traceShouldCaptureContent()
+	capture, maxBytes := e.traceConfig.ShouldCaptureContent()
 	toolAttrs := []attribute.KeyValue{
 		attribute.String("cozeloop.span_type", toolSpanType(p.rawCall.Name)),
 		attribute.String("gen_ai.operation.name", "execute_tool"),

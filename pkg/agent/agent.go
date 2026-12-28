@@ -41,6 +41,7 @@ type RunRequest struct {
 	// 透传
 	StreamFn       StreamFn
 	StreamDefaults StreamDefaults
+	TraceConfig    TraceConfig
 	GetAPIKey      func(ctx context.Context, provider ai.ProviderID) (string, error)
 
 	// 循环与资源护栏（<=0 表示不启用对应限制；ToolTimeout 由 Session 归一化默认 60s）

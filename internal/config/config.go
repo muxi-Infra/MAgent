@@ -375,6 +375,11 @@ func (c *Config) Validate() error {
 	if c.Telemetry.ExportTimeout < 0 || c.Telemetry.MaxAttributeBytes < 0 || c.Telemetry.MaxQueueSize < 0 {
 		return fmt.Errorf("config: telemetry timeout and size limits must be non-negative")
 	}
+	switch strings.ToLower(strings.TrimSpace(c.Telemetry.ContentCapture)) {
+	case "", "off", "metadata_only", "redacted", "full":
+	default:
+		return fmt.Errorf("config: invalid telemetry.contentCapture %q", c.Telemetry.ContentCapture)
+	}
 	return nil
 }
 

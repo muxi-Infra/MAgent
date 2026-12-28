@@ -302,6 +302,7 @@ func (r *AppRegistry) Start(ctx context.Context) error {
 	if _, err := r.ensureCatalog(); err != nil {
 		return err
 	}
+	r.loadModelCatalogCache(ctx)
 	r.coldSyncModels(ctx)
 	if r.deps.Store != nil {
 		apps, err := r.deps.Store.ListActiveApps(ctx)

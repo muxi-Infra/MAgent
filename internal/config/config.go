@@ -264,7 +264,7 @@ func (c *Config) applyProviderDefaults() {
 			p.DefaultContextWindow = defaultProviderContextWindow
 		}
 		if p.DefaultMaxTokens == 0 {
-			p.DefaultMaxTokens = defaultProviderMaxTokens
+			p.DefaultMaxTokens = min(defaultProviderMaxTokens, p.DefaultContextWindow)
 		}
 		cloned[name] = p
 	}
@@ -627,8 +627,9 @@ func (s SSRFConfig) validate() error {
 	return nil
 }
 
-// EffectiveSSRF 返回合并中台自身基础设施显式 IP 后的 SSRF 规则副本（不修改原配置）。
-// 会从 MySQL DSN、Nacos ServerAddr、ShellBerth BaseURL 与 OSS Endpoint 中提取 IP 字面量追加至 BlockedCIDRs。
+// EffectiveSSRF 返回合并中台自身基础设施显式 IP 与平台托管网关域名后的 SSRF 规则副本（不修改原配置）。
+// 会从 MySQL DSN、Nacos ServerAddr、ShellBerth BaseURL 与 OSS Endpoint 中提取 IP 字面量追加至 BlockedCIDRs，
+// 并将平台托管网关的 DNS 域名加入 AllowedDomains；IP 字面量网关仍需显式配置 ssrf.allowedCidrs。
 func (c Config) EffectiveSSRF() SSRFConfig {
 	out := SSRFConfig{
 		AllowedDomains: slices.Clone(c.SSRF.AllowedDomains),
@@ -672,14 +673,11 @@ func (c Config) EffectiveSSRF() SSRFConfig {
 	addHostIP(extractEndpointHost(c.Sandbox.ShellBerth.BaseURL))
 	addHostIP(extractEndpointHost(c.OSS.Endpoint))
 
-	// 平台托管网关属于平台级可信出站目标，自动加入 SSRF 放行集合，业务无需重复配置。
+	// 平台托管网关的 DNS 域名属于平台级可信出站目标，自动加入域名放行；
+	// IP 字面量不自动放大 allowedCidrs，统一要求管理员显式配置，避免业务侧借网关网段探测同主机其他服务。
 	allowedDomains := make(map[string]struct{}, len(out.AllowedDomains))
 	for _, domain := range out.AllowedDomains {
 		allowedDomains[strings.ToLower(strings.TrimSuffix(domain, "."))] = struct{}{}
-	}
-	allowedPrefixes := make(map[string]struct{}, len(out.AllowedCIDRs))
-	for _, raw := range out.AllowedCIDRs {
-		allowedPrefixes[raw] = struct{}{}
 	}
 	providerNames := make([]string, 0, len(c.Providers))
 	for name := range c.Providers {
@@ -691,12 +689,7 @@ func (c Config) EffectiveSSRF() SSRFConfig {
 		if host == "" {
 			continue
 		}
-		if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
-			prefix := netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()).String()
-			if _, ok := allowedPrefixes[prefix]; !ok {
-				allowedPrefixes[prefix] = struct{}{}
-				out.AllowedCIDRs = append(out.AllowedCIDRs, prefix)
-			}
+		if _, err := netip.ParseAddr(host); err == nil {
 			continue
 		}
 		domain := strings.ToLower(strings.TrimSuffix(host, "."))

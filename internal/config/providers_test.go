@@ -30,6 +30,20 @@ func TestProvidersConfigDefaultsAndEnvExpansion(t *testing.T) {
 	if p.DefaultContextWindow != defaultProviderContextWindow || p.DefaultMaxTokens != defaultProviderMaxTokens {
 		t.Fatalf("expected gateway default window, got %+v", p)
 	}
+
+	// 只配置较小的 defaultContextWindow 时，默认 maxTokens 不应超过上下文窗口。
+	small, err := Load(configFile(t, `providers:
+  gw:
+    api: openai-completions
+    baseUrl: https://llm-gw.internal/v1
+    defaultContextWindow: 8000
+`))
+	if err != nil {
+		t.Fatalf("Load small-window provider failed: %v", err)
+	}
+	if got := small.Providers["gw"]; got.DefaultContextWindow != 8000 || got.DefaultMaxTokens != 8000 {
+		t.Fatalf("unexpected clamped defaults: %+v", got)
+	}
 }
 
 func TestProvidersConfigValidation(t *testing.T) {
@@ -89,8 +103,9 @@ func TestEffectiveSSRFIncludesPlatformProviders(t *testing.T) {
 	if !slices.Contains(ssrf.AllowedDomains, "llm-gw.internal") {
 		t.Fatalf("expected provider domain in allowedDomains, got %v", ssrf.AllowedDomains)
 	}
-	if !slices.Contains(ssrf.AllowedCIDRs, "10.20.30.40/32") {
-		t.Fatalf("expected provider IP in allowedCidrs, got %v", ssrf.AllowedCIDRs)
+	// IP 字面量供应商不得自动放大全局 allowedCidrs，必须由管理员显式配置。
+	if slices.Contains(ssrf.AllowedCIDRs, "10.20.30.40/32") {
+		t.Fatalf("provider IP must not be auto-added to allowedCidrs, got %v", ssrf.AllowedCIDRs)
 	}
 	// 原始配置不得被修改。
 	if len(cfg.SSRF.AllowedDomains) != 0 || len(cfg.SSRF.AllowedCIDRs) != 0 {

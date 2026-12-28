@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,6 +92,13 @@ const platformModelsYAML = `models:
     cost:
       input: 0.5
       output: 1.5
+  - provider: mu-xi
+    id: only-static
+    name: Only Static
+    api: openai-completions
+    baseUrl: https://dictionary.invalid/v1
+    contextWindow: 12000
+    maxTokens: 2000
 `
 
 func platformProvider(baseURL string, syncModels bool) config.ProviderConfig {
@@ -167,8 +175,8 @@ func TestPlatformCredentialFallbackAndModelSync(t *testing.T) {
 		t.Fatalf("effectiveCatalog: %v", err)
 	}
 	// 同步成功后，被托管且 syncModels 的 provider 仅保留网关返回的模型。
-	if _, ok := catalog.Find("mu-xi", "static-fallback"); ok {
-		t.Fatal("stale static model should not remain after successful sync")
+	if _, ok := catalog.Find("mu-xi", "only-static"); ok {
+		t.Fatal("static dictionary model not returned by gateway should be removed after successful sync")
 	}
 	app, err := rig.store.GetApp(ctx, "no-creds-app")
 	if err != nil {
@@ -377,4 +385,160 @@ func TestSyncModelsTimeoutAndInvalidModels(t *testing.T) {
 			t.Fatalf("invalid model id err = %v, want ErrModelSyncFailed", err)
 		}
 	})
+	t.Run("reports every failed provider", func(t *testing.T) {
+		handler := func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusServiceUnavailable) }
+		srvA := httptest.NewServer(http.HandlerFunc(handler))
+		srvB := httptest.NewServer(http.HandlerFunc(handler))
+		t.Cleanup(srvA.Close)
+		t.Cleanup(srvB.Close)
+		rig := newTestRig(t, func(d *RegistryDependencies) {
+			d.Config.ModelsFile = writeModelsFile(t, `models:
+  - provider: gw-a
+    id: model-a
+    api: openai-completions
+    baseUrl: https://dictionary.invalid/v1
+    contextWindow: 10000
+    maxTokens: 2000
+`)
+			d.Config.Providers = map[string]config.ProviderConfig{
+				"gw-a": platformProvider(srvA.URL+"/v1", true),
+				"gw-b": platformProvider(srvB.URL+"/v1", true),
+			}
+		})
+		if err := rig.reg.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		_, err := rig.reg.SyncModels(ctx)
+		if !errors.Is(err, ErrModelSyncFailed) {
+			t.Fatalf("SyncModels err = %v, want ErrModelSyncFailed", err)
+		}
+		for _, provider := range []string{"gw-a", "gw-b"} {
+			if !strings.Contains(err.Error(), provider) {
+				t.Fatalf("error should mention provider %q: %v", provider, err)
+			}
+		}
+	})
 }
+
+func TestModelCatalogCachePersistsAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	gw := &fakeGateway{models: []string{"new-model"}}
+	srv := httptest.NewServer(http.HandlerFunc(gw.handler))
+	t.Cleanup(srv.Close)
+
+	modelsPath := writeModelsFile(t, `models:
+  - provider: mu-xi
+    id: static-model
+    api: openai-completions
+    baseUrl: https://dictionary.invalid/v1
+    contextWindow: 10000
+    maxTokens: 2000
+`)
+	configure := func(d *RegistryDependencies) {
+		d.Config.ModelsFile = modelsPath
+		d.Config.Providers = map[string]config.ProviderConfig{
+			"mu-xi": platformProvider(srv.URL+"/v1", true),
+		}
+	}
+
+	rig1 := newTestRig(t, configure)
+	if err := rig1.reg.Start(ctx); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	if _, err := os.Stat(modelsPath + ".cache.json"); err != nil {
+		t.Fatalf("expected model catalog cache file: %v", err)
+	}
+
+	// 模拟进程重启时网关不可达：应恢复缓存中的模型目录而不是退回 models.yaml。
+	gw.setFail(true)
+	rig2 := newTestRig(t, configure)
+	if err := rig2.reg.Start(ctx); err != nil {
+		t.Fatalf("restart Start should not be blocked: %v", err)
+	}
+	catalog, err := rig2.reg.effectiveCatalog()
+	if err != nil {
+		t.Fatalf("effectiveCatalog: %v", err)
+	}
+	if _, ok := catalog.Find("mu-xi", "new-model"); !ok {
+		t.Fatal("expected cached synced model after restart")
+	}
+	if _, ok := catalog.Find("mu-xi", "static-model"); ok {
+		t.Fatal("cached synced catalog should take precedence over models.yaml fallback")
+	}
+}
+
+func TestModelSyncRefreshesSnapshotDegradedRuntime(t *testing.T) {
+	ctx := context.Background()
+	gw := &fakeGateway{models: []string{"static-model"}}
+	srv := httptest.NewServer(http.HandlerFunc(gw.handler))
+	t.Cleanup(srv.Close)
+
+	modelsPath := writeModelsFile(t, `models:
+  - provider: mu-xi
+    id: static-model
+    api: openai-completions
+    baseUrl: https://dictionary.invalid/v1
+    contextWindow: 10000
+    maxTokens: 2000
+`)
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.ModelsFile = modelsPath
+		d.Config.Providers = map[string]config.ProviderConfig{
+			"mu-xi": platformProvider(srv.URL+"/v1", true),
+		}
+	})
+	now := rig.now
+	if _, err := rig.store.CreateApp(ctx, storage.App{
+		AppID: "degraded-app", Name: "降级业务", TokenHash: "hash",
+		AppPolicy: storage.AppPolicy{AllowedNacosGroups: []string{"degraded"}},
+		Status:    storage.AppStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	nacosCfg, err := rig.store.CreateConfig(ctx, storage.AppConfig{
+		AppID: "degraded-app", Name: "nacos-cfg", ConfigMode: storage.ConfigModeNacos,
+		NacosGroup: ptrString("degraded"), NacosDataID: ptrString("runtime.yaml"), CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreateConfig: %v", err)
+	}
+	if err := rig.store.SetActiveConfig(ctx, "degraded-app", nacosCfg.ID); err != nil {
+		t.Fatalf("SetActiveConfig: %v", err)
+	}
+	resolvedYAML := "profiles:\n  helper:\n    provider: mu-xi\n    model: static-model\n"
+	if err := rig.store.UpsertSnapshot(ctx, storage.AppSnapshot{
+		AppID: "degraded-app", ConfigID: nacosCfg.ID, ResolvedYAML: resolvedYAML, SkillManifest: "[]", UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertSnapshot: %v", err)
+	}
+
+	if err := rig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	status, err := rig.reg.RuntimeStatus(ctx, "degraded-app")
+	if err != nil || status.ConfigSource != configSourceSnapshot {
+		t.Fatalf("expected snapshot-degraded runtime, status=%+v err=%v", status, err)
+	}
+	oldRT, err := rig.reg.GetRuntime("degraded-app")
+	if err != nil {
+		t.Fatalf("GetRuntime before sync: %v", err)
+	}
+
+	gw.setModels("static-model", "new-model")
+	if _, err := rig.reg.SyncModels(ctx); err != nil {
+		t.Fatalf("SyncModels: %v", err)
+	}
+	newRT, err := rig.reg.GetRuntime("degraded-app")
+	if err != nil {
+		t.Fatalf("GetRuntime after sync: %v", err)
+	}
+	if newRT == oldRT {
+		t.Fatal("snapshot-degraded runtime must be refreshed after model sync")
+	}
+	status, err = rig.reg.RuntimeStatus(ctx, "degraded-app")
+	if err != nil || status.ConfigSource != configSourceSnapshot {
+		t.Fatalf("refreshed runtime should keep snapshot source, status=%+v err=%v", status, err)
+	}
+}
+
+func ptrString(s string) *string { return &s }

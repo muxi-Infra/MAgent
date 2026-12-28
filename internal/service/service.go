@@ -47,6 +47,9 @@ var (
 // RuntimeProvider 按 app_id 提供当前生效的 Runtime，避免 service 与 registry 构造时循环依赖。
 type RuntimeProvider func(appID string) (*runtime.Runtime, error)
 
+// RuntimeLeaseProvider 按 app_id 借出当前生效的 Runtime 与归还回调，保障热切换时精确排空在途 Run。
+type RuntimeLeaseProvider func(appID string) (*runtime.Runtime, func(), error)
+
 // AgentReadyChecker 校验目标 AgentProfile 可用性（Profile 存在、模型在白名单且 optional: false MCP 就绪）。
 type AgentReadyChecker func(ctx context.Context, appID, agentID string) error
 
@@ -58,6 +61,7 @@ type ServiceDependencies struct {
 	SessionStore    storage.SessionStoreProvider
 	Offload         storage.OffloadService
 	GetRuntime      RuntimeProvider
+	AcquireRuntime  RuntimeLeaseProvider
 	CheckAgentReady AgentReadyChecker
 }
 
@@ -344,12 +348,15 @@ func (s *SessionService) CreateSession(ctx context.Context, appID, userID, agent
 	if utf8.RuneCountInString(title) > 255 {
 		return storage.SessionView{}, fmt.Errorf("%w: title exceeds 255 characters", ErrInvalidArgument)
 	}
-	if s.deps.Store == nil || s.deps.GetRuntime == nil {
+	if s.deps.Store == nil || (s.deps.GetRuntime == nil && s.deps.AcquireRuntime == nil) {
 		return storage.SessionView{}, ErrNotImplemented
 	}
-	rt, err := s.deps.GetRuntime(appID)
+	rt, releaseRT, err := s.acquireRuntime(appID)
 	if err != nil {
 		return storage.SessionView{}, err
+	}
+	if releaseRT != nil {
+		defer releaseRT()
 	}
 	if _, ok := rt.Profile(agentID); !ok {
 		return storage.SessionView{}, fmt.Errorf("%w: agent %q", ErrNotFound, agentID)

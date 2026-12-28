@@ -48,8 +48,11 @@ func (s *SessionService) GetSessionSnapshot(ctx context.Context, appID, userID, 
 	}
 
 	profileFound := false
-	if s.deps.GetRuntime != nil {
-		if rt, rtErr := s.deps.GetRuntime(appID); rtErr == nil && rt != nil {
+	if s.deps.GetRuntime != nil || s.deps.AcquireRuntime != nil {
+		if rt, releaseRT, rtErr := s.acquireRuntime(appID); rtErr == nil && rt != nil {
+			if releaseRT != nil {
+				defer releaseRT()
+			}
 			if p, ok := rt.Profile(rec.AgentID); ok && p != nil {
 				profileFound = true
 				snap.Provider = string(p.Provider)

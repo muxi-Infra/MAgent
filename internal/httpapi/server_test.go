@@ -160,6 +160,8 @@ func TestWriteDomainError(t *testing.T) {
 	}{
 		{err: fmt.Errorf("wrap: %w", auth.ErrUnauthorized), wantStatus: http.StatusUnauthorized, wantCode: "unauthorized"},
 		{err: registry.ErrConfigValidation, wantStatus: http.StatusUnprocessableEntity, wantCode: "config_validation_failed"},
+		{err: registry.ErrProfileUnavailable, wantStatus: http.StatusConflict, wantCode: "agent_profile_unavailable"},
+		{err: registry.ErrMCPUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: "mcp_unavailable"},
 		{err: service.ErrSessionBusy, wantStatus: http.StatusConflict, wantCode: "session_busy"},
 		{err: service.ErrCursorExpired, wantStatus: http.StatusGone, wantCode: "cursor_expired"},
 		{err: service.ErrSandboxConcurrency, wantStatus: http.StatusTooManyRequests, wantCode: "sandbox_concurrency_exceeded"},

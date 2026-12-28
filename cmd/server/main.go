@@ -87,8 +87,11 @@ func main() {
 		GetRuntime: func(appID string) (*runtime.Runtime, error) {
 			return reg.GetRuntime(appID)
 		},
+		AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
+			return reg.AcquireRuntime(appID)
+		},
 		CheckAgentReady: func(ctx context.Context, appID, agentID string) error {
-			return reg.CheckAgentReady(ctx, appID, agentID)
+			return translateRegistryReadyErr(reg.CheckAgentReady(ctx, appID, agentID))
 		},
 	})
 	reg = registry.NewAppRegistry(registry.RegistryDependencies{
@@ -159,5 +162,22 @@ func main() {
 	}
 	if exitCode != 0 {
 		os.Exit(exitCode)
+	}
+}
+
+func translateRegistryReadyErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, registry.ErrProfileUnavailable):
+		return service.ErrProfileUnavailable
+	case errors.Is(err, registry.ErrMCPUnavailable):
+		return service.ErrMCPUnavailable
+	case errors.Is(err, registry.ErrForbidden):
+		return service.ErrForbidden
+	case errors.Is(err, registry.ErrNotFound):
+		return service.ErrNotFound
+	default:
+		return err
 	}
 }

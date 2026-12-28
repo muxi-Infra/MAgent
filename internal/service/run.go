@@ -40,6 +40,8 @@ type activeRun struct {
 
 	sess        *session.Session
 	broadcaster *runBroadcaster
+	releaseOnce sync.Once
+	releaseRT   func()
 
 	settling       atomic.Bool
 	settledBarrier chan struct{}
@@ -58,6 +60,14 @@ type activeRun struct {
 	// 在线高风险工具审批挂起表（key: tool_call_id）。
 	approvalMu sync.Mutex
 	approvals  map[string]*approvalEntry
+}
+
+func (r *activeRun) releaseRuntime() {
+	r.releaseOnce.Do(func() {
+		if r.releaseRT != nil {
+			r.releaseRT()
+		}
+	})
 }
 
 func (r *activeRun) recordUncommitted(item MessageItem) {
@@ -242,11 +252,20 @@ func (s *SessionService) StartRun(ctx context.Context, appID, userID string, req
 		return nil, err
 	}
 
-	rt, profile, err := s.resolveReadyProfile(ctx, appID, agentID, ErrNotFound)
+	rt, profile, releaseRT, err := s.resolveReadyProfile(ctx, appID, agentID, ErrNotFound)
 	if err != nil {
 		return nil, err
 	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if releaseRT != nil {
+				releaseRT()
+			}
+		})
+	}
 	if err := s.admitRun(ctx, appID, userID, profile); err != nil {
+		release()
 		return nil, err
 	}
 
@@ -257,6 +276,7 @@ func (s *SessionService) StartRun(ctx context.Context, appID, userID string, req
 		view, err := s.CreateSession(ctx, appID, userID, agentID, req.Title)
 		if err != nil {
 			s.limiter.release(appID, userID, profile.Sandbox)
+			release()
 			return nil, err
 		}
 		sessionID = view.SessionID
@@ -270,6 +290,7 @@ func (s *SessionService) StartRun(ctx context.Context, appID, userID string, req
 		ephemeral: req.Ephemeral,
 		sandbox:   profile.Sandbox,
 		rt:        rt,
+		releaseRT: release,
 		input:     sdkInput,
 	})
 }
@@ -306,14 +327,24 @@ func (s *SessionService) StartSessionRun(ctx context.Context, appID, userID, ses
 		return nil, err
 	}
 
-	rt, profile, err := s.resolveReadyProfile(ctx, appID, rec.AgentID, ErrProfileUnavailable)
+	rt, profile, releaseRT, err := s.resolveReadyProfile(ctx, appID, rec.AgentID, ErrProfileUnavailable)
 	if err != nil {
 		return nil, err
 	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if releaseRT != nil {
+				releaseRT()
+			}
+		})
+	}
 	if s.isSessionBusy(sessionID) {
+		release()
 		return nil, fmt.Errorf("%w: session %q is busy", ErrSessionBusy, sessionID)
 	}
 	if err := s.admitRun(ctx, appID, userID, profile); err != nil {
+		release()
 		return nil, err
 	}
 
@@ -325,6 +356,7 @@ func (s *SessionService) StartSessionRun(ctx context.Context, appID, userID, ses
 		ephemeral: false,
 		sandbox:   profile.Sandbox,
 		rt:        rt,
+		releaseRT: release,
 		input:     sdkInput,
 	})
 }
@@ -337,6 +369,7 @@ type launchParams struct {
 	ephemeral bool
 	sandbox   bool
 	rt        *runtime.Runtime
+	releaseRT func()
 	input     session.Input
 }
 
@@ -353,21 +386,33 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 	if s.draining {
 		s.mu.Unlock()
 		s.limiter.release(p.appID, p.userID, p.sandbox)
+		if p.releaseRT != nil {
+			p.releaseRT()
+		}
 		return nil, ErrServiceDraining
 	}
 	if _, busy := s.activeRuns[p.sessionID]; busy {
 		s.mu.Unlock()
 		s.limiter.release(p.appID, p.userID, p.sandbox)
+		if p.releaseRT != nil {
+			p.releaseRT()
+		}
 		return nil, fmt.Errorf("%w: session %q already has an active run", ErrSessionBusy, p.sessionID)
 	}
 	if _, starting := s.starting[p.sessionID]; starting {
 		s.mu.Unlock()
 		s.limiter.release(p.appID, p.userID, p.sandbox)
+		if p.releaseRT != nil {
+			p.releaseRT()
+		}
 		return nil, fmt.Errorf("%w: session %q is already starting a run", ErrSessionBusy, p.sessionID)
 	}
 	if _, archiving := s.archiving[p.sessionID]; archiving {
 		s.mu.Unlock()
 		s.limiter.release(p.appID, p.userID, p.sandbox)
+		if p.releaseRT != nil {
+			p.releaseRT()
+		}
 		return nil, fmt.Errorf("%w: session %q is archiving", ErrSessionBusy, p.sessionID)
 	}
 	s.starting[p.sessionID] = struct{}{}
@@ -384,6 +429,7 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 		sandbox:        p.sandbox,
 		traceID:        traceID,
 		broadcaster:    newRunBroadcaster(p.sessionID, runID, s.deps.Config.Limits.RunEventBufferSize, s.newID),
+		releaseRT:      p.releaseRT,
 		settledBarrier: make(chan struct{}),
 	}
 
@@ -409,6 +455,7 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 		}
 		s.mu.Unlock()
 		s.limiter.release(p.appID, p.userID, p.sandbox)
+		run.releaseRuntime()
 		close(run.settledBarrier)
 		run.broadcaster.Drain()
 		s.runWG.Done()
@@ -649,13 +696,14 @@ func (s *SessionService) awaitAndSettle(run *activeRun, unsub func(), settledCh 
 		}
 	}
 
-	// 收尾第 4 步：摘除 activeRuns、释放四级并发槽位并唤醒等待收尾屏障的续轮请求。
+	// 收尾第 4 步：摘除 activeRuns、释放四级并发槽位与 Runtime 租约，并唤醒等待收尾屏障的续轮请求。
 	s.mu.Lock()
 	if s.activeRuns[run.sessionID] == run {
 		delete(s.activeRuns, run.sessionID)
 	}
 	s.mu.Unlock()
 	s.limiter.release(run.appID, run.userID, run.sandbox)
+	run.releaseRuntime()
 	close(run.settledBarrier)
 
 	// 收尾第 5 步：发射最终 run_settled 并关闭全部 SSE 订阅者通道。
@@ -826,10 +874,21 @@ func extractAssistantMessage(msg agent.AgentMessage) *ai.AssistantMessage {
 }
 
 func (s *SessionService) checkDepsReady() error {
-	if s.deps.Store == nil || s.deps.SessionStore == nil || s.deps.GetRuntime == nil {
+	if s.deps.Store == nil || s.deps.SessionStore == nil || (s.deps.GetRuntime == nil && s.deps.AcquireRuntime == nil) {
 		return ErrNotImplemented
 	}
 	return nil
+}
+
+func (s *SessionService) acquireRuntime(appID string) (*runtime.Runtime, func(), error) {
+	if s.deps.AcquireRuntime != nil {
+		return s.deps.AcquireRuntime(appID)
+	}
+	if s.deps.GetRuntime == nil {
+		return nil, nil, ErrNotImplemented
+	}
+	rt, err := s.deps.GetRuntime(appID)
+	return rt, nil, err
 }
 
 // admitRun 在入口执行业务启用态、allowed_models 白名单、日配额前置核验与四级速率/并发准入。
@@ -892,24 +951,27 @@ func (s *SessionService) checkMidRunQuota(ctx context.Context, run *activeRun) e
 	return nil
 }
 
-func (s *SessionService) resolveReadyProfile(ctx context.Context, appID, agentID string, missingErr error) (*runtime.Runtime, *runtime.AgentProfile, error) {
+func (s *SessionService) resolveReadyProfile(ctx context.Context, appID, agentID string, missingErr error) (*runtime.Runtime, *runtime.AgentProfile, func(), error) {
 	if s.deps.CheckAgentReady != nil {
 		if err := s.deps.CheckAgentReady(ctx, appID, agentID); err != nil {
 			if errors.Is(err, ErrProfileUnavailable) && missingErr != nil && !errors.Is(missingErr, ErrProfileUnavailable) {
-				return nil, nil, fmt.Errorf("%w: agent %q", missingErr, agentID)
+				return nil, nil, nil, fmt.Errorf("%w: agent %q", missingErr, agentID)
 			}
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
-	rt, err := s.deps.GetRuntime(appID)
+	rt, releaseRT, err := s.acquireRuntime(appID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	profile, ok := rt.Profile(agentID)
 	if !ok {
-		return nil, nil, fmt.Errorf("%w: agent %q", missingErr, agentID)
+		if releaseRT != nil {
+			releaseRT()
+		}
+		return nil, nil, nil, fmt.Errorf("%w: agent %q", missingErr, agentID)
 	}
-	return rt, profile, nil
+	return rt, profile, releaseRT, nil
 }
 
 func (s *SessionService) waitIfSettling(ctx context.Context, sessionID string) error {

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
-	"github.com/muxi-Infra/MAgent/internal/storage"
 )
 
 func TestSkillSingleflightDeduplicationAndHardlinkReadOnlyView(t *testing.T) {
@@ -87,34 +86,7 @@ func TestSkillSingleflightDeduplicationAndHardlinkReadOnlyView(t *testing.T) {
 
 func TestSkillTTLAsyncRefreshAndForceActivateAndCacheGC(t *testing.T) {
 	ctx := context.Background()
-	rig := newTestRig(t)
-	if err := rig.reg.Start(ctx); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	rig.skClient.Put("prod", "team-a", "refund-policy", "v1", map[string]string{
-		"SKILL.md": "---\nname: refund-policy\ndescription: v1\n---\nbody v1",
-	})
-
-	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
-		AppID: "ttl-app",
-		Name:  "TTL App",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-ttl"},
-		},
-		AppPolicy: storage.AppPolicy{
-			AllowedModels:      []string{"deepseek/deepseek-chat"},
-			AllowedNacosGroups: []string{"team-a"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("CreateApp: %v", err)
-	}
-
-	cfgRes, err := rig.reg.CreateConfig(ctx, "ttl-app", CreateConfigInput{
-		Name:       "v1",
-		ConfigMode: storage.ConfigModeInline,
-		ConfigYAML: `skillSources:
+	appFile := writeDeclaredAppFile(t, `skillSources:
   - from: nacos
     namespace: prod
     group: team-a
@@ -123,11 +95,22 @@ profiles:
     provider: deepseek
     model: deepseek-chat
     skills: ["refund-policy"]
-`,
-		Activate: true,
+`)
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:              "ttl-app",
+			Name:               "TTL App",
+			Token:              "tok-ttl",
+			AllowedModels:      []string{"deepseek/deepseek-chat"},
+			AllowedNacosGroups: []string{"team-a"},
+			Config:             config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
+		}}
 	})
-	if err != nil {
-		t.Fatalf("CreateConfig: %v", err)
+	rig.skClient.Put("prod", "team-a", "refund-policy", "v1", map[string]string{
+		"SKILL.md": "---\nname: refund-policy\ndescription: v1\n---\nbody v1",
+	})
+	if err := rig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 
 	v1CacheDir := rig.reg.skillCache.skillDirPath("prod", "team-a", "refund-policy", "v1")
@@ -163,24 +146,11 @@ profiles:
 		return err == nil && sk.Content == "body v2"
 	}, "skill TTL refresh to v2")
 
-	// v1 不再被任何 Runtime 或快照引用，应被回收删除。
+	// v1 不再被任何 Runtime 引用，应被回收删除。
 	waitUntil(t, 2*time.Second, func() bool {
 		_, err := os.Stat(v1CacheDir)
 		return errors.Is(err, os.ErrNotExist)
 	}, "gc of unreferenced v1 skill cache dir")
-
-	// 更新至 v3，不等待 5 分钟 TTL，直接通过幂等 ActivateConfig 强刷立即生效。
-	rig.skClient.Put("prod", "team-a", "refund-policy", "v3", map[string]string{
-		"SKILL.md": "---\nname: refund-policy\ndescription: v3\n---\nbody v3",
-	})
-	if _, err := rig.reg.ActivateConfig(ctx, "ttl-app", cfgRes.ID); err != nil {
-		t.Fatalf("idempotent force ActivateConfig failed: %v", err)
-	}
-	rt3, _ := rig.reg.GetRuntime("ttl-app")
-	sk3, err := rt3.Skill(ctx, "refund-policy")
-	if err != nil || sk3.Content != "body v3" {
-		t.Fatalf("expected force refresh skill body v3, got (%+v, %v)", sk3, err)
-	}
 }
 
 func TestNacos3xSkillClientAuthRefreshAndZipSlipProtection(t *testing.T) {

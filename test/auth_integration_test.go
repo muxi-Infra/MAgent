@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,45 +26,6 @@ import (
 
 type fakeAuthStore struct {
 	storage.PlatformStore
-	apps map[string]storage.App
-	err  error
-}
-
-func (f *fakeAuthStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
-	if f.err != nil {
-		return storage.App{}, f.err
-	}
-	app, ok := f.apps[tokenHash]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-
-func (f *fakeAuthStore) GetApp(_ context.Context, appID string) (storage.App, error) {
-	if f.err != nil {
-		return storage.App{}, f.err
-	}
-	for _, app := range f.apps {
-		if app.AppID == appID {
-			return app, nil
-		}
-	}
-	return storage.App{}, storage.ErrNotFound
-}
-
-func (f *fakeAuthStore) ListApps(_ context.Context, _ storage.AppFilter) ([]storage.AppView, int, error) {
-	if f.err != nil {
-		return nil, 0, f.err
-	}
-	return []storage.AppView{}, 0, nil
-}
-
-func (f *fakeAuthStore) ListConfigs(_ context.Context, _ string, _, _ int) ([]storage.AppConfigSummary, int, error) {
-	if f.err != nil {
-		return nil, 0, f.err
-	}
-	return []storage.AppConfigSummary{}, 0, nil
 }
 
 // TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration 验证 httpapi 路由分组、auth 双层中间件与 registry.LookupAppByTokenHash 的端到端衔接。
@@ -75,17 +38,42 @@ func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 		disabledToken = "magent_app_disabled_token"
 	)
 
-	store := &fakeAuthStore{
-		apps: map[string]storage.App{
-			auth.HashAppToken(activeToken):   {AppID: "after-sales", Status: storage.AppStatusActive},
-			auth.HashAppToken(disabledToken): {AppID: "frozen-app", Status: storage.AppStatusDisabled},
-		},
+	modelsFile := filepath.Join(t.TempDir(), "models.yaml")
+	if err := os.WriteFile(modelsFile, []byte("models:\n  - provider: openai\n    id: gpt-4o-mini\n    api: openai-completions\n    contextWindow: 128000\n    maxTokens: 16384\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	reg := registry.NewAppRegistry(registry.RegistryDependencies{Store: store})
+	appFile := filepath.Join(t.TempDir(), "after-sales.yaml")
+	if err := os.WriteFile(appFile, []byte("profiles:\n  cs:\n    provider: openai\n    model: gpt-4o-mini\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.ModelsFile = modelsFile
+	cfg.Providers = map[string]config.ProviderConfig{
+		"openai": {API: "openai-completions", BaseURL: "https://api.openai.com/v1", APIKey: "sk-test", DefaultContextWindow: 128000, DefaultMaxTokens: 16384},
+	}
+	cfg.Apps = []config.DeclaredAppConfig{{
+		AppID: "after-sales", Name: "售后", Token: activeToken,
+		Config: config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
+	}}
+	reg := registry.NewAppRegistry(registry.RegistryDependencies{Config: cfg, Store: &fakeAuthStore{}})
+	if err := reg.Start(context.Background()); err != nil {
+		t.Fatalf("reg.Start: %v", err)
+	}
+	t.Cleanup(func() { reg.CloseAll(context.Background()) })
+
+	var lookupErr atomic.Value
 	handler := httpapi.NewHandler(httpapi.Dependencies{
 		Control:    reg,
 		AdminToken: adminSecret,
-		AppLookup:  reg.LookupAppByTokenHash,
+		AppLookup: func(ctx context.Context, tokenHash string) (auth.AppRecord, bool, error) {
+			if errVal := lookupErr.Load(); errVal != nil {
+				return auth.AppRecord{}, false, errVal.(error)
+			}
+			if tokenHash == auth.HashAppToken(disabledToken) {
+				return auth.AppRecord{AppID: "frozen-app", Active: false}, true, nil
+			}
+			return reg.LookupAppByTokenHash(ctx, tokenHash)
+		},
 	})
 
 	do := func(method, path string, headers map[string]string) *httptest.ResponseRecorder {
@@ -103,16 +91,16 @@ func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 		t.Fatalf("/healthz status=%d trace=%q", rec.Code, rec.Header().Get(auth.HeaderTraceID))
 	}
 
-	// 管理端路由受 X-Admin-Token 保护；通过后进入真实 AppRegistry.ListApps 返回 200。
-	if rec := do(http.MethodGet, "/admin/v1/apps", nil); rec.Code != http.StatusUnauthorized {
+	// 管理端路由受 X-Admin-Token 保护。
+	if rec := do(http.MethodPost, "/admin/v1/models/sync", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("missing admin token status=%d, want 401", rec.Code)
 	}
-	if rec := do(http.MethodGet, "/admin/v1/apps", map[string]string{auth.HeaderAdminToken: adminSecret}); rec.Code != http.StatusOK {
+	if rec := do(http.MethodPost, "/admin/v1/models/sync", map[string]string{auth.HeaderAdminToken: adminSecret}); rec.Code != http.StatusOK {
 		t.Fatalf("valid admin token status=%d, want 200 (passed auth middleware)", rec.Code)
 	}
 
 	// 配置与能力只读路由豁免 X-User-Id；通过后由真实 AppRegistry 返回 200。
-	for _, path := range []string{"/v1/configs", "/v1/runtime/status", "/v1/agents", "/v1/skills", "/v1/tools"} {
+	for _, path := range []string{"/v1/runtime/status", "/v1/agents", "/v1/skills", "/v1/tools"} {
 		rec := do(http.MethodGet, path, map[string]string{
 			auth.HeaderAuthorization: "Bearer " + activeToken,
 		})
@@ -142,7 +130,7 @@ func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 		}
 	}
 
-	// 未知令牌（storage.ErrNotFound）返回 401；禁用业务返 403；底层存储故障返脱敏 500。
+	// 未知令牌返回 401；禁用业务返 403；底层故障返脱敏 500。
 	if rec := do(http.MethodGet, "/v1/agents", map[string]string{
 		auth.HeaderAuthorization: "Bearer unknown_token",
 	}); rec.Code != http.StatusUnauthorized {
@@ -154,7 +142,7 @@ func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 		t.Fatalf("disabled app status=%d, want 403", rec.Code)
 	}
 
-	store.err = errors.New("dial tcp 10.0.0.10:3306: secret failure")
+	lookupErr.Store(errors.New("dial tcp 10.0.0.10:3306: secret failure"))
 	rec := do(http.MethodGet, "/v1/agents", map[string]string{
 		auth.HeaderAuthorization: "Bearer " + activeToken,
 	})

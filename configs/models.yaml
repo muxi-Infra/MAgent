@@ -1,56 +1,50 @@
-# 模型元数据示例。上线前按实际网关校准容量与能力，凭据由业务档案托管。
-# provider 标识业务凭据域，对应 provider_configs.<provider>，其中 base_url 可覆盖默认地址。
-# api 表示底层模型协议。不同供应商的域名即使使用相同协议也应分设 provider，避免密钥错发。
+# 模型规格字典（纯字典，不含端点与凭据）。
+#
+# 本文件只为 server.yaml providers 中 syncModels: true 的托管网关提供按模型 ID 匹配的规格
+# （contextWindow / maxTokens / reasoning / input / cost 等）。平台统一网关是唯一模型入口，
+# 业务线不直连上游，因此条目不写 baseUrl（端点始终以 server.yaml providers 为准）。
+#
+# 匹配规则：同步时先按 (provider, id) 精确匹配，再按纯 id 跨 provider 匹配；api 字段仅用于
+# 通过静态格式校验，实际协议以网关配置为准。字典未命中的模型使用网关 defaultContextWindow /
+# defaultMaxTokens 兜底；网关 /v1/models 未返回的模型即使写在字典里也不生效（避免"选了却调不通"）。
+#
+# 为非标别名（如 ark-code-latest）单独覆写参数时，补一条对应 provider 的记录即可。
+# 上线前按实际网关校准窗口与单价；cost 单位为人民币元 / 1M tokens。
 models:
-  - provider: deepseek
+  - provider: mu-xi
     id: deepseek-chat
     name: DeepSeek Chat
     api: openai-completions
-    baseUrl: https://api.deepseek.com/v1
     input: [text]
     contextWindow: 65536
     maxTokens: 8192
     reasoning: false
 
-  - provider: deepseek
+  - provider: mu-xi
     id: deepseek-reasoner
     name: DeepSeek Reasoner
     api: openai-completions
-    baseUrl: https://api.deepseek.com/v1
     input: [text]
     contextWindow: 65536
     maxTokens: 8192
     reasoning: true
 
-  - provider: openai
+  - provider: mu-xi
     id: gpt-4o-mini
     name: GPT-4o mini
     api: openai-completions
-    baseUrl: https://api.openai.com/v1
     input: [text, image]
     contextWindow: 128000
     maxTokens: 16384
     reasoning: false
 
-  - provider: anthropic
-    id: claude-sonnet-4-5
-    name: Claude Sonnet 4.5
-    api: anthropic-messages
-    baseUrl: https://api.anthropic.com
-    input: [text, image]
-    contextWindow: 200000
-    maxTokens: 16384
-    reasoning: true
-    promptCache:
-      short: 5m
-      long: 1h
-
-  - provider: google
-    id: gemini-2.5-flash
-    name: Gemini 2.5 Flash
-    api: google-generative-ai
-    baseUrl: https://generativelanguage.googleapis.com
-    input: [text, image]
-    contextWindow: 1048576
-    maxTokens: 65536
-    reasoning: true
+  # 别名覆写示例（取消注释即生效）：
+  # - provider: mu-xi
+  #   id: ark-code-latest
+  #   name: Ark Code Alias
+  #   api: openai-completions
+  #   input: [text]
+  #   contextWindow: 200000
+  #   maxTokens: 8192
+  #   reasoning: false
+  #   cost: {input: 2, output: 8}

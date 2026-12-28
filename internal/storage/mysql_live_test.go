@@ -34,8 +34,7 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 		clean, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
 		for _, table := range []string{"platform_usage_logs", "platform_approval_logs", "platform_runs",
-			"platform_sessions", "platform_daily_usage", "platform_app_snapshots",
-			"platform_app_configs", "platform_sandbox_accounts", "platform_apps"} {
+			"platform_sessions", "platform_daily_usage", "platform_sandbox_accounts"} {
 			if _, err := s.DB().ExecContext(clean, "DELETE FROM "+table+" WHERE app_id = ?", id); err != nil {
 				t.Errorf("clean %s: %v", table, err)
 			}
@@ -45,67 +44,6 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 		}
 	})
 
-	app := exampleApp(id)
-	_, err = s.CreateApp(ctx, app)
-	checkError(t, err, nil)
-	_, err = s.CreateApp(ctx, app)
-	checkError(t, err, ErrAlreadyExists)
-	_, err = s.PatchApp(ctx, id, AppPatch{MaxQPS: ptr(12)})
-	checkError(t, err, nil)
-	checkError(t, s.RotateAppToken(ctx, id, id+"-new", testTime), nil)
-	checkError(t, s.RotateAppToken(ctx, id, id+"-new", testTime), nil)
-	got, err := s.GetAppByTokenHash(ctx, id+"-new")
-	checkError(t, err, nil)
-	if got.AppID != id || got.ProviderConfigs["p"].APIKey != "private-api" || got.MaxQPS != 12 {
-		t.Fatal("app round trip failed")
-	}
-	got, err = s.GetApp(ctx, id)
-	checkError(t, err, nil)
-	if got.TokenHash != id+"-new" || got.AppID != id {
-		t.Fatal("app lookup failed")
-	}
-	activeApps, err := s.ListActiveApps(ctx)
-	checkError(t, err, nil)
-	if !slices.ContainsFunc(activeApps, func(a App) bool {
-		return a.AppID == id && a.ProviderConfigs["p"].APIKey == "private-api"
-	}) {
-		t.Fatal("app missing from ListActiveApps")
-	}
-	for page := 1; ; page++ {
-		apps, total, err := s.ListApps(ctx, AppFilter{Page: page, PageSize: 100})
-		checkError(t, err, nil)
-		if slices.ContainsFunc(apps, func(v AppView) bool {
-			return v.AppID == id && v.MaxQPS == 12 && v.ProviderConfigs["p"].HasAPIKey
-		}) {
-			break
-		}
-		if page*100 >= total {
-			t.Fatal("app missing from list")
-		}
-	}
-
-	cfg, err := s.CreateConfig(ctx, AppConfig{AppID: id, Name: "inline", ConfigMode: ConfigModeInline, ConfigYAML: ptr("agents: []")})
-	checkError(t, err, nil)
-	saved, err := s.GetConfig(ctx, id, cfg.ID)
-	checkError(t, err, nil)
-	if saved.ConfigYAML == nil || *saved.ConfigYAML != "agents: []" {
-		t.Fatal("inline YAML missing")
-	}
-	configs, total, err := s.ListConfigs(ctx, id, 1, 10)
-	checkError(t, err, nil)
-	if total != 1 || len(configs) != 1 || configs[0].ID != cfg.ID || configs[0].Name != cfg.Name {
-		t.Fatal("config list mismatch")
-	}
-	checkError(t, s.SetActiveConfig(ctx, id, cfg.ID), nil)
-	snap := AppSnapshot{AppID: id, ConfigID: cfg.ID, ResolvedYAML: "agents: []", SkillManifest: "[]", UpdatedAt: testTime}
-	checkError(t, s.UpsertSnapshot(ctx, snap), nil)
-	snap.SkillManifest = `["new"]`
-	checkError(t, s.UpsertSnapshot(ctx, snap), nil)
-	stored, err := s.GetSnapshot(ctx, id)
-	checkError(t, err, nil)
-	if stored != snap {
-		t.Fatal("snapshot upsert mismatch")
-	}
 	acct, err := s.GetOrCreateSandboxAccount(ctx, id, "user", func(context.Context) (SandboxAccount, error) {
 		return SandboxAccount{AccountID: id, APIKey: "test-only-key"}, nil
 	})

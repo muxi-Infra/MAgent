@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -42,7 +43,18 @@ func validTestServeConfig(t *testing.T) config.Config {
 	cfg.Server.ShutdownTimeout = 8 * time.Second
 	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent_test?parseTime=true&loc=UTC"
 	cfg.ModelsFile = filepath.Join("..", "..", "configs", "models.yaml")
-	cfg.SSRF.AllowedDomains = []string{"api.openai.com"}
+	// 平台托管网关是唯一模型入口：serve 配置必须托管 provider 并指定其目录中的默认模型。
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mu-xi": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "test-platform-key",
+			DefaultContextWindow: 128000,
+			DefaultMaxTokens:     16384,
+		},
+	}
+	cfg.DefaultProvider = "mu-xi"
+	cfg.DefaultModel = "gpt-4o-mini"
 	return cfg
 }
 
@@ -53,8 +65,6 @@ type fakeServerStore struct {
 	convergeCalled bool
 	convergeMsg    string
 	apps           map[string]storage.App
-	configs        map[string]map[int64]storage.AppConfig
-	snapshots      map[string]storage.AppSnapshot
 	runs           map[string]storage.RunRecord
 	closed         bool
 }
@@ -74,9 +84,7 @@ func newFakeServerStore() *fakeServerStore {
 				},
 			},
 		},
-		configs:   make(map[string]map[int64]storage.AppConfig),
-		snapshots: make(map[string]storage.AppSnapshot),
-		runs:      make(map[string]storage.RunRecord),
+		runs: make(map[string]storage.RunRecord),
 	}
 }
 
@@ -92,61 +100,6 @@ func (f *fakeServerStore) Close() error {
 	f.closed = true
 	f.events = append(f.events, "store.Close")
 	f.mu.Unlock()
-	return nil
-}
-func (f *fakeServerStore) GetApp(_ context.Context, appID string) (storage.App, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	app, ok := f.apps[appID]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-func (f *fakeServerStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, app := range f.apps {
-		if app.TokenHash == tokenHash {
-			return app, nil
-		}
-	}
-	return storage.App{}, storage.ErrNotFound
-}
-func (f *fakeServerStore) ListActiveApps(context.Context) ([]storage.App, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []storage.App
-	for _, app := range f.apps {
-		if app.Status == storage.AppStatusActive {
-			out = append(out, app)
-		}
-	}
-	return out, nil
-}
-func (f *fakeServerStore) GetConfig(_ context.Context, appID string, configID int64) (storage.AppConfig, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if m, ok := f.configs[appID]; ok {
-		if cfg, ok := m[configID]; ok {
-			return cfg, nil
-		}
-	}
-	return storage.AppConfig{}, storage.ErrNotFound
-}
-func (f *fakeServerStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	snap, ok := f.snapshots[appID]
-	if !ok {
-		return storage.AppSnapshot{}, storage.ErrNotFound
-	}
-	return snap, nil
-}
-func (f *fakeServerStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.snapshots[snap.AppID] = snap
 	return nil
 }
 func (f *fakeServerStore) ConvergeStaleRuns(_ context.Context, msg string, _ time.Time) (int64, error) {
@@ -251,29 +204,8 @@ func (p *mockModelProvider) StreamSimple(model *ai.Model, req ai.RequestContext,
 
 type noopControl struct{}
 
-func (noopControl) CreateApp(context.Context, registry.CreateAppInput) (registry.CreateAppResult, error) {
-	return registry.CreateAppResult{}, registry.ErrNotImplemented
-}
-func (noopControl) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
-	return nil, 0, registry.ErrNotImplemented
-}
-func (noopControl) PatchApp(context.Context, string, registry.PatchAppInput) (storage.AppView, error) {
-	return storage.AppView{}, registry.ErrNotImplemented
-}
-func (noopControl) RotateAppToken(context.Context, string) (registry.RotateTokenResult, error) {
-	return registry.RotateTokenResult{}, registry.ErrNotImplemented
-}
-func (noopControl) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error) {
-	return nil, nil, 0, registry.ErrNotImplemented
-}
-func (noopControl) CreateConfig(context.Context, string, registry.CreateConfigInput) (registry.ConfigCreateResult, error) {
-	return registry.ConfigCreateResult{}, registry.ErrNotImplemented
-}
-func (noopControl) ActivateConfig(context.Context, string, int64) (registry.ActivateConfigResult, error) {
-	return registry.ActivateConfigResult{}, registry.ErrNotImplemented
-}
-func (noopControl) ValidateConfig(context.Context, string, registry.ValidateConfigInput) (registry.ValidateConfigResult, error) {
-	return registry.ValidateConfigResult{}, registry.ErrNotImplemented
+func (noopControl) SyncModels(context.Context) (registry.ModelSyncResult, error) {
+	return registry.ModelSyncResult{}, registry.ErrNotImplemented
 }
 func (noopControl) RuntimeStatus(context.Context, string) (registry.RuntimeStatus, error) {
 	return registry.RuntimeStatus{}, registry.ErrNotImplemented
@@ -651,40 +583,27 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
 		cfg.Nacos.CacheDir = t.TempDir()
 
 		st := newFakeServerStore()
-		activeCfgID := int64(1)
-		st.apps["app-1"] = storage.App{
-			AppID:          "app-1",
-			Name:           "wire-app",
-			TokenHash:      auth.HashAppToken("app-token-wire"),
-			Status:         storage.AppStatusActive,
-			ActiveConfigID: &activeCfgID,
-			ProviderConfigs: map[string]storage.ProviderCredential{
-				"openai": {APIKey: "sk-wire"},
-			},
-			AppPolicy: storage.AppPolicy{
-				AllowedModels:         []string{"openai/gpt-4o-mini"},
-				MaxQPS:                100,
-				MaxConcurrentRuns:     10,
-				MaxUserConcurrentRuns: 3,
-			},
-		}
-		inlineYAML := `profiles:
+		inlineFile := filepath.Join(t.TempDir(), "wire-app.yaml")
+		if err := os.WriteFile(inlineFile, []byte(`profiles:
   assistant:
     description: 联调助手
-    provider: openai
+    provider: mu-xi
     model: gpt-4o-mini
     sandbox: true
     systemPrompt: 你是联调助手
-`
-		st.configs["app-1"] = map[int64]storage.AppConfig{
-			1: {
-				ID:         1,
-				AppID:      "app-1",
-				Name:       "v1",
-				ConfigMode: storage.ConfigModeInline,
-				ConfigYAML: &inlineYAML,
-			},
+`), 0o600); err != nil {
+			t.Fatal(err)
 		}
+		cfg.Apps = []config.DeclaredAppConfig{{
+			AppID:                 "app-1",
+			Name:                  "wire-app",
+			Token:                 "app-token-wire",
+			AllowedModels:         []string{"mu-xi/gpt-4o-mini"},
+			MaxQPS:                100,
+			MaxConcurrentRuns:     10,
+			MaxUserConcurrentRuns: 3,
+			Config:                config.DeclaredAppSourceConfig{Mode: "file", File: inlineFile},
+		}}
 
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -871,6 +790,14 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
 		sigCtx, cancelSig := context.WithCancel(context.Background())
 		t.Cleanup(cancelSig)
 
+		cfg.Apps = []config.DeclaredAppConfig{{
+			AppID:         "app-1",
+			Name:          "order-app",
+			Token:         "app-token-order",
+			AllowedModels: []string{"openai/m1"},
+			MaxQPS:        100,
+			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: "unused.yaml"},
+		}}
 		doneCh := make(chan error, 1)
 		go func() {
 			doneCh <- runServer(sigCtx, cfg, serverDeps{
@@ -1110,6 +1037,14 @@ func TestRunServerLifecycleGracefulDrainAndSandboxCleanup(t *testing.T) {
 	sigCtx, cancelSig := context.WithCancel(context.Background())
 	t.Cleanup(cancelSig)
 
+	cfg.Apps = []config.DeclaredAppConfig{{
+		AppID:         "app-1",
+		Name:          "live-app",
+		Token:         "app-token-live",
+		AllowedModels: []string{"openai/m1"},
+		MaxQPS:        100,
+		Config:        config.DeclaredAppSourceConfig{Mode: "file", File: "unused.yaml"},
+	}}
 	doneCh := make(chan error, 1)
 	go func() {
 		doneCh <- runServer(sigCtx, cfg, serverDeps{
@@ -1350,4 +1285,69 @@ type blockingListControl struct {
 func (b *blockingListControl) ListAgents(context.Context, string) ([]registry.AgentSummary, error) {
 	b.onListAgents()
 	return []registry.AgentSummary{}, nil
+}
+
+func TestRunServerDeclaredAppsSync(t *testing.T) {
+	appFile := filepath.Join(t.TempDir(), "demo.yaml")
+	if err := os.WriteFile(appFile, []byte(`profiles:
+  demo_agent:
+    description: 声明式接入助手
+    provider: mu-xi
+    model: gpt-4o-mini
+    systemPrompt: 你是声明式接入的助手
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := validTestServeConfig(t)
+	cfg.Apps = []config.DeclaredAppConfig{
+		{
+			AppID:         "demo-app",
+			Name:          "声明式 Demo",
+			Token:         "app-token-declared",
+			AllowedModels: []string{"mu-xi/gpt-4o-mini"},
+			Config: config.DeclaredAppSourceConfig{
+				Mode: "file",
+				File: appFile,
+			},
+		},
+	}
+
+	st := newFakeServerStore()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readyAddrCh := make(chan string, 1)
+	sigCtx, cancelSig := context.WithCancel(context.Background())
+	t.Cleanup(cancelSig)
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- runServer(sigCtx, cfg, serverDeps{
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Listener:     ln,
+			OnReady:      func(addr string) { readyAddrCh <- addr },
+			Store:        st,
+			SessionStore: memSessionProvider{persistent: memory.NewFactory()},
+		})
+	}()
+
+	addr := <-readyAddrCh
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/agents", nil)
+	req.Header.Set(auth.HeaderAuthorization, "Bearer app-token-declared")
+	resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/agents: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "demo_agent") {
+		t.Fatalf("expected declared agent demo_agent with 200 OK, got status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	cancelSig()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("runServer returned error: %v", err)
+	}
 }

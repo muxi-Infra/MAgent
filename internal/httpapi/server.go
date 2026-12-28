@@ -63,15 +63,7 @@ const (
 
 // ControlPlane 定义 httpapi 向控制面（internal/registry）消费的窄接口。
 type ControlPlane interface {
-	CreateApp(ctx context.Context, in registry.CreateAppInput) (registry.CreateAppResult, error)
-	ListApps(ctx context.Context, filter storage.AppFilter) ([]storage.AppView, int, error)
-	PatchApp(ctx context.Context, appID string, in registry.PatchAppInput) (storage.AppView, error)
-	RotateAppToken(ctx context.Context, appID string) (registry.RotateTokenResult, error)
-
-	ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error)
-	CreateConfig(ctx context.Context, appID string, in registry.CreateConfigInput) (registry.ConfigCreateResult, error)
-	ActivateConfig(ctx context.Context, appID string, configID int64) (registry.ActivateConfigResult, error)
-	ValidateConfig(ctx context.Context, appID string, in registry.ValidateConfigInput) (registry.ValidateConfigResult, error)
+	SyncModels(ctx context.Context) (registry.ModelSyncResult, error)
 	RuntimeStatus(ctx context.Context, appID string) (registry.RuntimeStatus, error)
 
 	ListAgents(ctx context.Context, appID string) ([]registry.AgentSummary, error)
@@ -146,18 +138,11 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	admin := r.Group("/admin/v1", auth.AdminMiddleware(deps.AdminToken))
 	{
-		admin.POST("/apps", s.handleCreateApp)
-		admin.GET("/apps", s.handleListApps)
-		admin.PATCH("/apps/:app_id", s.handlePatchApp)
-		admin.POST("/apps/:app_id/rotate-token", s.handleRotateAppToken)
+		admin.POST("/models/sync", s.handleSyncModels)
 	}
 
 	appReadOnly := r.Group("/v1", auth.AppMiddleware(deps.AppLookup, false))
 	{
-		appReadOnly.GET("/configs", s.handleListConfigs)
-		appReadOnly.POST("/configs", s.handleCreateConfig)
-		appReadOnly.POST("/configs/:id/activate", s.handleActivateConfig)
-		appReadOnly.POST("/configs/validate", s.handleValidateConfig)
 		appReadOnly.GET("/runtime/status", s.handleRuntimeStatus)
 		appReadOnly.GET("/agents", s.handleListAgents)
 		appReadOnly.GET("/skills", s.handleListSkills)
@@ -445,16 +430,6 @@ func parsePagination(c *gin.Context) (page, pageSize int, ok bool) {
 	return page, pageSize, true
 }
 
-func parsePositiveInt64Param(c *gin.Context, name string) (int64, bool) {
-	raw := strings.TrimSpace(c.Param(name))
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || v <= 0 {
-		writeErrorJSON(c, http.StatusBadRequest, errCodeInvalidArgument, fmt.Sprintf("invalid path parameter %q", name))
-		return 0, false
-	}
-	return v, true
-}
-
 func nonNilSlice[T any](in []T) []T {
 	if in == nil {
 		return []T{}
@@ -481,6 +456,7 @@ var domainErrorTable = []mappedError{
 	{target: registry.ErrProfileUnavailable, status: http.StatusConflict, code: errCodeAgentProfileUnavailable},
 	{target: registry.ErrMCPUnavailable, status: http.StatusServiceUnavailable, code: errCodeMCPUnavailable},
 	{target: registry.ErrNotReady, status: http.StatusServiceUnavailable, code: errCodeServiceUnavailable},
+	{target: registry.ErrModelSyncFailed, status: http.StatusInternalServerError, code: errCodeInternalError},
 	{target: service.ErrNotImplemented, status: http.StatusNotImplemented, code: errCodeNotImplemented},
 	{target: service.ErrInvalidArgument, status: http.StatusBadRequest, code: errCodeInvalidArgument},
 	{target: service.ErrForbidden, status: http.StatusForbidden, code: errCodeForbidden},

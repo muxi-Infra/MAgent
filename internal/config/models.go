@@ -89,7 +89,8 @@ func validRates(rates ...float64) bool {
 	return true
 }
 
-func validModelID(value string, limit int) bool {
+// ValidModelID 校验模型与供应商标识符：非空、无路径分隔符与控制字符且不超过长度上限。
+func ValidModelID(value string, limit int) bool {
 	if value == "" || value == "." || strings.Contains(value, "..") || strings.ContainsAny(value, "/\\") ||
 		!utf8.ValidString(value) || utf8.RuneCountInString(value) > limit {
 		return false
@@ -137,7 +138,7 @@ func LoadModelCatalog(path string) (*ModelCatalog, error) {
 	}
 	seen := make(map[[2]string]bool)
 	for i, model := range catalog.Models {
-		if !validModelID(model.Provider, 64) || !validModelID(model.ID, 128) {
+		if !ValidModelID(model.Provider, 64) || !ValidModelID(model.ID, 128) {
 			return nil, fmt.Errorf("config: invalid provider or id at models[%d]", i)
 		}
 		if !utf8.ValidString(model.Name) || utf8.RuneCountInString(model.Name) > 128 ||
@@ -203,21 +204,35 @@ func (c *ModelCatalog) Find(provider, modelID string) (ModelDefinition, bool) {
 		if m.Provider != provider || m.ID != modelID {
 			continue
 		}
-		m.Headers = maps.Clone(m.Headers)
-		m.Input = slices.Clone(m.Input)
-		m.Cost.Tiers = slices.Clone(m.Cost.Tiers)
-		m.ThinkingLevelMap = maps.Clone(m.ThinkingLevelMap)
-		for level, value := range m.ThinkingLevelMap {
-			if value != nil {
-				v := *value
-				m.ThinkingLevelMap[level] = &v
-			}
-		}
-		m.SamplingParams = maps.Clone(m.SamplingParams)
-		for key, value := range m.SamplingParams {
-			m.SamplingParams[key] = bytes.Clone(value)
-		}
-		return m, true
+		return cloneModelDefinition(m), true
 	}
 	return ModelDefinition{}, false
+}
+
+// FindByID 仅按模型 ID 查找规格字典条目，供网关 /v1/models 同步时跨 provider 补全元数据。
+func (c *ModelCatalog) FindByID(modelID string) (ModelDefinition, bool) {
+	for _, m := range c.Models {
+		if m.ID == modelID {
+			return cloneModelDefinition(m), true
+		}
+	}
+	return ModelDefinition{}, false
+}
+
+func cloneModelDefinition(m ModelDefinition) ModelDefinition {
+	m.Headers = maps.Clone(m.Headers)
+	m.Input = slices.Clone(m.Input)
+	m.Cost.Tiers = slices.Clone(m.Cost.Tiers)
+	m.ThinkingLevelMap = maps.Clone(m.ThinkingLevelMap)
+	for level, value := range m.ThinkingLevelMap {
+		if value != nil {
+			v := *value
+			m.ThinkingLevelMap[level] = &v
+		}
+	}
+	m.SamplingParams = maps.Clone(m.SamplingParams)
+	for key, value := range m.SamplingParams {
+		m.SamplingParams[key] = bytes.Clone(value)
+	}
+	return m
 }

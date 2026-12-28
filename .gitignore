@@ -41,3 +41,6 @@ go.work.sum
 # Example local session transcript & binary
 chat-session.jsonl
 example/cli_chat/cli_chat
+
+# Model catalog sync cache
+*.cache.json

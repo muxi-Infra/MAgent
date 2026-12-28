@@ -105,6 +105,8 @@ func TestServerDefaultsAndExample(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MAGENT_MASTER_KEY", "example-secret")
+	t.Setenv("MAGENT_GATEWAY_BASE_URL", "https://llm-gw.internal/v1")
+	t.Setenv("MAGENT_GATEWAY_API_KEY", "example-gateway-key")
 	for _, key := range []string{"OSS_ENDPOINT", "OSS_BUCKET", "OSS_REGION", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET",
 		"NACOS_USERNAME", "NACOS_PASSWORD", "NACOS_ACCESS_KEY", "NACOS_SECRET_KEY", "SHELLBERTH_BASE_URL"} {
 		t.Setenv(key, "")
@@ -113,9 +115,12 @@ func TestServerDefaultsAndExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.MasterKey != "example-secret" || cfg.DefaultProvider != "openai" || cfg.DefaultModel != "gpt-4o-mini" ||
+	if cfg.Server.MasterKey != "example-secret" || cfg.DefaultProvider != "mu-xi" || cfg.DefaultModel != "" ||
 		cfg.Limits.MaxTurns != 24 || cfg.Limits.MaxToolCalls != 48 {
 		t.Fatal("missing example settings")
+	}
+	if gw, ok := cfg.Providers["mu-xi"]; !ok || gw.BaseURL != "https://llm-gw.internal/v1" || gw.APIKey != "example-gateway-key" || !gw.SyncModels {
+		t.Fatalf("missing example provider settings: %+v", gw)
 	}
 	for _, c := range []Config{Default(), cfg} {
 		if c.Server.Timezone != "Asia/Shanghai" || c.Server.ActiveKeyVersion != "v1" ||
@@ -131,21 +136,21 @@ func TestServerDefaultsAndExample(t *testing.T) {
 			t.Fatal("unexpected platform defaults")
 		}
 	}
+	// models.yaml 是纯网关规格字典：条目不含端点信息，规格按 (provider, id) 与纯 id 两种方式可查。
 	catalog, err := LoadModelCatalog("../../configs/models.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ provider, id, url, other string }{
-		{cfg.DefaultProvider, cfg.DefaultModel, "https://api.openai.com/v1", "deepseek"},
-		{"deepseek", "deepseek-chat", "https://api.deepseek.com/v1", "openai"},
-		{"deepseek", "deepseek-reasoner", "https://api.deepseek.com/v1", "openai"},
-	} {
-		model, ok := catalog.Find(tc.provider, tc.id)
-		if !ok || model.API != "openai-completions" || model.BaseURL != tc.url {
-			t.Errorf("incorrect model endpoint for %s/%s", tc.provider, tc.id)
+	for _, id := range []string{"deepseek-chat", "deepseek-reasoner", "gpt-4o-mini"} {
+		model, ok := catalog.Find("mu-xi", id)
+		if !ok || model.API != "openai-completions" || model.BaseURL != "" {
+			t.Errorf("dictionary entry %s must be gateway-only (no baseUrl): %+v, %v", id, model, ok)
 		}
-		if _, ok := catalog.Find(tc.other, tc.id); ok {
-			t.Errorf("cross-provider lookup for %s/%s", tc.other, tc.id)
+		if _, ok := catalog.Find("other-gw", id); ok {
+			t.Errorf("unexpected cross-provider entry for %s", id)
+		}
+		if byID, ok := catalog.FindByID(id); !ok || byID.ContextWindow <= 0 {
+			t.Errorf("FindByID dictionary lookup failed for %s: %+v, %v", id, byID, ok)
 		}
 	}
 }
@@ -483,8 +488,44 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 	cfg.Server.AdminToken = "adm-token"
 	cfg.Server.MasterKey = validKey
 	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+	if err := cfg.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "defaultProvider") {
+		t.Fatalf("serve config without gateway default model should fail fast, got: %v", err)
+	}
+
+	// 平台托管网关是唯一模型入口：serve 模式必须指定托管 provider 下的默认模型。
+	cfg.DefaultProvider = "gw-test"
+	cfg.DefaultModel = "gw-model"
+	cfg.Providers = map[string]ProviderConfig{
+		"gw-test": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "k",
+			DefaultContextWindow: 128000,
+			DefaultMaxTokens:     16384,
+		},
+	}
 	if err := cfg.ValidateForServe(); err != nil {
 		t.Fatalf("valid serve config failed: %v", err)
+	}
+
+	unmanaged := cfg
+	unmanaged.DefaultProvider = "not-configured"
+	if err := unmanaged.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "not managed") {
+		t.Fatalf("unmanaged defaultProvider should fail ValidateForServe, got: %v", err)
+	}
+
+	noKey := cfg
+	noKey.Providers = map[string]ProviderConfig{
+		"gw-test": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "",
+			DefaultContextWindow: 128000,
+			DefaultMaxTokens:     16384,
+		},
+	}
+	if err := noKey.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "apiKey is required") {
+		t.Fatalf("defaultProvider without apiKey should fail ValidateForServe, got: %v", err)
 	}
 
 	badKey := cfg
@@ -647,5 +688,68 @@ func TestSandboxLocalRootDirValidation(t *testing.T) {
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("Validate() should reject invalid sandbox.local.rootDir %q", bad)
 		}
+	}
+}
+
+func TestDeclaredAppsConfigEnvAndValidation(t *testing.T) {
+	t.Setenv("TEST_APP_TOK", "tok-mall-123")
+	t.Setenv("TEST_MCP_TOK", "mcp-secret")
+	loaded, err := Load(configFile(t, `apps:
+  - appId: mall
+    name: 电商客服
+    token: "${TEST_APP_TOK}"
+    allowedModels: ["mu-xi/deepseek-chat"]
+    mcpConfigs:
+      order_api:
+        bearerToken: "${TEST_MCP_TOK}"
+        headers:
+          X-App: mall
+    config:
+      mode: file
+      file: configs/apps/mall.yaml
+`))
+	if err != nil {
+		t.Fatalf("Load declared apps config failed: %v", err)
+	}
+	if len(loaded.Apps) != 1 || loaded.Apps[0].Token != "tok-mall-123" ||
+		loaded.Apps[0].MCPConfigs["order_api"].BearerToken != "mcp-secret" {
+		t.Fatalf("unexpected declared apps: %+v", loaded.Apps)
+	}
+
+	// 校验非法模式、缺少必填字段、模式与参数冲突、重复 appId / token 以及非法配额
+	for _, bad := range []string{
+		`apps: [{appId: a, name: A, token: "", config: {mode: file, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: invalid}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: file, group: g, dataId: d}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: nacos, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, config: {mode: file, file: a.yaml}}, {appId: a, name: B, token: t2, config: {mode: file, file: b.yaml}}]`,
+		`apps: [{appId: a, name: A, token: same-tok, config: {mode: file, file: a.yaml}}, {appId: b, name: B, token: same-tok, config: {mode: file, file: b.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, maxQps: -1, config: {mode: file, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, maxConcurrentRuns: 2, config: {mode: file, file: a.yaml}}]`,
+		`apps: [{appId: a, name: A, token: t, allowedModels: [""], config: {mode: file, file: a.yaml}}]`,
+	} {
+		if _, err := Load(configFile(t, bad)); err == nil {
+			t.Errorf("expected rejection of %s", bad)
+		} else if strings.Contains(err.Error(), "same-tok") {
+			t.Errorf("token error must not echo plaintext token, got: %v", err)
+		}
+	}
+
+	// ValidateForServe: mode=nacos 时必须配置 nacos.serverAddr
+	cfg := Default()
+	cfg.Server.AdminToken = "adm"
+	cfg.Server.MasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+	cfg.DefaultProvider = "gw"
+	cfg.DefaultModel = "m"
+	cfg.Providers = map[string]ProviderConfig{
+		"gw": {API: "openai-completions", BaseURL: "https://gw.test/v1", APIKey: "k", DefaultContextWindow: 100, DefaultMaxTokens: 10},
+	}
+	cfg.Apps = []DeclaredAppConfig{{
+		AppID: "mall", Name: "Mall", Token: "tok",
+		Config: DeclaredAppSourceConfig{Mode: "nacos", Group: "g", DataID: "d"},
+	}}
+	if err := cfg.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "nacos.serverAddr") {
+		t.Fatalf("expected nacos.serverAddr error in ValidateForServe, got: %v", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -169,255 +170,145 @@ type buildOptions struct {
 	pinnedSkills         []skillRef
 }
 
-func (r *AppRegistry) loadActiveApp(ctx context.Context, rawAppID string) (string, storage.App, error) {
-	if r.deps.Store == nil {
-		return "", storage.App{}, ErrNotImplemented
-	}
-	appID, err := requireAppID(rawAppID)
+// buildDeclaredAppAndConfig 按配置来源工厂将 server.yaml 中的业务声明转为内存 App 与 AppConfig。
+func buildDeclaredAppAndConfig(appCfg config.DeclaredAppConfig) (storage.App, storage.AppConfig, error) {
+	appID, err := requireAppID(appCfg.AppID)
 	if err != nil {
-		return "", storage.App{}, err
+		return storage.App{}, storage.AppConfig{}, err
 	}
-	app, err := r.deps.Store.GetApp(ctx, appID)
-	if err != nil {
-		return "", storage.App{}, mapStorageError(err)
+	name := strings.TrimSpace(appCfg.Name)
+	if name == "" || strings.TrimSpace(appCfg.Token) == "" {
+		return storage.App{}, storage.AppConfig{}, fmt.Errorf("%w: app %q requires name and token", ErrInvalidArgument, appID)
 	}
-	if app.Status == storage.AppStatusDisabled {
-		return "", storage.App{}, fmt.Errorf("%w: app %q is disabled", ErrForbidden, appID)
+	groups := slices.Clone(appCfg.AllowedNacosGroups)
+	if len(groups) == 0 {
+		if strings.TrimSpace(appCfg.Config.Mode) == "nacos" && strings.TrimSpace(appCfg.Config.Group) != "" {
+			groups = []string{strings.TrimSpace(appCfg.Config.Group)}
+		} else {
+			groups = []string{appID}
+		}
 	}
-	return appID, app, nil
-}
-
-// ListConfigs 分页查询业务线配置历史版本。
-func (r *AppRegistry) ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error) {
-	if r.deps.Store == nil {
-		return nil, nil, 0, ErrNotImplemented
+	maxConc := appCfg.MaxConcurrentRuns
+	if maxConc == 0 {
+		maxConc = storage.DefaultAppMaxConcurrentRuns
 	}
-	appID, err := requireAppID(appID)
-	if err != nil {
-		return nil, nil, 0, err
+	maxUserConc := appCfg.MaxUserConcurrentRuns
+	if maxUserConc == 0 {
+		maxUserConc = storage.DefaultAppMaxUserConcurrentRuns
 	}
-	if page, pageSize, err = normalizePagination(page, pageSize); err != nil {
-		return nil, nil, 0, err
+	var mcpCreds map[string]storage.MCPCredential
+	if len(appCfg.MCPConfigs) > 0 {
+		mcpCreds = make(map[string]storage.MCPCredential, len(appCfg.MCPConfigs))
+		for alias, c := range appCfg.MCPConfigs {
+			mcpCreds[alias] = storage.MCPCredential{
+				BearerToken: c.BearerToken,
+				Headers:     maps.Clone(c.Headers),
+			}
+		}
 	}
-	app, err := r.deps.Store.GetApp(ctx, appID)
-	if err != nil {
-		return nil, nil, 0, mapStorageError(err)
-	}
-	items, total, err := r.deps.Store.ListConfigs(ctx, appID, page, pageSize)
-	if err != nil {
-		return nil, nil, 0, mapStorageError(err)
-	}
-	if items == nil {
-		items = []storage.AppConfigSummary{}
-	}
-	return items, clonePtr(app.ActiveConfigID), total, nil
-}
-
-// CreateConfig 预检并创建新配置版本，可选立即激活。
-// activate=true 时在写库前先完成全部静态预检与 optional: false MCP 探针，避免失败留下孤儿配置记录。
-func (r *AppRegistry) CreateConfig(ctx context.Context, appID string, in CreateConfigInput) (ConfigCreateResult, error) {
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		return ConfigCreateResult{}, fmt.Errorf("%w: app_id and name are required", ErrInvalidArgument)
-	}
-	appID, app, err := r.loadActiveApp(ctx, appID)
-	if err != nil {
-		return ConfigCreateResult{}, err
-	}
-	cfgRecord, err := buildAppConfigRecord(appID, name, in, r.now().UTC())
-	if err != nil {
-		return ConfigCreateResult{}, err
+	app := storage.App{
+		AppID:      appID,
+		Name:       name,
+		TokenHash:  auth.HashAppToken(appCfg.Token),
+		MCPConfigs: mcpCreds,
+		AppPolicy: storage.AppPolicy{
+			AllowedModels:         slices.Clone(appCfg.AllowedModels),
+			AllowedNacosGroups:    groups,
+			MaxQPS:                appCfg.MaxQPS,
+			MaxConcurrentRuns:     maxConc,
+			MaxUserConcurrentRuns: maxUserConc,
+			DailyTokenLimit:       appCfg.DailyTokenLimit,
+		},
+		Status: storage.AppStatusActive,
 	}
 
-	slot := r.getOrCreateSlot(appID)
-	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: true,
-		probeRequiredMCPs:    in.Activate,
-		allowSkillFetch:      true,
-		viewID:               slot.nextViewID(),
-		configSource:         configSourceLive,
-	})
-	if err != nil {
-		return ConfigCreateResult{}, err
+	cfgName := strings.TrimSpace(appCfg.Config.Name)
+	if cfgName == "" {
+		cfgName = "declared"
 	}
-
-	if !in.Activate {
-		agents, toolNames := slices.Clone(built.agents), slices.Clone(built.tools)
-		r.discardBuiltRuntime(built)
-		summary, err := r.deps.Store.CreateConfig(ctx, cfgRecord)
+	rec := storage.AppConfig{ID: 1, AppID: appID, Name: cfgName}
+	switch strings.TrimSpace(appCfg.Config.Mode) {
+	case "file":
+		path := strings.TrimSpace(appCfg.Config.File)
+		if path == "" {
+			return storage.App{}, storage.AppConfig{}, fmt.Errorf("%w: app %q config.file is required", ErrInvalidArgument, appID)
+		}
+		raw, err := os.ReadFile(path)
 		if err != nil {
-			return ConfigCreateResult{}, mapStorageError(err)
+			return storage.App{}, storage.AppConfig{}, fmt.Errorf("%w: app %q read config.file %q: %v", ErrConfigValidation, appID, path, err)
 		}
-		return ConfigCreateResult{
-			ID:             summary.ID,
-			Name:           summary.Name,
-			ConfigMode:     summary.ConfigMode,
-			ActiveConfigID: clonePtr(app.ActiveConfigID),
-			Agents:         agents,
-			Tools:          toolNames,
-		}, nil
-	}
-
-	slot.opMu.Lock()
-	defer slot.opMu.Unlock()
-
-	if r.isClosed() {
-		r.discardBuiltRuntime(built)
-		return ConfigCreateResult{}, ErrNotReady
-	}
-	if _, _, err := r.loadActiveApp(ctx, appID); err != nil {
-		r.discardBuiltRuntime(built)
-		return ConfigCreateResult{}, err
-	}
-	summary, err := r.deps.Store.CreateConfig(ctx, cfgRecord)
-	if err != nil {
-		r.discardBuiltRuntime(built)
-		return ConfigCreateResult{}, mapStorageError(err)
-	}
-
-	built.entry.configID = summary.ID
-	if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
-		persistSnapshot: true,
-		syncListeners:   true,
-		setActiveConfig: true,
-		verifyAppActive: true,
-	}); err != nil {
-		return ConfigCreateResult{}, err
-	}
-	activeID := summary.ID
-	return ConfigCreateResult{
-		ID:             summary.ID,
-		Name:           summary.Name,
-		ConfigMode:     summary.ConfigMode,
-		Activated:      true,
-		ActiveConfigID: &activeID,
-		Agents:         slices.Clone(built.agents),
-		Tools:          slices.Clone(built.tools),
-	}, nil
-}
-
-// ActivateConfig 激活指定配置版本（对已生效版本重入调用触发绕过 TTL 的强制刷新）。
-func (r *AppRegistry) ActivateConfig(ctx context.Context, appID string, configID int64) (ActivateConfigResult, error) {
-	if configID <= 0 {
-		return ActivateConfigResult{}, fmt.Errorf("%w: app_id and positive config_id are required", ErrInvalidArgument)
-	}
-	appID, app, err := r.loadActiveApp(ctx, appID)
-	if err != nil {
-		return ActivateConfigResult{}, err
-	}
-	cfgRecord, err := r.deps.Store.GetConfig(ctx, appID, configID)
-	if err != nil {
-		return ActivateConfigResult{}, mapStorageError(err)
-	}
-
-	slot := r.getOrCreateSlot(appID)
-	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: true,
-		probeRequiredMCPs:    true,
-		allowSkillFetch:      true,
-		forceSkillRefresh:    app.ActiveConfigID != nil && *app.ActiveConfigID == configID,
-		viewID:               slot.nextViewID(),
-		configSource:         configSourceLive,
-	})
-	if err != nil {
-		slot.setSyncError(watchKindMain, err.Error())
-		return ActivateConfigResult{}, err
-	}
-
-	slot.opMu.Lock()
-	defer slot.opMu.Unlock()
-	if _, err := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
-		persistSnapshot: true,
-		syncListeners:   true,
-		setActiveConfig: true,
-		verifyAppActive: true,
-	}); err != nil {
-		return ActivateConfigResult{}, err
-	}
-	return ActivateConfigResult{
-		ActiveConfigID: configID,
-		Agents:         slices.Clone(built.agents),
-		Tools:          slices.Clone(built.tools),
-	}, nil
-}
-
-// ValidateConfig 执行干跑预检与 MCP 连通性探针，不修改线上激活配置。
-// 仅入参格式非法返 ErrInvalidArgument（400）或 config_id 不存在返 ErrNotFound（404）；其余业务配置错误统一落入 Errors 返回 200。
-func (r *AppRegistry) ValidateConfig(ctx context.Context, appID string, in ValidateConfigInput) (ValidateConfigResult, error) {
-	if r.deps.Store == nil {
-		return ValidateConfigResult{}, ErrNotImplemented
-	}
-	appID, err := requireAppID(appID)
-	if err != nil {
-		return ValidateConfigResult{}, err
-	}
-	hasID, hasYAML := in.ConfigID != nil, strings.TrimSpace(in.ConfigYAML) != ""
-	if hasID == hasYAML {
-		return ValidateConfigResult{}, fmt.Errorf("%w: exactly one of config_id or config_yaml is required", ErrInvalidArgument)
-	}
-	if hasID && *in.ConfigID <= 0 {
-		return ValidateConfigResult{}, fmt.Errorf("%w: config_id must be positive", ErrInvalidArgument)
-	}
-
-	app, err := r.deps.Store.GetApp(ctx, appID)
-	if err != nil {
-		return ValidateConfigResult{}, mapStorageError(err)
-	}
-	var cfgRecord storage.AppConfig
-	if hasID {
-		cfgRecord, err = r.deps.Store.GetConfig(ctx, appID, *in.ConfigID)
-		if err != nil {
-			return ValidateConfigResult{}, mapStorageError(err)
-		}
-	} else {
-		yamlCopy := in.ConfigYAML
-		cfgRecord = storage.AppConfig{AppID: appID, Name: "dry-run", ConfigMode: storage.ConfigModeInline, ConfigYAML: &yamlCopy}
-	}
-
-	slot := r.getOrCreateSlot(appID)
-	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-		enforceAllowedModels: true,
-		probeRequiredMCPs:    true,
-		allowSkillFetch:      true,
-		viewID:               slot.nextViewID(),
-		configSource:         configSourceLive,
-	})
-	if err != nil {
-		return ValidateConfigResult{Valid: false, Agents: []string{}, Tools: []string{}, Errors: []string{err.Error()}}, nil
-	}
-	agents, toolNames := slices.Clone(built.agents), slices.Clone(built.tools)
-	r.discardBuiltRuntime(built)
-	return ValidateConfigResult{Valid: true, Agents: agents, Tools: toolNames, Errors: []string{}}, nil
-}
-
-func buildAppConfigRecord(appID, name string, in CreateConfigInput, now time.Time) (storage.AppConfig, error) {
-	rec := storage.AppConfig{AppID: appID, Name: name, ConfigMode: in.ConfigMode, CreatedAt: now}
-	switch in.ConfigMode {
-	case storage.ConfigModeInline:
-		if strings.TrimSpace(in.ConfigYAML) == "" {
-			return storage.AppConfig{}, fmt.Errorf("%w: config_yaml is required for inline mode", ErrInvalidArgument)
-		}
-		if strings.TrimSpace(in.NacosNamespace) != "" || strings.TrimSpace(in.NacosGroup) != "" || strings.TrimSpace(in.NacosDataID) != "" {
-			return storage.AppConfig{}, fmt.Errorf("%w: nacos fields are not allowed in inline mode", ErrInvalidArgument)
-		}
-		yamlCopy := in.ConfigYAML
-		rec.ConfigYAML = &yamlCopy
-	case storage.ConfigModeNacos:
-		if strings.TrimSpace(in.ConfigYAML) != "" {
-			return storage.AppConfig{}, fmt.Errorf("%w: config_yaml is not allowed in nacos mode", ErrInvalidArgument)
-		}
-		group, dataID := strings.TrimSpace(in.NacosGroup), strings.TrimSpace(in.NacosDataID)
+		yamlStr := string(raw)
+		rec.ConfigMode = storage.ConfigModeInline
+		rec.ConfigYAML = &yamlStr
+	case "nacos":
+		group := strings.TrimSpace(appCfg.Config.Group)
+		dataID := strings.TrimSpace(appCfg.Config.DataID)
 		if group == "" || dataID == "" {
-			return storage.AppConfig{}, fmt.Errorf("%w: nacos_group and nacos_data_id are required for nacos mode", ErrInvalidArgument)
+			return storage.App{}, storage.AppConfig{}, fmt.Errorf("%w: app %q config.group and dataId are required", ErrInvalidArgument, appID)
 		}
-		if ns := strings.TrimSpace(in.NacosNamespace); ns != "" {
-			rec.NacosNamespace = &ns
-		}
-		rec.NacosGroup, rec.NacosDataID = &group, &dataID
+		rec.ConfigMode = storage.ConfigModeNacos
+		rec.NacosGroup = &group
+		rec.NacosDataID = &dataID
 	default:
-		return storage.AppConfig{}, fmt.Errorf("%w: unsupported config_mode %q", ErrInvalidArgument, in.ConfigMode)
+		return storage.App{}, storage.AppConfig{}, fmt.Errorf("%w: app %q unsupported config.mode %q", ErrInvalidArgument, appID, appCfg.Config.Mode)
 	}
-	return rec, nil
+	return app, rec, nil
+}
+
+func requireAppID(appID string) (string, error) {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return "", fmt.Errorf("%w: app_id is required", ErrInvalidArgument)
+	}
+	return appID, nil
+}
+
+func (r *AppRegistry) validateEndpointURL(raw string) error {
+	if r.deps.EndpointValidator == nil {
+		return nil
+	}
+	if err := r.deps.EndpointValidator.ValidateURL(raw); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidEndpointURL, err)
+	}
+	return nil
+}
+
+func validateMCPCredentials(creds map[string]storage.MCPCredential) error {
+	for alias, cred := range creds {
+		if strings.TrimSpace(alias) == "" {
+			return fmt.Errorf("%w: empty mcp server alias", ErrInvalidArgument)
+		}
+		for k := range cred.Headers {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("%w: empty header key in mcp_configs[%q]", ErrInvalidArgument, alias)
+			}
+		}
+	}
+	return nil
+}
+
+func validateAppPolicy(p storage.AppPolicy, requirePositiveUserRuns bool) error {
+	if p.MaxQPS < 0 || p.DailyTokenLimit < 0 || p.MaxConcurrentRuns < 0 || p.MaxUserConcurrentRuns < 0 {
+		return fmt.Errorf("%w: quota and concurrency limits must be non-negative", ErrInvalidArgument)
+	}
+	if (requirePositiveUserRuns && p.MaxUserConcurrentRuns < 1) || p.MaxUserConcurrentRuns > p.MaxConcurrentRuns {
+		return fmt.Errorf("%w: max_user_concurrent_runs (%d) exceeds max_concurrent_runs (%d)",
+			ErrInvalidArgument, p.MaxUserConcurrentRuns, p.MaxConcurrentRuns)
+	}
+	for _, list := range []struct {
+		name string
+		vals []string
+	}{
+		{"allowed_models", p.AllowedModels},
+		{"allowed_nacos_groups", p.AllowedNacosGroups},
+	} {
+		for _, v := range list.vals {
+			if strings.TrimSpace(v) == "" {
+				return fmt.Errorf("%w: %s contains empty entry", ErrInvalidArgument, list.name)
+			}
+		}
+	}
+	return nil
 }
 
 func (r *AppRegistry) resolveNamespace(raw string) string {
@@ -493,63 +384,6 @@ func (r *AppRegistry) fetchNacosConfig(ctx context.Context, app storage.App, ref
 		return "", listenKey{}, fmt.Errorf("%w: fetch %s (%s/%s/%s): %v", ErrConfigValidation, field, key.Namespace, key.Group, key.DataID, err)
 	}
 	return content, key, nil
-}
-
-func (r *AppRegistry) extractRecoveryWatchKeys(app storage.App, cfgRecord storage.AppConfig) []watchedConfig {
-	switch cfgRecord.ConfigMode {
-	case storage.ConfigModeNacos:
-		ref := nacosRefSpec{
-			From:      "nacos",
-			Namespace: derefString(cfgRecord.NacosNamespace),
-			Group:     derefString(cfgRecord.NacosGroup),
-			DataID:    derefString(cfgRecord.NacosDataID),
-		}
-		if key, err := ref.resolveKey(r, app, "nacos"); err == nil {
-			return []watchedConfig{{key: key, kind: watchKindMain}}
-		}
-	case storage.ConfigModeInline:
-		doc, err := decodeRuntimeDocument(derefString(cfgRecord.ConfigYAML))
-		if err != nil {
-			return nil
-		}
-		var keys []watchedConfig
-		for _, srv := range doc.MCPServers {
-			if srv.SchemaSource != nil {
-				if key, err := srv.SchemaSource.resolveKey(r, app, "schemaSource"); err == nil {
-					keys = append(keys, watchedConfig{key: key, kind: watchKindSchema})
-				}
-			}
-		}
-		for _, prof := range doc.Profiles {
-			if prof.SystemPromptSource != nil {
-				if key, err := prof.SystemPromptSource.resolveKey(r, app, "systemPromptSource"); err == nil {
-					keys = append(keys, watchedConfig{key: key, kind: watchKindPrompt})
-				}
-			}
-		}
-		return keys
-	}
-	return nil
-}
-
-func (r *AppRegistry) buildRuntimeFromSnapshot(ctx context.Context, app storage.App, snap storage.AppSnapshot, viewID uint64) (*builtRuntime, error) {
-	pinned, err := decodeSkillManifest(snap.SkillManifest)
-	if err != nil {
-		return nil, fmt.Errorf("%w: decode snapshot skill_manifest: %v", ErrConfigValidation, err)
-	}
-	yamlCopy := snap.ResolvedYAML
-	return r.buildRuntimeForConfig(ctx, app, storage.AppConfig{
-		ID:         snap.ConfigID,
-		AppID:      app.AppID,
-		Name:       "snapshot",
-		ConfigMode: storage.ConfigModeInline,
-		ConfigYAML: &yamlCopy,
-	}, buildOptions{
-		allowSkillFetch: true,
-		viewID:          viewID,
-		configSource:    configSourceSnapshot,
-		pinnedSkills:    pinned,
-	})
 }
 
 func (r *AppRegistry) loadConfigDocument(ctx context.Context, app storage.App, cfgRecord storage.AppConfig) (runtimeDocument, []watchedConfig, error) {
@@ -728,11 +562,16 @@ func (r *AppRegistry) compileProfiles(
 		if providerID == "" || modelID == "" {
 			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider and model are required", ErrConfigValidation, name)
 		}
+		// 平台托管网关是唯一模型入口：引用未托管 provider 的配置在编译期直接拒绝，杜绝业务直连上游。
+		pc, managed := r.deps.Config.Providers[string(providerID)]
+		if !managed {
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider %q is not managed by platform providers (direct upstream access is disabled)", ErrConfigValidation, name, providerID)
+		}
 		if _, exists := catalog.Find(string(providerID), string(modelID)); !exists {
 			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s references unknown model %s/%s", ErrConfigValidation, name, providerID, modelID)
 		}
-		if cred, ok := app.ProviderConfigs[string(providerID)]; !ok || strings.TrimSpace(cred.APIKey) == "" {
-			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s missing api_key in provider_configs[%q]", ErrConfigValidation, name, providerID)
+		if strings.TrimSpace(pc.APIKey) == "" {
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider %q has no api_key in platform providers", ErrConfigValidation, name, providerID)
 		}
 		if enforceAllowedModels && len(app.AllowedModels) > 0 {
 			fullModel := fmt.Sprintf("%s/%s", providerID, modelID)
@@ -787,7 +626,7 @@ func (r *AppRegistry) compileProfiles(
 }
 
 func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App, cfgRecord storage.AppConfig, opts buildOptions) (*builtRuntime, error) {
-	catalog, err := r.ensureCatalog()
+	catalog, err := r.effectiveCatalog()
 	if err != nil {
 		return nil, err
 	}
@@ -795,11 +634,11 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	if err != nil {
 		return nil, err
 	}
-	mcpConfigs, mcpOptional, resolvedMCPs, mcpNames, mcpWatch, err := r.compileMCPServers(ctx, app, doc.MCPServers)
+	mcpConfigs, mcpOptional, _, mcpNames, mcpWatch, err := r.compileMCPServers(ctx, app, doc.MCPServers)
 	if err != nil {
 		return nil, err
 	}
-	profiles, resolvedProfiles, requiredSkills, profileWatch, err := r.compileProfiles(ctx, app, catalog, doc, opts.enforceAllowedModels)
+	profiles, _, requiredSkills, profileWatch, err := r.compileProfiles(ctx, app, catalog, doc, opts.enforceAllowedModels)
 	if err != nil {
 		return nil, err
 	}
@@ -819,7 +658,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		r.skillCache.releaseCacheDirs(skillRes.cacheDirs)
 	}
 
-	models, err := r.buildAppModels(catalog, app)
+	models, err := r.buildAppModels(catalog)
 	if err != nil {
 		cleanup(nil)
 		return nil, err
@@ -834,7 +673,6 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		offloadStore = r.deps.Offload.ForSession(app.AppID, "")
 	}
 
-	credsCopy := cloneProviderCreds(app.ProviderConfigs)
 	rt, err := runtime.NewWithContext(ctx, runtime.Config{
 		Models:            models,
 		DefaultProvider:   ai.ProviderID(strings.TrimSpace(r.deps.Config.DefaultProvider)),
@@ -848,12 +686,12 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		WorkspaceMounts:   mounts,
 		LazyWorkspace:     true,
 		PromptHandler:     r.deps.PromptHandler,
+		// 模型凭据唯一来源是平台托管网关；缺失已在 compileProfiles 编译期拦截。
 		GetAPIKey: func(_ context.Context, provider ai.ProviderID) (string, error) {
-			cred, ok := credsCopy[string(provider)]
-			if !ok || strings.TrimSpace(cred.APIKey) == "" {
-				return "", fmt.Errorf("registry: missing api_key for provider %q", provider)
+			if pc, ok := r.deps.Config.Providers[string(provider)]; ok && strings.TrimSpace(pc.APIKey) != "" {
+				return pc.APIKey, nil
 			}
-			return cred.APIKey, nil
+			return "", fmt.Errorf("registry: missing api_key for provider %q", provider)
 		},
 		MCPServers: mcpConfigs,
 	})
@@ -877,17 +715,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		}
 	}
 
-	resolvedYAMLBytes, err := yaml.Marshal(runtimeDocument{
-		SkillSources: slices.Clone(doc.SkillSources),
-		MCPServers:   resolvedMCPs,
-		Profiles:     resolvedProfiles,
-	})
-	if err != nil {
-		cleanup(rt)
-		return nil, fmt.Errorf("registry: marshal resolved snapshot yaml: %w", err)
-	}
-
-	entry := newRuntimeEntry(rt, cfgRecord.ID, opts.configSource)
+	entry := newRuntimeEntry(rt, opts.configSource)
 	entry.mcpOptional = mcpOptional
 	entry.profileMCPs = computeProfileRequiredMCPs(profiles, mcpOptional)
 	entry.skillViewDir = skillRes.viewDir
@@ -896,16 +724,14 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 
 	agentNames, toolNames := collectRuntimeSummary(rt)
 	return &builtRuntime{
-		entry:         entry,
-		resolvedYAML:  string(resolvedYAMLBytes),
-		skillManifest: encodeSkillManifest(skillRes.refs),
-		watchKeys:     watchKeys,
-		agents:        agentNames,
-		tools:         toolNames,
+		entry:     entry,
+		watchKeys: watchKeys,
+		agents:    agentNames,
+		tools:     toolNames,
 	}, nil
 }
 
-func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.App) (*ai.Models, error) {
+func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog) (*ai.Models, error) {
 	seen := make(map[string]struct{})
 	for _, m := range catalog.Models {
 		seen[m.Provider] = struct{}{}
@@ -921,10 +747,12 @@ func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.A
 
 	models := ai.NewModels(ai.ModelsOptions{Providers: providerList})
 	for _, def := range catalog.Models {
-		aiModel := convertModelDef(def)
-		if cred, ok := app.ProviderConfigs[def.Provider]; ok && strings.TrimSpace(cred.BaseURL) != "" {
-			aiModel.BaseURL = strings.TrimSpace(cred.BaseURL)
+		// 平台托管网关统一提供协议与端点；业务侧不存在任何凭据/端点覆盖来源。
+		if pc, ok := r.deps.Config.Providers[def.Provider]; ok {
+			def.API = pc.API
+			def.BaseURL = pc.BaseURL
 		}
+		aiModel := convertModelDef(def)
 		if err := models.Register(aiModel); err != nil {
 			return nil, fmt.Errorf("registry: register model %s/%s: %w", def.Provider, def.ID, err)
 		}

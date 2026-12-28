@@ -4,9 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"slices"
+	"maps"
 	"strings"
 	"testing"
 )
@@ -123,17 +122,17 @@ func TestCipherRejectsMalformedInput(t *testing.T) {
 
 func TestCipherJSON(t *testing.T) {
 	c := testCipher(t)
-	cred := ProviderCredential{APIKey: "buried-secret", BaseURL: "https://example.com"}
+	cred := MCPCredential{BearerToken: "buried-secret", Headers: map[string]string{"X": "header-secret"}}
 	encoded, err := c.EncryptJSON(cred)
 	checkError(t, err, nil)
-	var got ProviderCredential
+	var got MCPCredential
 	checkError(t, c.DecryptJSON(encoded, &got), nil)
-	if got != cred {
+	if got.BearerToken != cred.BearerToken || !maps.Equal(got.Headers, cred.Headers) {
 		t.Fatal("JSON round trip failed")
 	}
 	_, err = c.EncryptJSON(map[string]any{"buried-secret": make(chan int)})
 	checkError(t, err, errSecretJSON)
-	noSecrets(t, err.Error(), cred.APIKey)
+	noSecrets(t, err.Error(), cred.BearerToken)
 	var dst struct {
 		Key   string
 		Value int
@@ -143,68 +142,17 @@ func TestCipherJSON(t *testing.T) {
 		checkError(t, err, nil)
 		err = c.DecryptJSON(encrypted, &dst)
 		checkError(t, err, errSecretJSON)
-		noSecrets(t, err.Error(), cred.APIKey, encrypted, data, testKey)
+		noSecrets(t, err.Error(), cred.BearerToken, encrypted, data, testKey)
 		if dst.Key != "" {
 			t.Fatal("partially decoded secret leaked into destination")
 		}
 	}
 }
 
-func TestBuildAppViewSanitizesLegacyBaseURL(t *testing.T) {
-	for raw, want := range map[string]string{
-		"https://user:pass@example.com/v1":                         "https://example.com/v1",
-		"https://example.com/v1?api_key=secret":                    "https://example.com/v1",
-		"http://user:pass@example.com:8080/v1?token=secret#secret": "http://example.com:8080/v1",
-		"https://example.com/v1?#secret":                           "https://example.com/v1",
-		"https://example.com/v1%2Fchat":                            "https://example.com/v1%2Fchat",
-		"ftp://example.com/secret":                                 "",
-		"https:///secret":                                          "",
-		"https://example.com/%zzsecret":                            "",
-		"https://example.com/\nsecret":                             "",
-	} {
-		app := App{ProviderConfigs: map[string]ProviderCredential{"p": {APIKey: "secret", BaseURL: raw}}}
-		view := BuildAppView(app)
-		if got := view.ProviderConfigs["p"]; got.BaseURL != want || !got.HasAPIKey || app.ProviderConfigs["p"].BaseURL != raw {
-			t.Fatal("incorrect endpoint redaction")
-		}
-		data, err := json.Marshal(view)
-		checkError(t, err, nil)
-		noSecrets(t, string(data), "user:pass", "secret", "api_key=", "token=")
-	}
-}
-
-func TestBuildAppView(t *testing.T) {
-	id := int64(12)
-	app := App{
-		AppID: "a", TokenHash: "hash-secret", ActiveConfigID: &id,
-		ProviderConfigs: map[string]ProviderCredential{"p": {APIKey: "key-secret", BaseURL: "https://example.com"}},
-		MCPConfigs:      map[string]MCPCredential{"m": {BearerToken: "token-secret", Headers: map[string]string{"Z": "header-secret", "A": "other-secret"}}, "empty": {}},
-		AppPolicy:       AppPolicy{AllowedModels: []string{"p/m"}, AllowedNacosGroups: []string{"a"}},
-	}
-	v := BuildAppView(app)
-	data, err := json.Marshal(v)
-	checkError(t, err, nil)
-	noSecrets(t, string(data), "hash-secret", "token-secret", "key-secret", "header-secret", "other-secret")
-	if !v.ProviderConfigs["p"].HasAPIKey || v.ProviderConfigs["p"].BaseURL != "https://example.com" ||
-		!v.MCPConfigs["m"].HasBearerToken || !slices.Equal(v.MCPConfigs["m"].HeaderKeys, []string{"A", "Z"}) ||
-		v.MCPConfigs["empty"].HasBearerToken || v.MCPConfigs["empty"].HeaderKeys == nil {
-		t.Fatal("incorrect credential metadata")
-	}
-	v.AllowedModels[0], v.AllowedNacosGroups[0], *v.ActiveConfigID = "changed", "changed", 99
-	if app.AllowedModels[0] != "p/m" || app.AllowedNacosGroups[0] != "a" || id != 12 {
-		t.Fatal("view aliases original app")
-	}
-	empty := BuildAppView(App{})
-	if empty.AllowedModels == nil || empty.AllowedNacosGroups == nil ||
-		empty.ProviderConfigs == nil || empty.MCPConfigs == nil {
-		t.Fatal("empty view should have non-nil collections")
-	}
-}
-
 func TestCipherAADPreventsCrossTenantSubstitution(t *testing.T) {
 	c := testCipher(t)
-	aadA := aadProviderConfigs("app-a")
-	aadB := aadProviderConfigs("app-b")
+	aadA := aadSandboxAPIKey("app-a", "u1", "acct-1")
+	aadB := aadSandboxAPIKey("app-b", "u1", "acct-1")
 	ct, err := c.EncryptStringWithAAD(aadA, "sk-tenant-a")
 	checkError(t, err, nil)
 

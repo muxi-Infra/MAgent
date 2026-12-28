@@ -46,6 +46,8 @@ const (
 	defaultTelemetryMaxAttrBytes  = 32768
 	defaultTelemetryExportTimeout = 5 * time.Second
 	defaultTelemetryMaxQueueSize  = 2048
+	defaultProviderContextWindow  = 128000
+	defaultProviderMaxTokens      = 16384
 )
 
 const (
@@ -207,19 +209,62 @@ func (t TelemetryConfig) EffectiveMaxQueueSize() int {
 	return defaultTelemetryMaxQueueSize
 }
 
+// ProviderConfig 描述平台托管的大模型统一网关配置（唯一模型入口）。
+// syncModels 开启时从网关 /v1/models 动态发现模型，apiKey 在 serve 模式下为必填凭据。
+type ProviderConfig struct {
+	API                  string `yaml:"api"`
+	BaseURL              string `yaml:"baseUrl"`
+	APIKey               string `yaml:"apiKey" json:"-"`
+	SyncModels           bool   `yaml:"syncModels"`
+	DefaultContextWindow int    `yaml:"defaultContextWindow"`
+	DefaultMaxTokens     int    `yaml:"defaultMaxTokens"`
+}
+
+// DeclaredMCPConfig 描述 server.yaml 中声明的业务 MCP 凭据。
+type DeclaredMCPConfig struct {
+	BearerToken string            `yaml:"bearerToken" json:"-"`
+	Headers     map[string]string `yaml:"headers"`
+}
+
+// DeclaredAppSourceConfig 描述声明式业务配置的来源（nacos 或 file 二选一）。
+type DeclaredAppSourceConfig struct {
+	Name   string `yaml:"name"`
+	Mode   string `yaml:"mode"`
+	File   string `yaml:"file"`
+	Group  string `yaml:"group"`
+	DataID string `yaml:"dataId"`
+}
+
+// DeclaredAppConfig 描述在 server.yaml 中声明式注册并同步的业务线档案。
+type DeclaredAppConfig struct {
+	AppID                 string                       `yaml:"appId"`
+	Name                  string                       `yaml:"name"`
+	Token                 string                       `yaml:"token" json:"-"`
+	AllowedModels         []string                     `yaml:"allowedModels"`
+	AllowedNacosGroups    []string                     `yaml:"allowedNacosGroups"`
+	MaxQPS                int                          `yaml:"maxQps"`
+	MaxConcurrentRuns     int                          `yaml:"maxConcurrentRuns"`
+	MaxUserConcurrentRuns int                          `yaml:"maxUserConcurrentRuns"`
+	DailyTokenLimit       int64                        `yaml:"dailyTokenLimit"`
+	MCPConfigs            map[string]DeclaredMCPConfig `yaml:"mcpConfigs"`
+	Config                DeclaredAppSourceConfig      `yaml:"config"`
+}
+
 // Config 描述中台进程启动所需的平台级静态配置。
 type Config struct {
-	Server          ServerConfig    `yaml:"server"`
-	MySQL           MySQLConfig     `yaml:"mysql"`
-	Nacos           NacosConfig     `yaml:"nacos"`
-	OSS             OSSConfig       `yaml:"oss"`
-	Sandbox         SandboxConfig   `yaml:"sandbox"`
-	SSRF            SSRFConfig      `yaml:"ssrf"`
-	Limits          LimitsConfig    `yaml:"limits"`
-	Telemetry       TelemetryConfig `yaml:"telemetry"`
-	ModelsFile      string          `yaml:"modelsFile"`
-	DefaultProvider string          `yaml:"defaultProvider"`
-	DefaultModel    string          `yaml:"defaultModel"`
+	Server          ServerConfig              `yaml:"server"`
+	MySQL           MySQLConfig               `yaml:"mysql"`
+	Nacos           NacosConfig               `yaml:"nacos"`
+	OSS             OSSConfig                 `yaml:"oss"`
+	Sandbox         SandboxConfig             `yaml:"sandbox"`
+	SSRF            SSRFConfig                `yaml:"ssrf"`
+	Limits          LimitsConfig              `yaml:"limits"`
+	Telemetry       TelemetryConfig           `yaml:"telemetry"`
+	Providers       map[string]ProviderConfig `yaml:"providers"`
+	ModelsFile      string                    `yaml:"modelsFile"`
+	DefaultProvider string                    `yaml:"defaultProvider"`
+	DefaultModel    string                    `yaml:"defaultModel"`
+	Apps            []DeclaredAppConfig       `yaml:"apps"`
 }
 
 // Default 返回带默认值的配置对象。
@@ -287,6 +332,26 @@ func (c *Config) ApplyDefaults() {
 	if strings.TrimSpace(c.ModelsFile) == "" {
 		c.ModelsFile = defaultModelsFile
 	}
+	c.applyProviderDefaults()
+}
+
+// applyProviderDefaults 只在字段缺省（零值）时回填网关默认窗口，负值留给 Validate 拒绝。
+func (c *Config) applyProviderDefaults() {
+	if len(c.Providers) == 0 {
+		return
+	}
+	// 复制 map 后再回写，避免 ApplyDefaults 修改调用方共享的 map。
+	cloned := make(map[string]ProviderConfig, len(c.Providers))
+	for name, p := range c.Providers {
+		if p.DefaultContextWindow == 0 {
+			p.DefaultContextWindow = defaultProviderContextWindow
+		}
+		if p.DefaultMaxTokens == 0 {
+			p.DefaultMaxTokens = min(defaultProviderMaxTokens, p.DefaultContextWindow)
+		}
+		cloned[name] = p
+	}
+	c.Providers = cloned
 }
 
 // Validate 校验全局配置的必填边界与合法性（阻止未经 ApplyDefaults 初始化的零值配置通过校验）。
@@ -380,6 +445,99 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: invalid telemetry.contentCapture %q", c.Telemetry.ContentCapture)
 	}
+	if err := validateProviders(c.Providers); err != nil {
+		return err
+	}
+	if err := validateDeclaredApps(c.Apps); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDeclaredApps(apps []DeclaredAppConfig) error {
+	seenIDs := make(map[string]struct{}, len(apps))
+	seenTokens := make(map[string]struct{}, len(apps))
+	for i, app := range apps {
+		id := strings.TrimSpace(app.AppID)
+		if id == "" || strings.TrimSpace(app.Name) == "" || strings.TrimSpace(app.Token) == "" {
+			return fmt.Errorf("config: apps[%d] requires appId, name and token", i)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return fmt.Errorf("config: duplicate appId %q in apps", id)
+		}
+		seenIDs[id] = struct{}{}
+		if _, dup := seenTokens[app.Token]; dup {
+			return fmt.Errorf("config: duplicate token detected in apps.%s", id)
+		}
+		seenTokens[app.Token] = struct{}{}
+		if app.MaxQPS < 0 || app.DailyTokenLimit < 0 || app.MaxConcurrentRuns < 0 || app.MaxUserConcurrentRuns < 0 {
+			return fmt.Errorf("config: apps.%s quota and concurrency limits must be non-negative", id)
+		}
+		maxConc := app.MaxConcurrentRuns
+		if maxConc == 0 {
+			maxConc = 100
+		}
+		maxUserConc := app.MaxUserConcurrentRuns
+		if maxUserConc == 0 {
+			maxUserConc = 3
+		}
+		if maxUserConc > maxConc {
+			return fmt.Errorf("config: apps.%s maxUserConcurrentRuns (%d) exceeds maxConcurrentRuns (%d)", id, maxUserConc, maxConc)
+		}
+		for _, m := range app.AllowedModels {
+			if strings.TrimSpace(m) == "" {
+				return fmt.Errorf("config: apps.%s.allowedModels contains empty entry", id)
+			}
+		}
+		for _, g := range app.AllowedNacosGroups {
+			if strings.TrimSpace(g) == "" {
+				return fmt.Errorf("config: apps.%s.allowedNacosGroups contains empty entry", id)
+			}
+		}
+		switch strings.TrimSpace(app.Config.Mode) {
+		case "file":
+			if strings.TrimSpace(app.Config.File) == "" {
+				return fmt.Errorf("config: apps.%s.config.file is required when mode is file", id)
+			}
+			if strings.TrimSpace(app.Config.Group) != "" || strings.TrimSpace(app.Config.DataID) != "" {
+				return fmt.Errorf("config: apps.%s.config cannot set group/dataId when mode is file", id)
+			}
+		case "nacos":
+			if strings.TrimSpace(app.Config.Group) == "" || strings.TrimSpace(app.Config.DataID) == "" {
+				return fmt.Errorf("config: apps.%s.config.group and dataId are required when mode is nacos", id)
+			}
+			if strings.TrimSpace(app.Config.File) != "" {
+				return fmt.Errorf("config: apps.%s.config.file cannot be set when mode is nacos", id)
+			}
+		default:
+			return fmt.Errorf("config: apps.%s.config.mode must be \"file\" or \"nacos\"", id)
+		}
+	}
+	return nil
+}
+
+func validateProviders(providers map[string]ProviderConfig) error {
+	for name, p := range providers {
+		if !ValidModelID(name, 64) {
+			return fmt.Errorf("config: invalid provider name %q", name)
+		}
+		switch p.API {
+		case "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai":
+		default:
+			return fmt.Errorf("config: providers.%s.api is invalid", name)
+		}
+		if !validHTTPURL(p.BaseURL) || strings.ContainsAny(p.BaseURL, "?#") {
+			return fmt.Errorf("config: providers.%s.baseUrl is invalid", name)
+		}
+		if p.APIKey != "" {
+			if strings.TrimSpace(p.APIKey) != p.APIKey || !utf8.ValidString(p.APIKey) || strings.IndexFunc(p.APIKey, unicode.IsControl) >= 0 {
+				return fmt.Errorf("config: providers.%s.apiKey is invalid", name)
+			}
+		}
+		if p.DefaultContextWindow <= 0 || p.DefaultMaxTokens <= 0 || p.DefaultMaxTokens > p.DefaultContextWindow {
+			return fmt.Errorf("config: providers.%s requires positive defaultContextWindow and defaultMaxTokens <= defaultContextWindow", name)
+		}
+	}
 	return nil
 }
 
@@ -434,6 +592,25 @@ func (c *Config) expandStringFields() {
 	for k, v := range c.Telemetry.OTLPHeaders {
 		c.Telemetry.OTLPHeaders[k] = os.ExpandEnv(v)
 	}
+	for name, p := range c.Providers {
+		p.API = os.ExpandEnv(p.API)
+		p.BaseURL = os.ExpandEnv(p.BaseURL)
+		p.APIKey = os.ExpandEnv(p.APIKey)
+		c.Providers[name] = p
+	}
+	for i := range c.Apps {
+		c.Apps[i].Token = os.ExpandEnv(c.Apps[i].Token)
+		c.Apps[i].Config.File = os.ExpandEnv(c.Apps[i].Config.File)
+		c.Apps[i].Config.Group = os.ExpandEnv(c.Apps[i].Config.Group)
+		c.Apps[i].Config.DataID = os.ExpandEnv(c.Apps[i].Config.DataID)
+		for alias, mcp := range c.Apps[i].MCPConfigs {
+			mcp.BearerToken = os.ExpandEnv(mcp.BearerToken)
+			for k, v := range mcp.Headers {
+				mcp.Headers[k] = os.ExpandEnv(v)
+			}
+			c.Apps[i].MCPConfigs[alias] = mcp
+		}
+	}
 	for _, f := range fields {
 		if *f != "" {
 			*f = os.ExpandEnv(*f)
@@ -462,6 +639,7 @@ func Load(path string) (Config, error) {
 	if !decodeSingleYAML(raw, &cfg) {
 		return Config{}, fmt.Errorf("config: invalid server YAML")
 	}
+	cfg.applyProviderDefaults()
 	cfg.expandStringFields()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -548,6 +726,23 @@ func (c *Config) ValidateForServe() error {
 	if strings.TrimSpace(c.Nacos.ServerAddr) != "" && strings.TrimSpace(c.Nacos.CacheDir) == "" {
 		return fmt.Errorf("config: nacos.cacheDir is required when nacos.serverAddr is set")
 	}
+	// 平台托管网关是唯一模型入口：serve 模式下全平台默认模型必须指向托管 provider 且具备非空 apiKey，缺失即启动 fail-fast。
+	defaultProvider := strings.TrimSpace(c.DefaultProvider)
+	if defaultProvider == "" || strings.TrimSpace(c.DefaultModel) == "" {
+		return fmt.Errorf("config: defaultProvider and defaultModel are required (model access is gateway-only)")
+	}
+	pc, ok := c.Providers[defaultProvider]
+	if !ok {
+		return fmt.Errorf("config: defaultProvider %q is not managed by platform providers", defaultProvider)
+	}
+	if strings.TrimSpace(pc.APIKey) == "" {
+		return fmt.Errorf("config: providers.%s.apiKey is required for defaultProvider", defaultProvider)
+	}
+	for _, app := range c.Apps {
+		if strings.TrimSpace(app.Config.Mode) == "nacos" && strings.TrimSpace(c.Nacos.ServerAddr) == "" {
+			return fmt.Errorf("config: nacos.serverAddr is required when apps.%s.config.mode is nacos", app.AppID)
+		}
+	}
 	return nil
 }
 
@@ -610,8 +805,9 @@ func (s SSRFConfig) validate() error {
 	return nil
 }
 
-// EffectiveSSRF 返回合并中台自身基础设施显式 IP 后的 SSRF 规则副本（不修改原配置）。
-// 会从 MySQL DSN、Nacos ServerAddr、ShellBerth BaseURL 与 OSS Endpoint 中提取 IP 字面量追加至 BlockedCIDRs。
+// EffectiveSSRF 返回合并中台自身基础设施显式 IP 与平台托管网关域名后的 SSRF 规则副本（不修改原配置）。
+// 会从 MySQL DSN、Nacos ServerAddr、ShellBerth BaseURL 与 OSS Endpoint 中提取 IP 字面量追加至 BlockedCIDRs，
+// 并将平台托管网关的 DNS 域名加入 AllowedDomains；IP 字面量网关仍需显式配置 ssrf.allowedCidrs。
 func (c Config) EffectiveSSRF() SSRFConfig {
 	out := SSRFConfig{
 		AllowedDomains: slices.Clone(c.SSRF.AllowedDomains),
@@ -654,6 +850,35 @@ func (c Config) EffectiveSSRF() SSRFConfig {
 	}
 	addHostIP(extractEndpointHost(c.Sandbox.ShellBerth.BaseURL))
 	addHostIP(extractEndpointHost(c.OSS.Endpoint))
+
+	// 平台托管网关的 DNS 域名属于平台级可信出站目标，自动加入域名放行；
+	// IP 字面量不自动放大 allowedCidrs，统一要求管理员显式配置，避免业务侧借网关网段探测同主机其他服务。
+	allowedDomains := make(map[string]struct{}, len(out.AllowedDomains))
+	for _, domain := range out.AllowedDomains {
+		allowedDomains[strings.ToLower(strings.TrimSuffix(domain, "."))] = struct{}{}
+	}
+	providerNames := make([]string, 0, len(c.Providers))
+	for name := range c.Providers {
+		providerNames = append(providerNames, name)
+	}
+	slices.Sort(providerNames)
+	for _, name := range providerNames {
+		host := strings.TrimSpace(extractEndpointHost(c.Providers[name].BaseURL))
+		if host == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		domain := strings.ToLower(strings.TrimSuffix(host, "."))
+		if !ValidDomainRule(domain) {
+			continue
+		}
+		if _, ok := allowedDomains[domain]; !ok {
+			allowedDomains[domain] = struct{}{}
+			out.AllowedDomains = append(out.AllowedDomains, domain)
+		}
+	}
 	return out
 }
 

@@ -63,52 +63,11 @@ func (f *fakePlatformStore) Ping(context.Context) error {
 }
 func (f *fakePlatformStore) Close() error { return nil }
 
-func (f *fakePlatformStore) CreateApp(context.Context, storage.App) (storage.AppView, error) {
-	return storage.AppView{}, storage.ErrNotImplemented
-}
-
-func (f *fakePlatformStore) GetApp(_ context.Context, appID string) (storage.App, error) {
+func (f *fakePlatformStore) GetApp(appID string) (storage.App, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	app, ok := f.apps[appID]
-	if !ok {
-		return storage.App{}, storage.ErrNotFound
-	}
-	return app, nil
-}
-
-func (f *fakePlatformStore) GetAppByTokenHash(context.Context, string) (storage.App, error) {
-	return storage.App{}, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
-	return nil, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
-	return nil, 0, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) PatchApp(context.Context, string, storage.AppPatch) (storage.AppView, error) {
-	return storage.AppView{}, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) RotateAppToken(context.Context, string, string, time.Time) error {
-	return storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) CreateConfig(context.Context, storage.AppConfig) (storage.AppConfigSummary, error) {
-	return storage.AppConfigSummary{}, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) GetConfig(context.Context, string, int64) (storage.AppConfig, error) {
-	return storage.AppConfig{}, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, int, error) {
-	return nil, 0, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) SetActiveConfig(context.Context, string, int64) error {
-	return storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) GetSnapshot(context.Context, string) (storage.AppSnapshot, error) {
-	return storage.AppSnapshot{}, storage.ErrNotImplemented
-}
-func (f *fakePlatformStore) UpsertSnapshot(context.Context, storage.AppSnapshot) error {
-	return storage.ErrNotImplemented
+	return app, ok
 }
 func (f *fakePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
@@ -520,6 +479,7 @@ func newTestEnv(t *testing.T, opts ...func(*testEnv)) *testEnv {
 		Store:        env.store,
 		SessionStore: env.store,
 		Offload:      env.offload,
+		GetApp:       env.store.GetApp,
 		GetRuntime: func(appID string) (*runtime.Runtime, error) {
 			env.mu.Lock()
 			rt, ok := env.runtimes[appID]

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type accumulator struct {
@@ -73,10 +75,46 @@ func (a *accumulator) update(event ai.AssistantMessageEvent) bool {
 	return false
 }
 
-func (s *runState) streamTurn(request modelRequest) (*ai.AssistantMessage, error) {
+func (s *runState) streamTurn(request modelRequest) (finalMsg *ai.AssistantMessage, finalErr error) {
+	startedAt := time.Now()
+	capture, maxBytes := traceShouldCaptureContent()
+	chatAttrs := []attribute.KeyValue{
+		attribute.String("cozeloop.span_type", "model"),
+		attribute.String("gen_ai.operation.name", "chat"),
+		attribute.String("gen_ai.system", string(request.model.Provider)),
+		attribute.String("gen_ai.provider.name", string(request.model.Provider)),
+		attribute.String("gen_ai.request.model", string(request.model.ID)),
+		attribute.Int("magent.turn_index", s.index),
+	}
+	if toolNames := extractToolNames(request.context.System.Tools); len(toolNames) > 0 {
+		chatAttrs = append(chatAttrs, attribute.StringSlice("magent.llm.tools", toolNames))
+	}
+	if capture {
+		if sysText := ClipTraceText(request.context.System.FullText(), max(maxBytes/2, 4096)); sysText != "" {
+			chatAttrs = append(chatAttrs, attribute.String("gen_ai.system_instructions", sysText))
+		}
+		if in := summarizeChatInput(request.context, maxBytes); in != "" {
+			chatAttrs = append(chatAttrs,
+				attribute.String("cozeloop.input", in),
+				attribute.String("gen_ai.prompt", in),
+			)
+		}
+	}
+	_, chatSpan := agentTracer().Start(s.ctx, "chat "+string(request.model.Provider)+"/"+string(request.model.ID),
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(chatAttrs...),
+	)
+	var (
+		hasTTFT bool
+		ttftMS  int64
+	)
+	defer func() {
+		finishChatSpan(chatSpan, finalMsg, finalErr, ttftMS, hasTTFT, capture, maxBytes)
+	}()
+
 	a := accumulator{blocks: make(map[int]ai.Content), meta: ai.AssistantMessage{
 		Model: request.model.ID, API: request.model.API, Provider: request.model.Provider,
-		Timestamp: time.Now(), StopReason: ai.StopReasonPending,
+		Timestamp: startedAt, StopReason: ai.StopReasonPending,
 	}}
 	s.partial = a.snapshot()
 	if err := s.emit(MessageStart{Message: WrapMessage(s.partial)}); err != nil {
@@ -132,6 +170,10 @@ func (s *runState) streamTurn(request modelRequest) (*ai.AssistantMessage, error
 			return failedAssistant(m, ai.StopReasonError, &RunError{Kind: RunErrorModel, Cause: cause})
 		default:
 			if a.update(event) {
+				if !hasTTFT {
+					hasTTFT = true
+					ttftMS = time.Since(startedAt).Milliseconds()
+				}
 				if err := s.emit(MessageUpdate{Partial: a.snapshot()}); err != nil {
 					return nil, err
 				}

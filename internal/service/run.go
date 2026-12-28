@@ -20,6 +20,10 @@ import (
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
 	"github.com/muxi-Infra/MAgent/pkg/session"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -50,8 +54,11 @@ type activeRun struct {
 	usageMu             sync.Mutex
 	usage               storage.TokenUsage
 	lastStopReason      ai.StopReason
+	lastAssistantText   string
 	turnStartedAt       time.Time
 	compactionStartedAt time.Time
+
+	traceSpan trace.Span
 
 	// 暂存新会话首轮尚未提交落盘的内存消息，供断线恢复期 ListMessages 合并展示。
 	uncommittedMu sync.Mutex
@@ -419,6 +426,12 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 
 	runRecordCreated := false
 	cleanupOnFail := func(failErr error) {
+		if run.traceSpan != nil {
+			run.traceSpan.RecordError(failErr)
+			run.traceSpan.SetStatus(codes.Error, failErr.Error())
+			run.traceSpan.End()
+			run.traceSpan = nil
+		}
 		if runRecordCreated {
 			fctx, cancel := context.WithTimeout(context.Background(), backgroundOpTimeout)
 			if ferr := s.deps.Store.FinishRun(fctx, runID, storage.RunFinish{
@@ -467,8 +480,11 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 		return nil, mapped
 	}
 
-	// 与 HTTP 请求生命周期解耦的后台 Run 上下文，同时透传租户用户与链路标识。
+	// 与 HTTP 请求生命周期解耦的后台 Run 上下文，同时透传租户用户、链路标识与 W3C SpanContext。
 	runCtx := s.deps.RootCtx
+	if parentSC := trace.SpanContextFromContext(ctx); parentSC.IsValid() {
+		runCtx = trace.ContextWithSpanContext(runCtx, parentSC)
+	}
 	if pr, ok := auth.PrincipalFromContext(ctx); ok {
 		runCtx = auth.WithPrincipal(runCtx, pr)
 	} else {
@@ -481,6 +497,43 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 		appID:     p.appID,
 		userID:    p.userID,
 	})
+
+	runAttrs := []attribute.KeyValue{
+		attribute.String("cozeloop.span_type", "agent"),
+		attribute.String("gen_ai.operation.name", "invoke_agent"),
+		attribute.String("gen_ai.agent.id", p.agentID),
+		attribute.String("gen_ai.agent.name", p.agentID),
+		attribute.String("gen_ai.conversation.id", p.sessionID),
+		attribute.String("gen_ai.session.id", p.sessionID),
+		attribute.String("session_id", p.sessionID),
+		attribute.String("gen_ai.user.id", p.userID),
+		attribute.String("user_id", p.userID),
+		attribute.String("enduser.id", p.userID),
+		attribute.String("magent.app_id", p.appID),
+		attribute.String("magent.run_id", runID),
+		attribute.String("magent.trace_id", traceID),
+		attribute.Bool("magent.ephemeral", p.ephemeral),
+		attribute.Bool("magent.sandbox.enabled", p.sandbox),
+	}
+	if traceCfg := agent.GetTraceConfig(); traceCfg.ContentCapture != agent.TraceCaptureOff && traceCfg.ContentCapture != agent.TraceCaptureMetadataOnly {
+		if promptText := extractInputTextForTrace(p.input); promptText != "" {
+			clipped := agent.ClipTraceText(promptText, traceCfg.MaxAttributeBytes)
+			runAttrs = append(runAttrs,
+				attribute.String("cozeloop.input", clipped),
+				attribute.String("gen_ai.prompt", clipped),
+			)
+		}
+	}
+	runCtx, rootSpan := otel.Tracer("github.com/muxi-Infra/MAgent/internal/service").Start(
+		runCtx,
+		"invoke_agent "+p.agentID,
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(runAttrs...),
+	)
+	run.traceSpan = rootSpan
+	if sc := rootSpan.SpanContext(); sc.IsValid() {
+		slog.Info("service: agent trace started", "run_id", runID, "session_id", p.sessionID, "otel_trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String())
+	}
 
 	overrides := []runtime.OpenOption{
 		func(o *session.Options) {
@@ -641,12 +694,43 @@ func (s *SessionService) awaitAndSettle(run *activeRun, unsub func(), settledCh 
 	run.usageMu.Lock()
 	totalUsage := run.usage
 	lastStop := run.lastStopReason
+	finalAnswer := run.lastAssistantText
 	run.usageMu.Unlock()
 
 	status, stopReason, errDetail := classifySettlement(runErr, lastStop, run.quotaExceeded.Load())
 	errMsg := ""
 	if errDetail != nil {
 		errMsg = errDetail.Message
+	}
+
+	if run.traceSpan != nil {
+		settleAttrs := []attribute.KeyValue{
+			attribute.String("magent.status", string(status)),
+			attribute.String("magent.stop_reason", stopReason),
+			attribute.Int("gen_ai.usage.input_tokens", totalUsage.InputTokens),
+			attribute.Int("gen_ai.usage.output_tokens", totalUsage.OutputTokens),
+			attribute.Int("gen_ai.usage.total_tokens", totalUsage.InputTokens+totalUsage.OutputTokens),
+			attribute.Int("gen_ai.usage.cache_read.input_tokens", totalUsage.CacheReadTokens),
+			attribute.Int("gen_ai.usage.cache_creation.input_tokens", totalUsage.CacheWriteTokens),
+		}
+		if traceCfg := agent.GetTraceConfig(); traceCfg.ContentCapture != agent.TraceCaptureOff && traceCfg.ContentCapture != agent.TraceCaptureMetadataOnly && finalAnswer != "" {
+			clipped := agent.ClipTraceText(finalAnswer, traceCfg.MaxAttributeBytes)
+			settleAttrs = append(settleAttrs,
+				attribute.String("cozeloop.output", clipped),
+				attribute.String("gen_ai.completion", clipped),
+			)
+		}
+		run.traceSpan.SetAttributes(settleAttrs...)
+		if status == storage.RunStatusError {
+			if runErr != nil {
+				run.traceSpan.RecordError(runErr)
+			}
+			run.traceSpan.SetStatus(codes.Error, errMsg)
+		} else {
+			run.traceSpan.SetStatus(codes.Ok, "")
+		}
+		run.traceSpan.End()
+		run.traceSpan = nil
 	}
 
 	// 收尾第 1 步：落账计费（更新 platform_runs 与持久化会话更新时间）。
@@ -706,6 +790,9 @@ func (s *SessionService) recordInferenceUsage(run *activeRun, am *ai.AssistantMe
 	now := s.now().UTC()
 	run.usageMu.Lock()
 	run.lastStopReason = am.StopReason
+	if txt := extractAssistantTextForTrace(am); txt != "" {
+		run.lastAssistantText = txt
+	}
 	started := run.turnStartedAt
 	run.usage.InputTokens += am.Usage.Input
 	run.usage.OutputTokens += am.Usage.Output

@@ -41,6 +41,11 @@ const (
 	defaultShellBerthTimeout      = 30 * time.Second
 	defaultLocalSandboxTimeout    = 30 * time.Second
 	defaultSandboxIdleAccountDays = 30
+	defaultTelemetryServiceName   = "magent-platform"
+	defaultTelemetryContentMode   = "redacted"
+	defaultTelemetryMaxAttrBytes  = 32768
+	defaultTelemetryExportTimeout = 5 * time.Second
+	defaultTelemetryMaxQueueSize  = 2048
 )
 
 const (
@@ -147,18 +152,74 @@ type LimitsConfig struct {
 	UserSandboxConcurrentRuns int           `yaml:"userSandboxConcurrentRuns"`
 }
 
+// TelemetryConfig 描述 OpenTelemetry 分布式追踪配置（兼容 CozeLoop / 通用 OTLP/HTTP 后端）。
+type TelemetryConfig struct {
+	Enabled            bool              `yaml:"enabled"`
+	ServiceName        string            `yaml:"serviceName"`
+	OTLPTracesEndpoint string            `yaml:"otlpTracesEndpoint"`
+	OTLPHeaders        map[string]string `yaml:"otlpHeaders" json:"-"`
+	SampleRatio        *float64          `yaml:"sampleRatio"`
+	ContentCapture     string            `yaml:"contentCapture"`
+	MaxAttributeBytes  int               `yaml:"maxAttributeBytes"`
+	ExportTimeout      time.Duration     `yaml:"exportTimeout"`
+	MaxQueueSize       int               `yaml:"maxQueueSize"`
+}
+
+func (t TelemetryConfig) EffectiveServiceName() string {
+	if s := strings.TrimSpace(t.ServiceName); s != "" {
+		return s
+	}
+	return defaultTelemetryServiceName
+}
+
+func (t TelemetryConfig) EffectiveSampleRatio() float64 {
+	if t.SampleRatio == nil {
+		return 1.0
+	}
+	return *t.SampleRatio
+}
+
+func (t TelemetryConfig) EffectiveContentCapture() string {
+	if s := strings.TrimSpace(t.ContentCapture); s != "" {
+		return s
+	}
+	return defaultTelemetryContentMode
+}
+
+func (t TelemetryConfig) EffectiveMaxAttributeBytes() int {
+	if t.MaxAttributeBytes > 0 {
+		return t.MaxAttributeBytes
+	}
+	return defaultTelemetryMaxAttrBytes
+}
+
+func (t TelemetryConfig) EffectiveExportTimeout() time.Duration {
+	if t.ExportTimeout > 0 {
+		return t.ExportTimeout
+	}
+	return defaultTelemetryExportTimeout
+}
+
+func (t TelemetryConfig) EffectiveMaxQueueSize() int {
+	if t.MaxQueueSize > 0 {
+		return t.MaxQueueSize
+	}
+	return defaultTelemetryMaxQueueSize
+}
+
 // Config 描述中台进程启动所需的平台级静态配置。
 type Config struct {
-	Server          ServerConfig  `yaml:"server"`
-	MySQL           MySQLConfig   `yaml:"mysql"`
-	Nacos           NacosConfig   `yaml:"nacos"`
-	OSS             OSSConfig     `yaml:"oss"`
-	Sandbox         SandboxConfig `yaml:"sandbox"`
-	SSRF            SSRFConfig    `yaml:"ssrf"`
-	Limits          LimitsConfig  `yaml:"limits"`
-	ModelsFile      string        `yaml:"modelsFile"`
-	DefaultProvider string        `yaml:"defaultProvider"`
-	DefaultModel    string        `yaml:"defaultModel"`
+	Server          ServerConfig    `yaml:"server"`
+	MySQL           MySQLConfig     `yaml:"mysql"`
+	Nacos           NacosConfig     `yaml:"nacos"`
+	OSS             OSSConfig       `yaml:"oss"`
+	Sandbox         SandboxConfig   `yaml:"sandbox"`
+	SSRF            SSRFConfig      `yaml:"ssrf"`
+	Limits          LimitsConfig    `yaml:"limits"`
+	Telemetry       TelemetryConfig `yaml:"telemetry"`
+	ModelsFile      string          `yaml:"modelsFile"`
+	DefaultProvider string          `yaml:"defaultProvider"`
+	DefaultModel    string          `yaml:"defaultModel"`
 }
 
 // Default 返回带默认值的配置对象。
@@ -305,6 +366,15 @@ func (c *Config) Validate() error {
 	if c.Limits.UserSandboxConcurrentRuns != defaultUserMaxSandboxRuns {
 		return fmt.Errorf("config: limits.userSandboxConcurrentRuns must be %d", defaultUserMaxSandboxRuns)
 	}
+	if c.Telemetry.OTLPTracesEndpoint != "" && !validHTTPURL(c.Telemetry.OTLPTracesEndpoint) {
+		return fmt.Errorf("config: invalid telemetry.otlpTracesEndpoint")
+	}
+	if c.Telemetry.SampleRatio != nil && (*c.Telemetry.SampleRatio < 0 || *c.Telemetry.SampleRatio > 1) {
+		return fmt.Errorf("config: telemetry.sampleRatio must be in [0, 1]")
+	}
+	if c.Telemetry.ExportTimeout < 0 || c.Telemetry.MaxAttributeBytes < 0 || c.Telemetry.MaxQueueSize < 0 {
+		return fmt.Errorf("config: telemetry timeout and size limits must be non-negative")
+	}
 	return nil
 }
 
@@ -346,12 +416,18 @@ func (c *Config) expandStringFields() {
 		&c.Sandbox.ShellBerth.BaseURL,
 		&c.Sandbox.ShellBerth.AdminKey,
 		&c.Sandbox.Local.RootDir,
+		&c.Telemetry.ServiceName,
+		&c.Telemetry.OTLPTracesEndpoint,
+		&c.Telemetry.ContentCapture,
 		&c.ModelsFile,
 		&c.DefaultProvider,
 		&c.DefaultModel,
 	}
 	for version, key := range c.Server.MasterKeys {
 		c.Server.MasterKeys[version] = os.ExpandEnv(key)
+	}
+	for k, v := range c.Telemetry.OTLPHeaders {
+		c.Telemetry.OTLPHeaders[k] = os.ExpandEnv(v)
 	}
 	for _, f := range fields {
 		if *f != "" {

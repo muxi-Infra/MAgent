@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // toolExecutorConfig 封装构造包内工具执行器所需的依赖，字段与主循环 RunRequest / toolBatchRunner 契约对齐。
@@ -159,12 +162,62 @@ func (e *toolExecutor) prepareToolCall(ctx context.Context, raw ai.ToolCall) pre
 }
 
 // executePrepared 执行五步管道的 Tool.Execute 阶段，并守住超时、onUpdate 关门、调用协程派发与 panic recover 边界。
-func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) (ToolResult, time.Duration, error) {
+func (e *toolExecutor) executePrepared(ctx context.Context, p preparedToolCall) (finalRes ToolResult, finalDur time.Duration, finalErr error) {
 	if p.errResult != nil {
 		return *p.errResult, 0, nil
 	}
+	capture, maxBytes := traceShouldCaptureContent()
+	toolAttrs := []attribute.KeyValue{
+		attribute.String("cozeloop.span_type", toolSpanType(p.rawCall.Name)),
+		attribute.String("gen_ai.operation.name", "execute_tool"),
+		attribute.String("gen_ai.tool.name", p.rawCall.Name),
+		attribute.String("gen_ai.tool.call.id", p.rawCall.ID),
+		attribute.Int("magent.tool.args_bytes", len(p.call.Arguments)),
+	}
+	if capture && len(p.call.Arguments) > 0 {
+		clippedArgs := ClipTraceText(string(p.call.Arguments), maxBytes)
+		toolAttrs = append(toolAttrs,
+			attribute.String("cozeloop.input", clippedArgs),
+			attribute.String("gen_ai.tool.call.arguments", clippedArgs),
+		)
+	}
+	spanCtx, toolSpan := agentTracer().Start(ctx, "execute_tool "+p.rawCall.Name,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(toolAttrs...),
+	)
+	defer func() {
+		resText := extractContentText(finalRes.Content)
+		endAttrs := []attribute.KeyValue{
+			attribute.Bool("magent.tool.is_error", finalRes.IsError),
+			attribute.Int("magent.tool.result_bytes", len(resText)),
+		}
+		if ref := extractOffloadRef(resText); ref != "" {
+			endAttrs = append(endAttrs,
+				attribute.Bool("magent.offload.triggered", true),
+				attribute.String("magent.offload.ref", ref),
+			)
+		}
+		if capture && resText != "" {
+			clippedOut := ClipTraceText(resText, maxBytes)
+			endAttrs = append(endAttrs,
+				attribute.String("cozeloop.output", clippedOut),
+				attribute.String("gen_ai.tool.call.result", clippedOut),
+			)
+		}
+		toolSpan.SetAttributes(endAttrs...)
+		if finalErr != nil {
+			toolSpan.RecordError(finalErr)
+			toolSpan.SetStatus(codes.Error, finalErr.Error())
+		} else if finalRes.IsError {
+			toolSpan.SetStatus(codes.Error, ClipTraceText(resText, 256))
+		} else {
+			toolSpan.SetStatus(codes.Ok, "")
+		}
+		toolSpan.End()
+	}()
+
 	start := time.Now()
-	execCtx, cancel := context.WithCancel(ctx)
+	execCtx, cancel := context.WithCancel(spanCtx)
 	defer cancel()
 	updates := make(chan PartialResult)
 	finished := make(chan struct{})

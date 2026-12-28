@@ -22,6 +22,8 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/registry"
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -189,6 +191,8 @@ func (s *server) logger() *slog.Logger {
 
 func (s *server) accessLogMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		tracedCtx := otel.GetTextMapPropagator().Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
+		c.Request = c.Request.WithContext(tracedCtx)
 		if s.deps.Logger == nil {
 			c.Next()
 			return

@@ -68,6 +68,21 @@ limits:
   defaultUserConcurrentRuns: 3
   userSandboxConcurrentRuns: 1
 
+telemetry:
+  # 启用 OpenTelemetry OTLP/HTTP 追踪（兼容火山引擎 CozeLoop 扣子罗盘 / OTel Collector）。
+  enabled: false
+  serviceName: "magent-platform"
+  otlpTracesEndpoint: "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT}"
+  otlpHeaders:
+    cozeloop-workspace-id: "${COZELOOP_WORKSPACE_ID}"
+    Authorization: "Bearer ${COZELOOP_API_TOKEN}"
+  sampleRatio: 1.0
+  # off | metadata_only | redacted | full
+  contentCapture: "redacted"
+  maxAttributeBytes: 32768
+  exportTimeout: 5s
+  maxQueueSize: 2048
+
 modelsFile: configs/models.yaml
 defaultProvider: openai
 defaultModel: gpt-4o-mini

@@ -18,6 +18,7 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/sandbox"
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
+	"github.com/muxi-Infra/MAgent/internal/telemetry"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
 	mysqlstore "github.com/muxi-Infra/MAgent/pkg/session/store/mysql"
 )
@@ -83,6 +84,15 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 	if err := cfg.ValidateForServe(); err != nil {
 		return fmt.Errorf("validate config: %w", err)
 	}
+	shutdownTelemetry, err := telemetry.Init(sigCtx, cfg.Telemetry, logger)
+	if err != nil {
+		return fmt.Errorf("init telemetry: %w", err)
+	}
+	defer func() {
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelFlush()
+		_ = shutdownTelemetry(flushCtx)
+	}()
 	if _, err := config.LoadModelCatalog(cfg.ModelsFile); err != nil {
 		return fmt.Errorf("load model catalog: %w", err)
 	}

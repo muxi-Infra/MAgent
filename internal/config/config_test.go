@@ -51,6 +51,19 @@ func TestValidateRejectsInvalidTimezoneAndTimeout(t *testing.T) {
 	if err := badTimeout.Validate(); err == nil {
 		t.Fatal("期望超过 maxMcpToolTimeout 的 mcpToolTimeout 被拒绝")
 	}
+
+	badCapture := Default()
+	badCapture.Telemetry.ContentCapture = "invalid_mode"
+	if err := badCapture.Validate(); err == nil {
+		t.Fatal("期望非法 telemetry.contentCapture 被拒绝")
+	}
+
+	badRatio := Default()
+	r := 1.5
+	badRatio.Telemetry.SampleRatio = &r
+	if err := badRatio.Validate(); err == nil {
+		t.Fatal("期望越界 telemetry.sampleRatio 被拒绝")
+	}
 }
 
 func TestLoadExpandsEnvAfterYAMLParseAndValidates(t *testing.T) {

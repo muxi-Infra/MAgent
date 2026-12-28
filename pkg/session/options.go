@@ -52,6 +52,7 @@ type Options struct {
 
 	// 模型调用默认参数与凭证
 	StreamDefaults agent.StreamDefaults
+	TraceConfig    agent.TraceConfig
 	GetAPIKey      func(ctx context.Context, provider ai.ProviderID) (string, error)
 	ProviderEnv    map[string]string
 

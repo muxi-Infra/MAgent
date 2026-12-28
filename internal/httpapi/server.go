@@ -22,6 +22,8 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/registry"
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -129,8 +131,8 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
-	// 中间件顺序：先注入 X-Trace-Id，再记录访问日志，最内层接管 panic 并返回统一 JSON 500。
-	r.Use(auth.TraceMiddleware(), s.accessLogMiddleware(), s.recoveryMiddleware())
+	// 中间件顺序：先注入 X-Trace-Id 与提取 W3C traceparent，再记录访问日志，最内层接管 panic 并返回统一 JSON 500。
+	r.Use(auth.TraceMiddleware(), s.traceMiddleware(), s.accessLogMiddleware(), s.recoveryMiddleware())
 
 	r.NoRoute(func(c *gin.Context) {
 		writeErrorJSON(c, http.StatusNotFound, errCodeNotFound, "route not found")
@@ -185,6 +187,14 @@ func (s *server) logger() *slog.Logger {
 		return s.deps.Logger
 	}
 	return slog.Default()
+}
+
+func (s *server) traceMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tracedCtx := otel.GetTextMapPropagator().Extract(c.Request.Context(), propagation.HeaderCarrier(c.Request.Header))
+		c.Request = c.Request.WithContext(tracedCtx)
+		c.Next()
+	}
 }
 
 func (s *server) accessLogMiddleware() gin.HandlerFunc {

@@ -32,6 +32,7 @@ type batchConfig struct {
 	Mode           ToolExecutionMode
 	MaxParallel    int
 	ToolTimeout    time.Duration
+	TraceConfig    TraceConfig
 	BeforeToolCall func(context.Context, ToolCall) (ToolCallDecision, error)
 	AfterToolCall  func(context.Context, ToolCall, ToolResult) (ToolResult, error)
 	Emit           func(AgentEvent) error

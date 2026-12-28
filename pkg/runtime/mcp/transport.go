@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 type toolCallScopeKey struct{}
@@ -193,6 +195,8 @@ func (rt *authRoundTripper) injectHeaders(cloned *http.Request) error {
 			}
 		}
 	}
+	// Propagate W3C traceparent/tracestate to downstream HTTP MCP servers.
+	otel.GetTextMapPropagator().Inject(cloned.Context(), propagation.HeaderCarrier(cloned.Header))
 	return nil
 }
 

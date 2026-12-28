@@ -323,6 +323,17 @@ func TestAdminEndpoints(t *testing.T) {
 		t.Fatalf("POST /admin/v1/apps status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	// 已移除的 provider_configs 字段在 Create/Patch 均因未知字段被 400 invalid_argument 拒绝
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/admin/v1/apps", `{"app_id":"x","name":"x","provider_configs":{"mu-xi":{"api_key":"sk"}}}`},
+		{http.MethodPatch, "/admin/v1/apps/after-sales", `{"provider_configs":{"mu-xi":{"api_key":"sk"}}}`},
+	} {
+		rec = doJSONReq(h, tc.method, tc.path, tc.body, adminHeaders())
+		if code, _ := decodeErrorCode(t, rec); rec.Code != http.StatusBadRequest || code != "invalid_argument" {
+			t.Fatalf("%s %s with provider_configs => status=%d code=%q, want 400 invalid_argument", tc.method, tc.path, rec.Code, code)
+		}
+	}
+
 	// GET /admin/v1/apps 空列表恒为 [] 且透传筛选与分页
 	rec = doJSONReq(h, http.MethodGet, "/admin/v1/apps?status=active&page=2&page_size=10", "", adminHeaders())
 	if rec.Code != http.StatusOK {

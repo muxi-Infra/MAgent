@@ -44,20 +44,20 @@
 ### 2.1 存储与加密底座（`internal/storage`、`internal/config`）
 
 - [ ] 编写并迁移 9 张平台增量表 DDL（`platform_apps`、`platform_app_configs`、`platform_app_snapshots`、`platform_sandbox_accounts`、`platform_sessions`、`platform_runs`、`platform_daily_usage`、`platform_usage_logs`、`platform_approval_logs`）。
-- [ ] 实现带 `v1:` 密钥版本前缀的 AES-GCM 加解密工具，托管 `provider_configs`、`mcp_configs` 与 `platform_sandbox_accounts.api_key_enc`。
+- [ ] 实现带 `v1:` 密钥版本前缀的 AES-GCM 加解密工具，托管 `mcp_configs` 与 `platform_sandbox_accounts.api_key_enc`。
 - [ ] 实现进程启动异常收敛逻辑：单实例启动时全量将 `platform_runs` 中遗留的 `status = 'running'` 记录更新为 `status = 'error'`（`error_message = 'server restarted'`）。
 - [ ] 实现基于对象存储 OSS 的 `OffloadStore`，按 `<app_id>/<session_id>/<tool_call_id>` 生成逻辑键，并在会话包装层硬校验 `<app_id>/<session_id>/` 前缀防跨租户越权读取；会话归档（`DELETE /v1/sessions/{id}`）时异步或同步清理对应前缀对象。
 
 ### 2.2 双层鉴权与出站 SSRF 防护（`internal/auth`）
 
 - [ ] 实现 `AdminToken`（`/admin/v1/*`）与 `AppToken` SHA-256 哈希鉴权中间件（`/v1/*`），校验业务线 `active` 状态；会话与执行接口强制提取 `X-User-Id`，配置与能力只读接口豁免 `X-User-Id`；自动补齐并回传 `X-Trace-Id`。
-- [ ] 实现自定义 `net.Dialer` 二次 IP 校验的出站 SSRF 防护器，用于 `provider_configs.base_url` 与 `mcpServers.url`，硬禁回环地址、云元数据网段及中台自身基础设施（MySQL / Nacos / ShellBerth / OSS 管理端），仅放行匹配平台域名与 CIDR 白名单的目标。
+- [ ] 实现自定义 `net.Dialer` 二次 IP 校验的出站 SSRF 防护器，用于托管网关 `providers.baseUrl` 与 `mcpServers.url`（自动放行托管网关域名；IP 字面量网关须显式配置白名单），硬禁回环地址、云元数据网段及中台自身基础设施（MySQL / Nacos / ShellBerth / OSS 管理端），仅放行匹配平台域名与 CIDR 白名单的目标。
 
 ### 2.3 配置热更新、缓存与分级容灾（`internal/registry`）
 
 - [ ] 实现 `inline`（MySQL）与 `nacos` 双配置源加载，校验 `nacos_group` 必须命中 `platform_apps.allowed_nacos_groups`。
-- [ ] 接入 Nacos `ListenConfig` 实时监听 `runtime.yaml`、`systemPromptSource` 与 MCP `schemaSource` 变更；按 `app_id` 合并平台 `models.yaml` 与业务 `provider_configs` 构建独立 `*ai.Models`（不在目录层按 `allowed_models` 裁剪）。
-- [ ] 支持平台级托管网关 `providers`（默认 `apiKey`、`baseUrl`、`api` 与默认上下文窗口回退，业务 `provider_configs` 改为可选覆盖）、`models.yaml` 规格字典匹配，以及冷启动 / `POST /admin/v1/models/sync` 拉取 `/v1/models`（失败时降级用本地 `models.yaml` 或缓存目录兜底，不阻塞启动）。
+- [ ] 接入 Nacos `ListenConfig` 实时监听 `runtime.yaml`、`systemPromptSource` 与 MCP `schemaSource` 变更；按 `app_id` 合并平台 `models.yaml` 字典与托管网关目录构建独立 `*ai.Models`（不在目录层按 `allowed_models` 裁剪）。
+- [ ] 支持平台级托管网关 `providers` 作为**唯一模型入口**（`apiKey`、`baseUrl`、`api` 与默认上下文窗口；业务模型凭据覆盖 `provider_configs` 已移除，引用未托管 provider 在 Profile 编译期直接拒绝）、`models.yaml` 纯规格字典匹配，以及冷启动 / `POST /admin/v1/models/sync` 拉取 `/v1/models`（失败时降级用 `models.yaml` 字典或缓存目录兜底，不阻塞启动）。
 - [ ] 实现 `Nacos3xSkillAdapter`：
   - 宿主机物理缓存按 `(namespace, group, skill_name, version_hash)` 全局去重落盘为只读不可变目录，配合 `singleflight` 消除并发重复下载。
   - 在流量入口按 5 分钟 TTL 触发后台异步版本检查（stale-while-revalidate），并在配置预检发现缺失 Skill 时同步按需拉取一次。

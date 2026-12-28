@@ -125,7 +125,7 @@ mcpServers:
 
 profiles:
   after-sales:
-    provider: openai
+    provider: mu-xi
     model: deepseek-chat                            # <provider>/<model> 须在业务 allowed_models 白名单内
     systemPromptSource:
       from: nacos
@@ -160,7 +160,7 @@ profiles:
 
 | 表名 | 核心职责 | 关键字段与索引约束摘要 |
 |-|-|-|
-| `platform_apps` | 业务档案、加密凭据与限额总控 | `app_id` (PK)、`token_hash` (UK)、`allowed_models`、`provider_configs` (`v1:` 加密，可选覆盖平台凭据)、`mcp_configs` (`v1:` 加密)、`allowed_nacos_groups`、`active_config_id`、`max_qps`、`max_concurrent_runs`、`max_user_concurrent_runs` (默认 `3`)、`daily_token_limit`、`status` |
+| `platform_apps` | 业务档案、加密凭据与限额总控 | `app_id` (PK)、`token_hash` (UK)、`allowed_models`、`mcp_configs` (`v1:` 加密)、`allowed_nacos_groups`、`active_config_id`、`max_qps`、`max_concurrent_runs`、`max_user_concurrent_runs` (默认 `3`)、`daily_token_limit`、`status` |
 | `platform_app_configs` | 业务配置多版本归档与回滚源 | `id` (PK)、`app_id`、`name`、`config_mode` (`inline`/`nacos`)、`config_yaml`、Nacos 三元组坐标；索引 `(app_id, created_at DESC)` |
 | `platform_app_snapshots` | 冷启动 `last_known_good` 容灾快照 | `app_id` (PK)、`config_id`、`resolved_yaml`（已内联展开提示词与 MCP Schema）、`skill_manifest`、`updated_at` |
 | `platform_sandbox_accounts` | ShellBerth 租户账号与加密密钥 | `account_id` (PK)、`app_id`、`user_id`、`api_key_enc` (`v1:` 加密)、`updated_at`；唯一键 `(app_id, user_id)`，按 `updated_at` 回收 30 天沉睡账号 |
@@ -182,9 +182,9 @@ profiles:
 
 1. **防残血原子热切换**：当 Nacos 推送配置/提示词/MCP Schema 变更、Skill 5 分钟 TTL 异步校验发现新版本，或业务调用配置激活接口（支持对当前生效配置幂等重入以强制刷新）时，中台先在锁外构建新 `Runtime` 并对所有 `optional: false` MCP 执行连通性探针。校验与探针全部通过后，在 per-app 串行锁内校验代际号、原子替换 `Runtime` 指针并持久化 `last_known_good` 快照；任一环节失败则保留旧 `Runtime` 继续服务并记录最近一次重载错误，杜绝残血实例上线。
 2. **平台统一网关托管与模型目录动态匹配**：
-   - **平台级默认凭据回退**：平台支持在 `server.yaml` 的 `providers` 中集中托管内部统一模型网关（配置协议 `api`、`baseUrl`、平台级 `apiKey` 及默认上下文参数 `defaultContextWindow` / `defaultMaxTokens`）。业务线 `provider_configs` 变为**可选覆盖**：未单独配置的 `provider` 自动回退至平台托管凭据，使业务方无需感知网关与上游密钥即可直接选用模型，同时保留业务级专属 Key 覆盖能力；业务分账与日限额继续由中台 `platform_daily_usage` 统一承担。
-   - **`models.yaml` 规格字典与 `/v1/models` 自动同步**：开启 `syncModels: true` 的平台供应商在冷启动及调用 `POST /admin/v1/models/sync` 时请求上游 `/v1/models` 发现可用模型，并按模型 ID 匹配 `models.yaml` 字典补全 `contextWindow`、`maxTokens`、`reasoning`、`input` 与 `cost`（同时支持在 `models.yaml` 中为特定别名如 `ark-code-latest` 显式覆写参数）；字典未命中时使用网关配置的默认窗口兜底。若冷启动拉取 `/v1/models` 失败，不阻塞进程启动，自动降级沿用 `models.yaml` 或上次成功缓存的模型目录。
-3. **模型目录与白名单解耦**：中台基于有效模型目录（网关同步结果 + `models.yaml` 字典/静态定义）与生效的 `base_url`（业务覆盖优先，否则取平台默认值）为每个 `app_id` 构建完整 `*ai.Models`，不在构建期按 `allowed_models` 裁剪目录，仅在配置预检与运行准入入口拦截被撤回的模型。管理员动态撤回单个模型时，不会导致同业务线下使用其他正常模型的 Agent 重建失败。
+   - **平台统一网关是唯一模型入口（禁止业务直连上游）**：平台在 `server.yaml` 的 `providers` 中集中托管内部统一模型网关（配置协议 `api`、`baseUrl`、平台级 `apiKey` 及默认上下文参数 `defaultContextWindow` / `defaultMaxTokens`）。业务线不感知网关与上游密钥，也**不再拥有任何模型凭据/端点覆盖字段**（`provider_configs` 已移除，凭据仅剩 MCP `mcp_configs`）：Profile 编译期强制要求 provider 必须在 `server.yaml providers` 中托管，引用未托管 provider 的配置直接拒绝（422 `config_validation_failed`）；分账与日限额统一由中台 `platform_daily_usage` 承担。
+   - **`models.yaml` 规格字典与 `/v1/models` 自动同步**：`models.yaml` 是纯网关规格字典（只含规格元数据，不含端点与凭据）。开启 `syncModels: true` 的平台供应商在冷启动及调用 `POST /admin/v1/models/sync` 时请求上游 `/v1/models` 发现可用模型，并按模型 ID 匹配 `models.yaml` 字典补全 `contextWindow`、`maxTokens`、`reasoning`、`input` 与 `cost`（同时支持在 `models.yaml` 中为特定别名如 `ark-code-latest` 显式覆写参数）；字典未命中时使用网关配置的默认窗口兜底。**网关 `/v1/models` 未返回的模型即使写在字典里也不生效**，杜绝"选了却调不通"。若冷启动拉取 `/v1/models` 失败，不阻塞进程启动，自动降级沿用 `models.yaml` 字典或上次成功缓存的模型目录（端点始终指向网关，调用期才可能失败）。
+3. **模型目录与白名单解耦**：中台基于有效模型目录（网关同步结果 + `models.yaml` 字典）与网关 `baseUrl` 为每个 `app_id` 构建完整 `*ai.Models`（`models.yaml` 为纯规格字典，不含任何端点/凭据信息；业务端点覆盖已随 `provider_configs` 一并移除），不在构建期按 `allowed_models` 裁剪目录，仅在配置预检与运行准入入口拦截被撤回的模型。管理员动态撤回单个模型时，不会导致同业务线下使用其他正常模型的 Agent 重建失败。
 4. **冷启动分级容灾**：服务进程冷启动时按故障根因分别处置：
    - **配置源故障（Nacos 超时或远端残留坏配置）**：自动降级读取 MySQL `platform_app_snapshots` 快照与本地 Skill 缓存拉起服务，标记 `config_source: "snapshot"` 与 `degraded: true`。
    - **下游必填 MCP 离线（`optional: false` 探针失败）**：不回退快照（重放同快照仍会连接同一故障下游），而是直接基于静态 Schema 完成 `Runtime` 装配，标记 `degraded: true` 并后台持续探活重连；运行入口仅对依赖该未就绪 MCP 的 Agent Profile 返回临时不可用（`503`），保障同业务下其他 Agent 正常服务。

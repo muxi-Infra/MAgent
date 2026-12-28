@@ -162,6 +162,16 @@ func TestRegistryServiceHotReloadAndLeaseDrainIntegration(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.ModelsFile = modelsFile
+	// 模型端点与凭据现在完全来自平台托管 providers；测试把 deepseek 托管到 httptest 模型服务。
+	cfg.Providers = map[string]config.ProviderConfig{
+		"deepseek": {
+			API:                  "openai-completions",
+			BaseURL:              llmHTTP.URL + "/v1",
+			APIKey:               "sk-platform-test",
+			DefaultContextWindow: 65536,
+			DefaultMaxTokens:     8192,
+		},
+	}
 	cfg.Nacos.Namespace = "prod"
 	cfg.Nacos.CacheDir = filepath.Join(t.TempDir(), "nacos-cache")
 
@@ -215,9 +225,6 @@ func TestRegistryServiceHotReloadAndLeaseDrainIntegration(t *testing.T) {
 	if _, err := reg.CreateApp(ctx, registry.CreateAppInput{
 		AppID: "mall",
 		Name:  "电商客服",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-deepseek-test", BaseURL: llmHTTP.URL + "/v1"},
-		},
 		MCPConfigs: map[string]storage.MCPCredential{
 			"order_api": {BearerToken: "mcp-secret-99", Headers: map[string]string{"X-Caller-App": "magent"}},
 		},

@@ -418,15 +418,14 @@ func (c *e2eControlPlane) CreateApp(ctx context.Context, in registry.CreateAppIn
 	c.mu.Unlock()
 	now := time.Now().UTC()
 	_, err := c.store.CreateApp(ctx, storage.App{
-		AppID:           in.AppID,
-		Name:            in.Name,
-		TokenHash:       auth.HashAppToken(plain),
-		ProviderConfigs: in.ProviderConfigs,
-		MCPConfigs:      in.MCPConfigs,
-		AppPolicy:       in.AppPolicy,
-		Status:          storage.AppStatusActive,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		AppID:      in.AppID,
+		Name:       in.Name,
+		TokenHash:  auth.HashAppToken(plain),
+		MCPConfigs: in.MCPConfigs,
+		AppPolicy:  in.AppPolicy,
+		Status:     storage.AppStatusActive,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	})
 	if err != nil {
 		return registry.CreateAppResult{}, err

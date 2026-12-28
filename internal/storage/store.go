@@ -74,22 +74,10 @@ const (
 	ApprovalDecisionAborted  ApprovalDecision = "aborted"
 )
 
-// ProviderCredential 保存业务线大模型供应商的明文凭据与接入端点（由 storage 在落库边界透明加密）。
-type ProviderCredential struct {
-	APIKey  string `json:"api_key,omitempty"`
-	BaseURL string `json:"base_url,omitempty"`
-}
-
 // MCPCredential 保存业务线托管的下游 MCP 服务间认证凭据（由 storage 在落库边界透明加密）。
 type MCPCredential struct {
 	BearerToken string            `json:"bearer_token,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
-}
-
-// ProviderCredentialView 为列表与响应使用的脱敏模型供应商视图，仅暴露密钥存在性。
-type ProviderCredentialView struct {
-	HasAPIKey bool   `json:"has_api_key"`
-	BaseURL   string `json:"base_url,omitempty"`
 }
 
 // MCPCredentialView 为列表与响应使用的脱敏 MCP 凭据视图，仅暴露 Bearer 存在性与非敏感 Header 键名。
@@ -118,11 +106,11 @@ type TokenUsage struct {
 
 // App 对应 platform_apps 表完整领域实体（供内部 Registry/Service 使用，已自动完成凭据加解密）。
 type App struct {
-	AppID           string
-	Name            string
-	TokenHash       string
-	ProviderConfigs map[string]ProviderCredential
-	MCPConfigs      map[string]MCPCredential
+	AppID     string
+	Name      string
+	TokenHash string
+	// 模型凭据与端点完全由平台 server.yaml 托管网关统一供给，业务侧不再存储任何模型凭据。
+	MCPConfigs map[string]MCPCredential
 	AppPolicy
 	ActiveConfigID *int64
 	Status         AppStatus
@@ -132,10 +120,9 @@ type App struct {
 
 // AppView 对应向管理接口 GET/PATCH 返回的脱敏业务档案（对齐 server-api.md 3.2/3.3）。
 type AppView struct {
-	AppID           string                            `json:"app_id"`
-	Name            string                            `json:"name"`
-	ProviderConfigs map[string]ProviderCredentialView `json:"provider_configs"`
-	MCPConfigs      map[string]MCPCredentialView      `json:"mcp_configs"`
+	AppID      string                       `json:"app_id"`
+	Name       string                       `json:"name"`
+	MCPConfigs map[string]MCPCredentialView `json:"mcp_configs"`
 	AppPolicy
 	ActiveConfigID *int64    `json:"active_config_id,omitempty"`
 	Status         AppStatus `json:"status"`
@@ -152,7 +139,6 @@ type AppFilter struct {
 // AppPatch 描述对业务档案的局部更新，nil 字段保持原值。
 type AppPatch struct {
 	AllowedModels         *[]string
-	ProviderConfigs       *map[string]ProviderCredential
 	MCPConfigs            *map[string]MCPCredential
 	AllowedNacosGroups    *[]string
 	MaxQPS                *int

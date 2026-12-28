@@ -42,7 +42,18 @@ func validTestServeConfig(t *testing.T) config.Config {
 	cfg.Server.ShutdownTimeout = 8 * time.Second
 	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent_test?parseTime=true&loc=UTC"
 	cfg.ModelsFile = filepath.Join("..", "..", "configs", "models.yaml")
-	cfg.SSRF.AllowedDomains = []string{"api.openai.com"}
+	// 平台托管网关是唯一模型入口：serve 配置必须托管 provider 并指定其目录中的默认模型。
+	cfg.Providers = map[string]config.ProviderConfig{
+		"mu-xi": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "test-platform-key",
+			DefaultContextWindow: 128000,
+			DefaultMaxTokens:     16384,
+		},
+	}
+	cfg.DefaultProvider = "mu-xi"
+	cfg.DefaultModel = "gpt-4o-mini"
 	return cfg
 }
 
@@ -661,11 +672,8 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
 			TokenHash:      auth.HashAppToken("app-token-wire"),
 			Status:         storage.AppStatusActive,
 			ActiveConfigID: &activeCfgID,
-			ProviderConfigs: map[string]storage.ProviderCredential{
-				"openai": {APIKey: "sk-wire"},
-			},
 			AppPolicy: storage.AppPolicy{
-				AllowedModels:         []string{"openai/gpt-4o-mini"},
+				AllowedModels:         []string{"mu-xi/gpt-4o-mini"},
 				MaxQPS:                100,
 				MaxConcurrentRuns:     10,
 				MaxUserConcurrentRuns: 3,
@@ -674,7 +682,7 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
 		inlineYAML := `profiles:
   assistant:
     description: 联调助手
-    provider: openai
+    provider: mu-xi
     model: gpt-4o-mini
     sandbox: true
     systemPrompt: 你是联调助手

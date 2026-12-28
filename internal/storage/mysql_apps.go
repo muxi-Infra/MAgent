@@ -16,7 +16,7 @@ const (
 	DefaultAppDailyTokenLimit       = 10_000_000
 )
 
-const appColumns = `app_id, name, token_hash, allowed_models, provider_configs, mcp_configs,
+const appColumns = `app_id, name, token_hash, allowed_models, mcp_configs,
     allowed_nacos_groups, active_config_id, max_qps, max_concurrent_runs, max_user_concurrent_runs,
     daily_token_limit, status, created_at, updated_at`
 
@@ -24,7 +24,7 @@ const appColumns = `app_id, name, token_hash, allowed_models, provider_configs, 
 const appMatch = "app_id = ?"
 
 type appData struct {
-	models, providers, mcp, groups string
+	models, mcp, groups string
 }
 
 func (s *MySQLPlatformStore) encodeApp(app App, data appData) (appData, error) {
@@ -45,15 +45,10 @@ func (s *MySQLPlatformStore) encodeApp(app App, data appData) (appData, error) {
 			return appData{}, ErrInvalidInput
 		}
 	}
-	for provider, cred := range app.ProviderConfigs {
-		if !validSafeIDs(64, provider) {
+	// MCP 服务别名作为凭据归属键落库，须与租户标识同等约束（原 provider_configs key 校验的等价迁移）。
+	for alias := range app.MCPConfigs {
+		if !validSafeIDs(64, alias) {
 			return appData{}, ErrInvalidInput
-		}
-		if cred.BaseURL != "" {
-			u := parseBaseURL(cred.BaseURL)
-			if u == nil || u.User != nil || strings.ContainsAny(cred.BaseURL, "?#") {
-				return appData{}, ErrInvalidInput
-			}
 		}
 	}
 	models, err := json.Marshal(cloneStrings(app.AllowedModels))
@@ -66,12 +61,6 @@ func (s *MySQLPlatformStore) encodeApp(app App, data appData) (appData, error) {
 	}
 	data.models, data.groups = string(models), string(groups)
 	// PATCH 未涉及且版本仍为当前活跃密钥的凭据保留原密文；若密钥已轮换则自动按新版本重加密。
-	if data.providers == "" {
-		data.providers, err = s.cipher.EncryptJSONWithAAD(aadProviderConfigs(app.AppID), app.ProviderConfigs)
-		if err != nil {
-			return appData{}, err
-		}
-	}
 	if data.mcp == "" {
 		data.mcp, err = s.cipher.EncryptJSONWithAAD(aadMCPConfigs(app.AppID), app.MCPConfigs)
 		if err != nil {
@@ -104,8 +93,8 @@ func (s *MySQLPlatformStore) CreateApp(ctx context.Context, app App) (AppView, e
 		return AppView{}, err
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO platform_apps (`+appColumns+`)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		app.AppID, app.Name, app.TokenHash, data.models, data.providers, data.mcp,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		app.AppID, app.Name, app.TokenHash, data.models, data.mcp,
 		data.groups, app.ActiveConfigID, app.MaxQPS, app.MaxConcurrentRuns,
 		app.MaxUserConcurrentRuns, app.DailyTokenLimit, app.Status, app.CreatedAt, app.UpdatedAt)
 	if err != nil {
@@ -116,7 +105,7 @@ func (s *MySQLPlatformStore) CreateApp(ctx context.Context, app App) (AppView, e
 
 func (s *MySQLPlatformStore) scanApp(row scanner, data *appData) (App, error) {
 	var a App
-	err := row.Scan(&a.AppID, &a.Name, &a.TokenHash, &data.models, &data.providers, &data.mcp,
+	err := row.Scan(&a.AppID, &a.Name, &a.TokenHash, &data.models, &data.mcp,
 		&data.groups, &a.ActiveConfigID, &a.MaxQPS, &a.MaxConcurrentRuns, &a.MaxUserConcurrentRuns,
 		&a.DailyTokenLimit, &a.Status, &a.CreatedAt, &a.UpdatedAt)
 	if err != nil {
@@ -126,9 +115,6 @@ func (s *MySQLPlatformStore) scanApp(row scanner, data *appData) (App, error) {
 		return App{}, err
 	}
 	if err := json.Unmarshal([]byte(data.groups), &a.AllowedNacosGroups); err != nil {
-		return App{}, err
-	}
-	if err := s.cipher.DecryptJSONWithAAD(aadProviderConfigs(a.AppID), data.providers, &a.ProviderConfigs); err != nil {
 		return App{}, err
 	}
 	if err := s.cipher.DecryptJSONWithAAD(aadMCPConfigs(a.AppID), data.mcp, &a.MCPConfigs); err != nil {
@@ -212,12 +198,6 @@ func (s *MySQLPlatformStore) PatchApp(ctx context.Context, appID string, patch A
 		applyField(&app.DailyTokenLimit, patch.DailyTokenLimit)
 		applyField(&app.Status, patch.Status)
 		activePrefix := s.cipher.active + ":"
-		if patch.ProviderConfigs != nil || !strings.HasPrefix(data.providers, activePrefix) {
-			if patch.ProviderConfigs != nil {
-				app.ProviderConfigs = *patch.ProviderConfigs
-			}
-			data.providers = ""
-		}
 		if patch.MCPConfigs != nil || !strings.HasPrefix(data.mcp, activePrefix) {
 			if patch.MCPConfigs != nil {
 				app.MCPConfigs = *patch.MCPConfigs
@@ -229,10 +209,10 @@ func (s *MySQLPlatformStore) PatchApp(ctx context.Context, appID string, patch A
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE platform_apps SET allowed_models = ?, provider_configs = ?,
+		_, err = tx.ExecContext(ctx, `UPDATE platform_apps SET allowed_models = ?,
             mcp_configs = ?, allowed_nacos_groups = ?, max_qps = ?, max_concurrent_runs = ?,
             max_user_concurrent_runs = ?, daily_token_limit = ?, status = ?, updated_at = ? WHERE `+appMatch,
-			data.models, data.providers, data.mcp, data.groups, app.MaxQPS, app.MaxConcurrentRuns,
+			data.models, data.mcp, data.groups, app.MaxQPS, app.MaxConcurrentRuns,
 			app.MaxUserConcurrentRuns, app.DailyTokenLimit, app.Status, app.UpdatedAt, appID)
 		if err == nil {
 			view = BuildAppView(app)

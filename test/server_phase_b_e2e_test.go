@@ -108,6 +108,18 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 	// 3. 装配真实 Phase B 基础设施客户端（OSS OffloadRepo / Nacos3xSkillClient / LocalWorkspaceProvider）。
 	cfg := config.Default()
 	cfg.ModelsFile = modelsFile
+	// 平台托管网关是唯一模型入口：deepseek 托管到 httptest LLM 桩，凭据与端点不再来自业务。
+	cfg.Providers = map[string]config.ProviderConfig{
+		"deepseek": {
+			API:                  "openai-completions",
+			BaseURL:              llmHTTP.URL + "/v1",
+			APIKey:               "sk-phase-b-platform",
+			DefaultContextWindow: 65536,
+			DefaultMaxTokens:     8192,
+		},
+	}
+	cfg.DefaultProvider = "deepseek"
+	cfg.DefaultModel = "deepseek-chat"
 	cfg.Server.AdminToken = phaseBAdminSecret
 	cfg.Limits.ApprovalTimeout = 10 * time.Second
 	cfg.Limits.SSEHeartbeatInterval = 50 * time.Millisecond
@@ -248,13 +260,12 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 	createAppBody := fmt.Sprintf(`{
 		"app_id": %q,
 		"name": "Phase B App",
-		"provider_configs": {"deepseek": {"api_key": "sk-phase-b-secret", "base_url": %q}},
 		"allowed_models": ["deepseek/deepseek-chat", "deepseek/deepseek-reasoner"],
 		"allowed_nacos_groups": [%q],
 		"max_qps": 100,
 		"max_concurrent_runs": 20,
 		"max_user_concurrent_runs": 5
-	}`, phaseBAppID, llmHTTP.URL+"/v1", phaseBNacosGroup)
+	}`, phaseBAppID, phaseBNacosGroup)
 
 	resp := stack1.doReq(t, http.MethodPost, "/admin/v1/apps", createAppBody, adminHdrs)
 	if resp.StatusCode != http.StatusCreated {
@@ -280,8 +291,8 @@ func TestServerPhaseBFullStackE2E(t *testing.T) {
 	if listedApps.Total != 1 || len(listedApps.Items) != 1 || listedApps.Items[0].AppID != phaseBAppID {
 		t.Fatalf("unexpected GET /admin/v1/apps: %+v", listedApps)
 	}
-	if !listedApps.Items[0].ProviderConfigs["deepseek"].HasAPIKey {
-		t.Fatalf("expected has_api_key=true in AppView: %+v", listedApps.Items[0].ProviderConfigs)
+	if len(listedApps.Items) > 0 && listedApps.Items[0].MCPConfigs == nil {
+		t.Fatalf("expected non-nil mcp_configs in AppView: %+v", listedApps.Items[0])
 	}
 
 	// POST /admin/v1/apps/{app_id}/rotate-token：旧令牌立即 401，新令牌生效。

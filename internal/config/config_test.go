@@ -115,7 +115,7 @@ func TestServerDefaultsAndExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.MasterKey != "example-secret" || cfg.DefaultProvider != "openai" || cfg.DefaultModel != "gpt-4o-mini" ||
+	if cfg.Server.MasterKey != "example-secret" || cfg.DefaultProvider != "mu-xi" || cfg.DefaultModel != "" ||
 		cfg.Limits.MaxTurns != 24 || cfg.Limits.MaxToolCalls != 48 {
 		t.Fatal("missing example settings")
 	}
@@ -136,21 +136,21 @@ func TestServerDefaultsAndExample(t *testing.T) {
 			t.Fatal("unexpected platform defaults")
 		}
 	}
+	// models.yaml 是纯网关规格字典：条目不含端点信息，规格按 (provider, id) 与纯 id 两种方式可查。
 	catalog, err := LoadModelCatalog("../../configs/models.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ provider, id, url, other string }{
-		{cfg.DefaultProvider, cfg.DefaultModel, "https://api.openai.com/v1", "deepseek"},
-		{"deepseek", "deepseek-chat", "https://api.deepseek.com/v1", "openai"},
-		{"deepseek", "deepseek-reasoner", "https://api.deepseek.com/v1", "openai"},
-	} {
-		model, ok := catalog.Find(tc.provider, tc.id)
-		if !ok || model.API != "openai-completions" || model.BaseURL != tc.url {
-			t.Errorf("incorrect model endpoint for %s/%s", tc.provider, tc.id)
+	for _, id := range []string{"deepseek-chat", "deepseek-reasoner", "gpt-4o-mini"} {
+		model, ok := catalog.Find("mu-xi", id)
+		if !ok || model.API != "openai-completions" || model.BaseURL != "" {
+			t.Errorf("dictionary entry %s must be gateway-only (no baseUrl): %+v, %v", id, model, ok)
 		}
-		if _, ok := catalog.Find(tc.other, tc.id); ok {
-			t.Errorf("cross-provider lookup for %s/%s", tc.other, tc.id)
+		if _, ok := catalog.Find("other-gw", id); ok {
+			t.Errorf("unexpected cross-provider entry for %s", id)
+		}
+		if byID, ok := catalog.FindByID(id); !ok || byID.ContextWindow <= 0 {
+			t.Errorf("FindByID dictionary lookup failed for %s: %+v, %v", id, byID, ok)
 		}
 	}
 }
@@ -488,8 +488,44 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 	cfg.Server.AdminToken = "adm-token"
 	cfg.Server.MasterKey = validKey
 	cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+	if err := cfg.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "defaultProvider") {
+		t.Fatalf("serve config without gateway default model should fail fast, got: %v", err)
+	}
+
+	// 平台托管网关是唯一模型入口：serve 模式必须指定托管 provider 下的默认模型。
+	cfg.DefaultProvider = "gw-test"
+	cfg.DefaultModel = "gw-model"
+	cfg.Providers = map[string]ProviderConfig{
+		"gw-test": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "k",
+			DefaultContextWindow: 128000,
+			DefaultMaxTokens:     16384,
+		},
+	}
 	if err := cfg.ValidateForServe(); err != nil {
 		t.Fatalf("valid serve config failed: %v", err)
+	}
+
+	unmanaged := cfg
+	unmanaged.DefaultProvider = "not-configured"
+	if err := unmanaged.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "not managed") {
+		t.Fatalf("unmanaged defaultProvider should fail ValidateForServe, got: %v", err)
+	}
+
+	noKey := cfg
+	noKey.Providers = map[string]ProviderConfig{
+		"gw-test": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "",
+			DefaultContextWindow: 128000,
+			DefaultMaxTokens:     16384,
+		},
+	}
+	if err := noKey.ValidateForServe(); err == nil || !strings.Contains(err.Error(), "apiKey is required") {
+		t.Fatalf("defaultProvider without apiKey should fail ValidateForServe, got: %v", err)
 	}
 
 	badKey := cfg

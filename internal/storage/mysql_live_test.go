@@ -56,7 +56,7 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 	checkError(t, s.RotateAppToken(ctx, id, id+"-new", testTime), nil)
 	got, err := s.GetAppByTokenHash(ctx, id+"-new")
 	checkError(t, err, nil)
-	if got.AppID != id || got.ProviderConfigs["p"].APIKey != "private-api" || got.MaxQPS != 12 {
+	if got.AppID != id || got.MCPConfigs["m"].BearerToken != "private-token" || got.MaxQPS != 12 {
 		t.Fatal("app round trip failed")
 	}
 	got, err = s.GetApp(ctx, id)
@@ -67,7 +67,7 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 	activeApps, err := s.ListActiveApps(ctx)
 	checkError(t, err, nil)
 	if !slices.ContainsFunc(activeApps, func(a App) bool {
-		return a.AppID == id && a.ProviderConfigs["p"].APIKey == "private-api"
+		return a.AppID == id && a.MCPConfigs["m"].BearerToken == "private-token"
 	}) {
 		t.Fatal("app missing from ListActiveApps")
 	}
@@ -75,7 +75,7 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 		apps, total, err := s.ListApps(ctx, AppFilter{Page: page, PageSize: 100})
 		checkError(t, err, nil)
 		if slices.ContainsFunc(apps, func(v AppView) bool {
-			return v.AppID == id && v.MaxQPS == 12 && v.ProviderConfigs["p"].HasAPIKey
+			return v.AppID == id && v.MaxQPS == 12 && v.MCPConfigs["m"].HasBearerToken
 		}) {
 			break
 		}

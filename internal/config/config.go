@@ -154,11 +154,63 @@ type LimitsConfig struct {
 	UserSandboxConcurrentRuns int           `yaml:"userSandboxConcurrentRuns"`
 }
 
+// TelemetryConfig 描述 OpenTelemetry 分布式追踪配置（兼容 CozeLoop / 通用 OTLP/HTTP 后端）。
+type TelemetryConfig struct {
+	Enabled            bool              `yaml:"enabled"`
+	ServiceName        string            `yaml:"serviceName"`
+	OTLPTracesEndpoint string            `yaml:"otlpTracesEndpoint"`
+	OTLPHeaders        map[string]string `yaml:"otlpHeaders" json:"-"`
+	SampleRatio        *float64          `yaml:"sampleRatio"`
+	ContentCapture     string            `yaml:"contentCapture"`
+	MaxAttributeBytes  int               `yaml:"maxAttributeBytes"`
+	ExportTimeout      time.Duration     `yaml:"exportTimeout"`
+	MaxQueueSize       int               `yaml:"maxQueueSize"`
+}
+
+func (t TelemetryConfig) EffectiveServiceName() string {
+	if s := strings.TrimSpace(t.ServiceName); s != "" {
+		return s
+	}
+	return defaultTelemetryServiceName
+}
+
+func (t TelemetryConfig) EffectiveSampleRatio() float64 {
+	if t.SampleRatio == nil {
+		return 1.0
+	}
+	return *t.SampleRatio
+}
+
+func (t TelemetryConfig) EffectiveContentCapture() string {
+	if s := strings.TrimSpace(t.ContentCapture); s != "" {
+		return s
+	}
+	return defaultTelemetryContentMode
+}
+
+func (t TelemetryConfig) EffectiveMaxAttributeBytes() int {
+	if t.MaxAttributeBytes > 0 {
+		return t.MaxAttributeBytes
+	}
+	return defaultTelemetryMaxAttrBytes
+}
+
+func (t TelemetryConfig) EffectiveExportTimeout() time.Duration {
+	if t.ExportTimeout > 0 {
+		return t.ExportTimeout
+	}
+	return defaultTelemetryExportTimeout
+}
+
+func (t TelemetryConfig) EffectiveMaxQueueSize() int {
+	if t.MaxQueueSize > 0 {
+		return t.MaxQueueSize
+	}
 	return defaultTelemetryMaxQueueSize
 }
 
-// ProviderConfig 描述平台托管的大模型统一网关配置。
-// 平台级凭据作为业务 provider_configs 的默认回退，syncModels 开启时从网关 /v1/models 动态发现模型。
+// ProviderConfig 描述平台托管的大模型统一网关配置（唯一模型入口）。
+// syncModels 开启时从网关 /v1/models 动态发现模型，apiKey 在 serve 模式下为必填凭据。
 type ProviderConfig struct {
 	API                  string `yaml:"api"`
 	BaseURL              string `yaml:"baseUrl"`
@@ -564,6 +616,18 @@ func (c *Config) ValidateForServe() error {
 	}
 	if strings.TrimSpace(c.Nacos.ServerAddr) != "" && strings.TrimSpace(c.Nacos.CacheDir) == "" {
 		return fmt.Errorf("config: nacos.cacheDir is required when nacos.serverAddr is set")
+	}
+	// 平台托管网关是唯一模型入口：serve 模式下全平台默认模型必须指向托管 provider 且具备非空 apiKey，缺失即启动 fail-fast。
+	defaultProvider := strings.TrimSpace(c.DefaultProvider)
+	if defaultProvider == "" || strings.TrimSpace(c.DefaultModel) == "" {
+		return fmt.Errorf("config: defaultProvider and defaultModel are required (model access is gateway-only)")
+	}
+	pc, ok := c.Providers[defaultProvider]
+	if !ok {
+		return fmt.Errorf("config: defaultProvider %q is not managed by platform providers", defaultProvider)
+	}
+	if strings.TrimSpace(pc.APIKey) == "" {
+		return fmt.Errorf("config: providers.%s.apiKey is required for defaultProvider", defaultProvider)
 	}
 	return nil
 }

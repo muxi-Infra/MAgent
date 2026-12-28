@@ -34,7 +34,7 @@ func (r *AppRegistry) CreateApp(ctx context.Context, in CreateAppInput) (CreateA
 	if policy.MaxUserConcurrentRuns == 0 {
 		policy.MaxUserConcurrentRuns = storage.DefaultAppMaxUserConcurrentRuns
 	}
-	if err := r.validateAppSpec(in.ProviderConfigs, in.MCPConfigs, policy); err != nil {
+	if err := r.validateAppSpec(in.MCPConfigs, policy); err != nil {
 		return CreateAppResult{}, err
 	}
 
@@ -44,15 +44,14 @@ func (r *AppRegistry) CreateApp(ctx context.Context, in CreateAppInput) (CreateA
 	}
 	now := r.now().UTC()
 	app := storage.App{
-		AppID:           appID,
-		Name:            name,
-		TokenHash:       auth.HashAppToken(rawToken),
-		ProviderConfigs: cloneProviderCreds(in.ProviderConfigs),
-		MCPConfigs:      cloneMCPCreds(in.MCPConfigs),
-		AppPolicy:       cloneAppPolicy(policy),
-		Status:          storage.AppStatusActive,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		AppID:      appID,
+		Name:       name,
+		TokenHash:  auth.HashAppToken(rawToken),
+		MCPConfigs: cloneMCPCreds(in.MCPConfigs),
+		AppPolicy:  cloneAppPolicy(policy),
+		Status:     storage.AppStatusActive,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 	if _, err := r.deps.Store.CreateApp(ctx, app); err != nil {
 		return CreateAppResult{}, mapStorageError(err)
@@ -97,11 +96,6 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 	if err != nil {
 		return storage.AppView{}, err
 	}
-	if in.ProviderConfigs != nil {
-		if err := r.validateProviderCredentials(*in.ProviderConfigs); err != nil {
-			return storage.AppView{}, err
-		}
-	}
 	if in.MCPConfigs != nil {
 		if err := validateMCPCredentials(*in.MCPConfigs); err != nil {
 			return storage.AppView{}, err
@@ -126,7 +120,6 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 
 	patch := storage.AppPatch{
 		AllowedModels:         in.AllowedModels,
-		ProviderConfigs:       in.ProviderConfigs,
 		MCPConfigs:            in.MCPConfigs,
 		AllowedNacosGroups:    in.AllowedNacosGroups,
 		MaxQPS:                in.MaxQPS,
@@ -150,7 +143,7 @@ func (r *AppRegistry) PatchApp(ctx context.Context, appID string, in PatchAppInp
 
 	// 2. 处于或恢复 active 且有生效配置，变更涉及凭据/分组/恢复激活 -> 预检先建、探针通过后再落库原子切换。
 	needsRebuild := nextApp.ActiveConfigID != nil &&
-		(in.ProviderConfigs != nil || in.MCPConfigs != nil || in.AllowedNacosGroups != nil ||
+		(in.MCPConfigs != nil || in.AllowedNacosGroups != nil ||
 			(in.Status != nil && curApp.Status != storage.AppStatusActive))
 	if !needsRebuild {
 		view, err := r.deps.Store.PatchApp(ctx, appID, patch)
@@ -210,13 +203,9 @@ func (r *AppRegistry) RotateAppToken(ctx context.Context, appID string) (RotateT
 }
 
 func (r *AppRegistry) validateAppSpec(
-	providers map[string]storage.ProviderCredential,
 	mcps map[string]storage.MCPCredential,
 	policy storage.AppPolicy,
 ) error {
-	if err := r.validateProviderCredentials(providers); err != nil {
-		return err
-	}
 	if err := validateMCPCredentials(mcps); err != nil {
 		return err
 	}
@@ -229,23 +218,6 @@ func (r *AppRegistry) validateEndpointURL(raw string) error {
 	}
 	if err := r.deps.EndpointValidator.ValidateURL(raw); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidEndpointURL, err)
-	}
-	return nil
-}
-
-func (r *AppRegistry) validateProviderCredentials(creds map[string]storage.ProviderCredential) error {
-	for provider, cred := range creds {
-		if strings.TrimSpace(provider) == "" {
-			return fmt.Errorf("%w: empty provider name", ErrInvalidArgument)
-		}
-		if cred.BaseURL != "" {
-			if strings.ContainsAny(cred.BaseURL, "?#") {
-				return fmt.Errorf("%w: provider %q base_url must not contain query or fragment", ErrInvalidEndpointURL, provider)
-			}
-			if err := r.validateEndpointURL(cred.BaseURL); err != nil {
-				return fmt.Errorf("%w: provider %q base_url rejected", err, provider)
-			}
-		}
 	}
 	return nil
 }
@@ -298,14 +270,10 @@ func validateOptionalAppStatus(status *storage.AppStatus) error {
 func applyAppPatch(cur storage.App, in PatchAppInput) storage.App {
 	next := cur
 	next.AppPolicy = cloneAppPolicy(cur.AppPolicy)
-	next.ProviderConfigs = cloneProviderCreds(cur.ProviderConfigs)
 	next.MCPConfigs = cloneMCPCreds(cur.MCPConfigs)
 
 	cloneSliceIfNotNil(&next.AllowedModels, in.AllowedModels)
 	cloneSliceIfNotNil(&next.AllowedNacosGroups, in.AllowedNacosGroups)
-	if in.ProviderConfigs != nil {
-		next.ProviderConfigs = cloneProviderCreds(*in.ProviderConfigs)
-	}
 	if in.MCPConfigs != nil {
 		next.MCPConfigs = cloneMCPCreds(*in.MCPConfigs)
 	}
@@ -356,13 +324,6 @@ func cloneSliceIfNotNil[T any](dst, src *[]T) {
 	if src != nil {
 		*dst = slices.Clone(*src)
 	}
-}
-
-func cloneProviderCreds(in map[string]storage.ProviderCredential) map[string]storage.ProviderCredential {
-	if in == nil {
-		return map[string]storage.ProviderCredential{}
-	}
-	return maps.Clone(in)
 }
 
 func cloneMCPCreds(in map[string]storage.MCPCredential) map[string]storage.MCPCredential {

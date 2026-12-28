@@ -5,7 +5,6 @@ CREATE TABLE IF NOT EXISTS platform_apps (
     name VARCHAR(128) NOT NULL,
     token_hash VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
     allowed_models JSON NOT NULL,
-    provider_configs LONGTEXT NOT NULL,
     mcp_configs LONGTEXT NOT NULL,
     allowed_nacos_groups JSON NOT NULL,
     active_config_id BIGINT NULL,

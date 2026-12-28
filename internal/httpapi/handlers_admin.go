@@ -133,9 +133,6 @@ func normalizeAppViews(items []storage.AppView) []storage.AppView {
 func normalizeAppView(v storage.AppView) storage.AppView {
 	v.AllowedModels = nonNilSlice(v.AllowedModels)
 	v.AllowedNacosGroups = nonNilSlice(v.AllowedNacosGroups)
-	if v.ProviderConfigs == nil {
-		v.ProviderConfigs = map[string]storage.ProviderCredentialView{}
-	}
 	if v.MCPConfigs == nil {
 		v.MCPConfigs = map[string]storage.MCPCredentialView{}
 	}

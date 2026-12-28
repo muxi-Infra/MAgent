@@ -139,36 +139,8 @@ func TestEnsureSchemaChecksEveryTenantColumn(t *testing.T) {
 
 func exampleApp(id string) App {
 	return App{AppID: id, Name: "name-" + id, TokenHash: "hash-" + id, CreatedAt: testTime,
-		ProviderConfigs: map[string]ProviderCredential{"p": {APIKey: "private-api", BaseURL: "https://example.com"}},
-		MCPConfigs:      map[string]MCPCredential{"m": {BearerToken: "private-token", Headers: map[string]string{"X-B": "private-header", "X-A": "a"}}},
-		AppPolicy:       AppPolicy{AllowedModels: []string{"p/m"}, MaxQPS: DefaultAppMaxQPS, DailyTokenLimit: DefaultAppDailyTokenLimit},
-	}
-}
-
-func TestMySQLProviderBaseURL(t *testing.T) {
-	s, _ := testStore(t)
-	ctx := t.Context()
-	_, err := s.CreateApp(ctx, exampleApp("a"))
-	checkError(t, err, nil)
-	for _, raw := range []string{
-		"https://user:pass@example.com/v1", "https://example.com/v1?api_key=secret", "ftp://example.com",
-		"https://example.com/#secret", "https://example.com/?", "https://example.com/#", "https:///secret",
-		"https://:443/v1", "https://example.com/\nsecret", " https://example.com", "https://example.com/ ",
-		"https://example.com/%zzsecret", "https://example.com/\u0080",
-	} {
-		app := exampleApp("b")
-		app.ProviderConfigs["p"] = ProviderCredential{BaseURL: raw}
-		_, err := s.CreateApp(ctx, app)
-		checkError(t, err, ErrInvalidInput)
-		noSecrets(t, err.Error(), raw, "secret", "pass")
-		_, err = s.PatchApp(ctx, "a", AppPatch{ProviderConfigs: &app.ProviderConfigs})
-		checkError(t, err, ErrInvalidInput)
-		noSecrets(t, err.Error(), raw, "secret", "pass")
-	}
-	got, err := s.GetApp(ctx, "a")
-	checkError(t, err, nil)
-	if got.ProviderConfigs["p"] != exampleApp("a").ProviderConfigs["p"] {
-		t.Fatal("invalid endpoint persisted")
+		MCPConfigs: map[string]MCPCredential{"m": {BearerToken: "private-token", Headers: map[string]string{"X-B": "private-header", "X-A": "a"}}},
+		AppPolicy:  AppPolicy{AllowedModels: []string{"p/m"}, MaxQPS: DefaultAppMaxQPS, DailyTokenLimit: DefaultAppDailyTokenLimit},
 	}
 }
 
@@ -198,16 +170,14 @@ func TestMySQLApps(t *testing.T) {
 		t.Fatal("incorrect defaults")
 	}
 	row := record(t, d, "platform_apps", "a")
-	for _, col := range []string{"provider_configs", "mcp_configs"} {
-		encrypted := row[col].(string)
-		if !strings.HasPrefix(encrypted, "v1:") {
-			t.Fatal("missing ciphertext prefix")
-		}
-		noSecrets(t, encrypted, "private-api", "private-token", "private-header")
+	encrypted := row["mcp_configs"].(string)
+	if !strings.HasPrefix(encrypted, "v1:") {
+		t.Fatal("missing ciphertext prefix")
 	}
+	noSecrets(t, encrypted, "private-token", "private-header")
 	got, err := s.GetApp(ctx, "a")
 	checkError(t, err, nil)
-	if !reflect.DeepEqual(got.ProviderConfigs, app.ProviderConfigs) || !reflect.DeepEqual(got.MCPConfigs, app.MCPConfigs) ||
+	if !reflect.DeepEqual(got.MCPConfigs, app.MCPConfigs) ||
 		!reflect.DeepEqual(view, BuildAppView(got)) {
 		t.Fatal("app failed round trip")
 	}
@@ -226,17 +196,17 @@ func TestMySQLApps(t *testing.T) {
 	checkError(t, err, nil)
 	disabled := AppStatusDisabled
 	qps := 23
-	providers := map[string]ProviderCredential{"new": {APIKey: "next-secret"}}
+	mcps := map[string]MCPCredential{"new": {BearerToken: "next-secret"}}
 	updated := testTime.Add(time.Minute)
-	view, err = s.PatchApp(ctx, "a", AppPatch{ProviderConfigs: &providers, Status: &disabled, MaxQPS: &qps, UpdatedAt: updated})
+	view, err = s.PatchApp(ctx, "a", AppPatch{MCPConfigs: &mcps, Status: &disabled, MaxQPS: &qps, UpdatedAt: updated})
 	checkError(t, err, nil)
 	after := record(t, d, "platform_apps", "a")
-	if after["mcp_configs"] != row["mcp_configs"] || after["provider_configs"] == row["provider_configs"] ||
+	if after["mcp_configs"] == row["mcp_configs"] ||
 		view.MaxQPS != qps || view.Status != disabled || !view.UpdatedAt.Equal(updated) ||
-		!view.ProviderConfigs["new"].HasAPIKey || !view.MCPConfigs["m"].HasBearerToken {
+		!view.MCPConfigs["new"].HasBearerToken {
 		t.Fatal("partial update failed")
 	}
-	noSecrets(t, after["provider_configs"].(string), "next-secret")
+	noSecrets(t, after["mcp_configs"].(string), "next-secret")
 	list, total, err := s.ListApps(ctx, AppFilter{Status: &disabled, Page: -1})
 	checkError(t, err, nil)
 	if total != 1 || len(list) != 1 || !reflect.DeepEqual(view, list[0]) {
@@ -478,8 +448,8 @@ func TestMySQLIdentifierBounds(t *testing.T) {
 		checkError(t, err, ErrInvalidInput)
 		_, err = s.PatchApp(ctx, bad, AppPatch{})
 		checkError(t, err, ErrInvalidInput)
-		providers := map[string]ProviderCredential{bad: {}}
-		_, err = s.PatchApp(ctx, max64, AppPatch{ProviderConfigs: &providers})
+		mcps := map[string]MCPCredential{bad: {}}
+		_, err = s.PatchApp(ctx, max64, AppPatch{MCPConfigs: &mcps})
 		checkError(t, err, ErrInvalidInput)
 		checkError(t, s.SetActiveConfig(ctx, bad, 1), ErrInvalidInput)
 		checkError(t, s.UpsertSnapshot(ctx, AppSnapshot{AppID: bad, ConfigID: 1}), ErrInvalidInput)
@@ -1219,7 +1189,7 @@ func TestMySQLListActiveAppsAndDeadlockRetryAndTenantAAD(t *testing.T) {
 
 	activeList, err := s.ListActiveApps(ctx)
 	checkError(t, err, nil)
-	if len(activeList) != 1 || activeList[0].AppID != "app-active" || activeList[0].ProviderConfigs["p"].APIKey != "private-api" {
+	if len(activeList) != 1 || activeList[0].AppID != "app-active" || activeList[0].MCPConfigs["m"].BearerToken != "private-token" {
 		t.Fatalf("unexpected ListActiveApps: %+v", activeList)
 	}
 
@@ -1239,15 +1209,15 @@ func TestMySQLListActiveAppsAndDeadlockRetryAndTenantAAD(t *testing.T) {
 
 	// 4. 数据库层跨租户复制密文必须被租户 AAD 拦截。
 	db.mu.Lock()
-	var activeProvEnc any
+	var activeMcpEnc any
 	for _, row := range db.tables["platform_apps"].rows {
 		if row["app_id"] == "app-active" {
-			activeProvEnc = row["provider_configs"]
+			activeMcpEnc = row["mcp_configs"]
 		}
 	}
 	for _, row := range db.tables["platform_apps"].rows {
 		if row["app_id"] == "app-disabled" {
-			row["provider_configs"] = activeProvEnc
+			row["mcp_configs"] = activeMcpEnc
 		}
 	}
 	db.mu.Unlock()

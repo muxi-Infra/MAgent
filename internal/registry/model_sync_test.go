@@ -178,11 +178,7 @@ func TestPlatformCredentialFallbackAndModelSync(t *testing.T) {
 	if _, ok := catalog.Find("mu-xi", "only-static"); ok {
 		t.Fatal("static dictionary model not returned by gateway should be removed after successful sync")
 	}
-	app, err := rig.store.GetApp(ctx, "no-creds-app")
-	if err != nil {
-		t.Fatalf("GetApp: %v", err)
-	}
-	models, err := rig.reg.buildAppModels(catalog, app)
+	models, err := rig.reg.buildAppModels(catalog)
 	if err != nil {
 		t.Fatalf("buildAppModels: %v", err)
 	}
@@ -226,12 +222,10 @@ func TestPlatformBaseURLAppOverride(t *testing.T) {
 	if err := rig.reg.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	// 业务侧不再存在 base_url 覆盖来源：模型端点始终来自平台托管网关配置。
 	if _, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "override-app",
 		Name:  "覆盖地址",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"mu-xi": {BaseURL: "https://override.example.com/v1"},
-		},
 	}); err != nil {
 		t.Fatalf("CreateApp: %v", err)
 	}
@@ -239,14 +233,53 @@ func TestPlatformBaseURLAppOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("effectiveCatalog: %v", err)
 	}
-	app, _ := rig.store.GetApp(ctx, "override-app")
-	models, err := rig.reg.buildAppModels(catalog, app)
+	models, err := rig.reg.buildAppModels(catalog)
 	if err != nil {
 		t.Fatalf("buildAppModels: %v", err)
 	}
 	m, ok := models.ChatModel("mu-xi", "ark-code-latest")
-	if !ok || m.BaseURL != "https://override.example.com/v1" {
-		t.Fatalf("business base_url override not applied: %+v, %v", m, ok)
+	if !ok || m.BaseURL != platformProvider(srv.URL+"/v1", true).BaseURL {
+		t.Fatalf("model endpoint should come from platform provider config: %+v, %v", m, ok)
+	}
+}
+
+// TestUnmanagedProviderRejectedAtCompileTime 锁定"平台托管网关是唯一模型入口"不变量：
+// 业务配置引用未托管 provider 时编译期直接拒绝，且错误消息明确指向平台 providers 缺配。
+func TestUnmanagedProviderRejectedAtCompileTime(t *testing.T) {
+	ctx := context.Background()
+	rig := newTestRig(t)
+	if err := rig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := rig.reg.CreateApp(ctx, CreateAppInput{AppID: "direct-app", Name: "直连业务"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+
+	_, err := rig.reg.CreateConfig(ctx, "direct-app", CreateConfigInput{
+		Name:       "v1",
+		ConfigMode: storage.ConfigModeInline,
+		ConfigYAML: "profiles:\n  helper:\n    provider: shadow-gw\n    model: any-model\n",
+		Activate:   false,
+	})
+	if !errors.Is(err, ErrConfigValidation) || !strings.Contains(err.Error(), "not managed by platform providers") {
+		t.Fatalf("unmanaged provider CreateConfig = %v, want ErrConfigValidation with managed-provider message", err)
+	}
+
+	// 干跑预检同样要报出该错误（Valid=false 且 errors 含托管校验说明）。
+	valRes, valErr := rig.reg.ValidateConfig(ctx, "direct-app", ValidateConfigInput{
+		ConfigYAML: "profiles:\n  helper:\n    provider: shadow-gw\n    model: any-model\n",
+	})
+	if valErr != nil || valRes.Valid {
+		t.Fatalf("ValidateConfig = (%+v, %v), want valid=false", valRes, valErr)
+	}
+	found := false
+	for _, e := range valRes.Errors {
+		if strings.Contains(e, "not managed by platform providers") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("dry-run errors should mention unmanaged provider, got %v", valRes.Errors)
 	}
 }
 

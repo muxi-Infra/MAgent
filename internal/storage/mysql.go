@@ -184,10 +184,6 @@ func isDeadlock(err error) bool {
 	return errors.As(err, &me) && me.Number == 1213
 }
 
-func aadProviderConfigs(appID string) []byte {
-	return []byte("platform_apps:" + appID + ":provider_configs")
-}
-
 func aadMCPConfigs(appID string) []byte {
 	return []byte("platform_apps:" + appID + ":mcp_configs")
 }

@@ -25,7 +25,7 @@ func TestPlatformSchemaSQLContainsAllNineTables(t *testing.T) {
 		}
 	}
 	// 确认关键新增列已同步。
-	for _, col := range []string{"provider_configs", "mcp_configs", "max_concurrent_runs", "usage_type", "cache_read_tokens"} {
+	for _, col := range []string{"mcp_configs", "max_concurrent_runs", "usage_type", "cache_read_tokens"} {
 		if !strings.Contains(PlatformSchemaSQL, col) {
 			t.Fatalf("PlatformSchemaSQL 缺少列 %s", col)
 		}

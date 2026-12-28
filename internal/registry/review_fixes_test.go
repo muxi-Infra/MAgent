@@ -28,9 +28,6 @@ func TestReviewFix_DisabledAppNotResurrectedAndDirectConfigBlocked(t *testing.T)
 	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "app1",
 		Name:  "App 1",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-1"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"g1"},
@@ -64,9 +61,6 @@ func TestReviewFix_StaleReloadDoesNotOverwriteNewerActivateOrSnapshot(t *testing
 	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "race-app",
 		Name:  "Race App",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-1"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"g1"},
@@ -169,9 +163,6 @@ func TestReviewFix_SnapshotRoundTripSamplingParamsAndCamelCasePolicies(t *testin
 	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "snap-params",
 		Name:  "Snap Params",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-1"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels: []string{"deepseek/deepseek-chat"},
 		},
@@ -306,9 +297,6 @@ func TestReviewFix_SkillTTLDownloadFailureWritesSkillSyncError(t *testing.T) {
 	_, _ = rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "ttl-err",
 		Name:  "TTL Err",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-1"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"g1"},
@@ -468,9 +456,6 @@ func TestReviewFix_ColdStartSnapshotInlineNacosHealsOnPush(t *testing.T) {
 	_, _ = rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "inline-nacos",
 		Name:  "Inline With Nacos Ref",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-1"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"g1"},

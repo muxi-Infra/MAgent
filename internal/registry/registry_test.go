@@ -39,12 +39,10 @@ func TestAppLifecycleCRUDAndPatchConsistency(t *testing.T) {
 	}
 
 	// 1. CreateApp -> TokenHash 可通过 LookupAppByTokenHash 查到，脱敏 ListApps 不含明文密钥。
+	// 模型凭据完全由平台托管网关供给，业务侧不再传入任何模型凭据。
 	created, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "after-sales",
 		Name:  "售后客服",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-secret-1", BaseURL: "https://api.deepseek.com/v1"},
-		},
 		MCPConfigs: map[string]storage.MCPCredential{
 			"order_api": {BearerToken: "mcp-tok-v1", Headers: map[string]string{"X-Caller-App": "magent"}},
 		},
@@ -156,15 +154,8 @@ profiles:
 		t.Fatalf("revoked model CheckAgentReady err = %v, want ErrForbidden", err)
 	}
 
-	// 5. PatchApp 删掉正在用的 deepseek 凭据 -> 预检失败直接拒写，不落库且旧 Runtime 保持不变！
-	brokenCreds := map[string]storage.ProviderCredential{}
-	if _, err := rig.reg.PatchApp(ctx, "after-sales", PatchAppInput{ProviderConfigs: &brokenCreds}); !errors.Is(err, ErrConfigValidation) {
-		t.Fatalf("expected ErrConfigValidation when deleting in-use provider key, got %v", err)
-	}
-	appAfterFail, _ := rig.store.GetApp(ctx, "after-sales")
-	if appAfterFail.ProviderConfigs["deepseek"].APIKey != "sk-secret-1" {
-		t.Fatal("failed PatchApp must not persist changes to store")
-	}
+	// 5. PatchApp 传入已移除的 provider_configs 语义不复存在：业务侧没有模型凭据字段，MCP 轮换语义不变。
+	// （原"删除在用 provider 凭据预检失败"用例随 provider_configs 机制一并移除。）
 
 	// 6. PatchApp 轮换 MCP 凭据（即使 deepseek-chat 已不在 allowed_models 中也不阻断重建！）-> 原子切换新 Runtime。
 	rotatedMCP := map[string]storage.MCPCredential{
@@ -215,7 +206,7 @@ profiles:
 
 	// 9. ListApps 返回脱敏结果。
 	views, total, err := rig.reg.ListApps(ctx, storage.AppFilter{Page: 1, PageSize: 10})
-	if err != nil || total != 1 || len(views) != 1 || !views[0].ProviderConfigs["deepseek"].HasAPIKey {
+	if err != nil || total != 1 || len(views) != 1 || !views[0].MCPConfigs["order_api"].HasBearerToken {
 		t.Fatalf("ListApps = (%+v, %d, %v)", views, total, err)
 	}
 }
@@ -240,9 +231,6 @@ func TestConfigValidationRulesAndDryRunAndCapabilities(t *testing.T) {
 	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "shop",
 		Name:  "商城",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-shop"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"shop-cn"},
@@ -284,9 +272,14 @@ func TestConfigValidationRulesAndDryRunAndCapabilities(t *testing.T) {
 			wantErr: ErrForbidden,
 		},
 		{
+			name:    "unmanaged provider rejected (direct upstream access disabled)",
+			yaml:    "profiles:\n  a:\n    provider: not-configured\n    model: some-model\n",
+			wantErr: ErrConfigValidation,
+		},
+		{
 			name:    "model not in allowed_models forbidden",
 			yaml:    "profiles:\n  a:\n    provider: openai\n    model: gpt-4o-mini\n",
-			wantErr: ErrConfigValidation, // missing provider_configs["openai"] api_key
+			wantErr: ErrConfigValidation, // openai 未托管，编译期先拒绝 provider
 		},
 	}
 
@@ -310,21 +303,12 @@ func TestConfigValidationRulesAndDryRunAndCapabilities(t *testing.T) {
 		})
 	}
 
-	// B. SSRF 校验：CreateApp / CreateConfig 拦截未命中白名单的地址。
+	// B. SSRF 校验：CreateConfig 拦截未命中白名单的 MCP 地址（模型端点已不由业务提供）。
 	ssrfRig := newTestRig(t, func(d *RegistryDependencies) {
 		d.EndpointValidator = newTestSSRFValidator(t, "api.deepseek.com")
 	})
 	if err := ssrfRig.reg.Start(ctx); err != nil {
 		t.Fatalf("ssrfRig Start: %v", err)
-	}
-	if _, err := ssrfRig.reg.CreateApp(ctx, CreateAppInput{
-		AppID: "evil",
-		Name:  "Evil",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk", BaseURL: "http://127.0.0.1:8080/v1"},
-		},
-	}); !errors.Is(err, ErrInvalidEndpointURL) {
-		t.Fatalf("SSRF CreateApp err = %v, want ErrInvalidEndpointURL", err)
 	}
 
 	// C. CreateConfig(activate=true) 必填 MCP 探针失败时不留孤儿配置记录。

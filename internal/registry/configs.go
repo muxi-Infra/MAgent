@@ -728,11 +728,16 @@ func (r *AppRegistry) compileProfiles(
 		if providerID == "" || modelID == "" {
 			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider and model are required", ErrConfigValidation, name)
 		}
+		// 平台托管网关是唯一模型入口：引用未托管 provider 的配置在编译期直接拒绝，杜绝业务直连上游。
+		pc, managed := r.deps.Config.Providers[string(providerID)]
+		if !managed {
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider %q is not managed by platform providers (direct upstream access is disabled)", ErrConfigValidation, name, providerID)
+		}
 		if _, exists := catalog.Find(string(providerID), string(modelID)); !exists {
 			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s references unknown model %s/%s", ErrConfigValidation, name, providerID, modelID)
 		}
-		if !r.hasProviderAPIKey(app, string(providerID)) {
-			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s missing api_key in provider_configs[%q] and platform providers[%q]", ErrConfigValidation, name, providerID, providerID)
+		if strings.TrimSpace(pc.APIKey) == "" {
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s provider %q has no api_key in platform providers", ErrConfigValidation, name, providerID)
 		}
 		if enforceAllowedModels && len(app.AllowedModels) > 0 {
 			fullModel := fmt.Sprintf("%s/%s", providerID, modelID)
@@ -819,7 +824,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		r.skillCache.releaseCacheDirs(skillRes.cacheDirs)
 	}
 
-	models, err := r.buildAppModels(catalog, app)
+	models, err := r.buildAppModels(catalog)
 	if err != nil {
 		cleanup(nil)
 		return nil, err
@@ -834,7 +839,6 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		offloadStore = r.deps.Offload.ForSession(app.AppID, "")
 	}
 
-	credsCopy := cloneProviderCreds(app.ProviderConfigs)
 	rt, err := runtime.NewWithContext(ctx, runtime.Config{
 		Models:            models,
 		DefaultProvider:   ai.ProviderID(strings.TrimSpace(r.deps.Config.DefaultProvider)),
@@ -848,10 +852,8 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		WorkspaceMounts:   mounts,
 		LazyWorkspace:     true,
 		PromptHandler:     r.deps.PromptHandler,
+		// 模型凭据唯一来源是平台托管网关；缺失已在 compileProfiles 编译期拦截。
 		GetAPIKey: func(_ context.Context, provider ai.ProviderID) (string, error) {
-			if cred, ok := credsCopy[string(provider)]; ok && strings.TrimSpace(cred.APIKey) != "" {
-				return cred.APIKey, nil
-			}
 			if pc, ok := r.deps.Config.Providers[string(provider)]; ok && strings.TrimSpace(pc.APIKey) != "" {
 				return pc.APIKey, nil
 			}
@@ -907,7 +909,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	}, nil
 }
 
-func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.App) (*ai.Models, error) {
+func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog) (*ai.Models, error) {
 	seen := make(map[string]struct{})
 	for _, m := range catalog.Models {
 		seen[m.Provider] = struct{}{}
@@ -923,13 +925,10 @@ func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.A
 
 	models := ai.NewModels(ai.ModelsOptions{Providers: providerList})
 	for _, def := range catalog.Models {
-		// 平台托管网关统一提供协议与默认地址；业务 provider_configs.base_url 优先级最高。
+		// 平台托管网关统一提供协议与端点；业务侧不存在任何凭据/端点覆盖来源。
 		if pc, ok := r.deps.Config.Providers[def.Provider]; ok {
 			def.API = pc.API
 			def.BaseURL = pc.BaseURL
-		}
-		if cred, ok := app.ProviderConfigs[def.Provider]; ok && strings.TrimSpace(cred.BaseURL) != "" {
-			def.BaseURL = strings.TrimSpace(cred.BaseURL)
 		}
 		aiModel := convertModelDef(def)
 		if err := models.Register(aiModel); err != nil {
@@ -937,14 +936,6 @@ func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.A
 		}
 	}
 	return models, nil
-}
-
-func (r *AppRegistry) hasProviderAPIKey(app storage.App, provider string) bool {
-	if cred, ok := app.ProviderConfigs[provider]; ok && strings.TrimSpace(cred.APIKey) != "" {
-		return true
-	}
-	pc, ok := r.deps.Config.Providers[provider]
-	return ok && strings.TrimSpace(pc.APIKey) != ""
 }
 
 func convertModelDef(def config.ModelDefinition) *ai.Model {

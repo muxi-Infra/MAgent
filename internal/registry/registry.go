@@ -79,11 +79,11 @@ type RegistryDependencies struct {
 }
 
 // CreateAppInput 描述开通业务线请求的领域入参。
+// 模型凭据与端点完全由平台 server.yaml 托管网关统一供给，业务侧不再接受任何模型凭据字段。
 type CreateAppInput struct {
-	AppID           string                                `json:"app_id"`
-	Name            string                                `json:"name"`
-	ProviderConfigs map[string]storage.ProviderCredential `json:"provider_configs"`
-	MCPConfigs      map[string]storage.MCPCredential      `json:"mcp_configs"`
+	AppID      string                           `json:"app_id"`
+	Name       string                           `json:"name"`
+	MCPConfigs map[string]storage.MCPCredential `json:"mcp_configs"`
 	storage.AppPolicy
 }
 
@@ -98,15 +98,14 @@ type CreateAppResult struct {
 
 // PatchAppInput 描述局部修改业务配置与配额的领域入参。
 type PatchAppInput struct {
-	AllowedModels         *[]string                              `json:"allowed_models,omitempty"`
-	ProviderConfigs       *map[string]storage.ProviderCredential `json:"provider_configs,omitempty"`
-	MCPConfigs            *map[string]storage.MCPCredential      `json:"mcp_configs,omitempty"`
-	AllowedNacosGroups    *[]string                              `json:"allowed_nacos_groups,omitempty"`
-	MaxQPS                *int                                   `json:"max_qps,omitempty"`
-	MaxConcurrentRuns     *int                                   `json:"max_concurrent_runs,omitempty"`
-	MaxUserConcurrentRuns *int                                   `json:"max_user_concurrent_runs,omitempty"`
-	DailyTokenLimit       *int64                                 `json:"daily_token_limit,omitempty"`
-	Status                *storage.AppStatus                     `json:"status,omitempty"`
+	AllowedModels         *[]string                         `json:"allowed_models,omitempty"`
+	MCPConfigs            *map[string]storage.MCPCredential `json:"mcp_configs,omitempty"`
+	AllowedNacosGroups    *[]string                         `json:"allowed_nacos_groups,omitempty"`
+	MaxQPS                *int                              `json:"max_qps,omitempty"`
+	MaxConcurrentRuns     *int                              `json:"max_concurrent_runs,omitempty"`
+	MaxUserConcurrentRuns *int                              `json:"max_user_concurrent_runs,omitempty"`
+	DailyTokenLimit       *int64                            `json:"daily_token_limit,omitempty"`
+	Status                *storage.AppStatus                `json:"status,omitempty"`
 }
 
 // RotateTokenResult 描述令牌轮换后一次性返回的新明文令牌。

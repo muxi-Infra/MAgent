@@ -135,9 +135,6 @@ func (f *fakePlatformStore) PatchApp(_ context.Context, appID string, patch stor
 	if patch.AllowedModels != nil {
 		app.AllowedModels = slices.Clone(*patch.AllowedModels)
 	}
-	if patch.ProviderConfigs != nil {
-		app.ProviderConfigs = cloneProviderCreds(*patch.ProviderConfigs)
-	}
 	if patch.MCPConfigs != nil {
 		app.MCPConfigs = cloneMCPCreds(*patch.MCPConfigs)
 	}
@@ -598,6 +595,16 @@ func newTestRig(t *testing.T, extraOpts ...func(*RegistryDependencies)) *testRig
 	cfg.ModelsFile = modelsPath
 	cfg.DefaultProvider = "deepseek"
 	cfg.DefaultModel = "deepseek-chat"
+	// 平台托管网关是唯一模型入口：测试 rig 同样必须把 provider 配进平台 providers 才能通过编译校验。
+	cfg.Providers = map[string]config.ProviderConfig{
+		"deepseek": {
+			API:                  "openai-completions",
+			BaseURL:              "https://llm-gw.test.internal/v1",
+			APIKey:               "test-platform-key",
+			DefaultContextWindow: 65536,
+			DefaultMaxTokens:     8192,
+		},
+	}
 	cfg.Nacos.Namespace = "prod"
 	cfg.Nacos.CacheDir = cacheDir
 	cfg.Nacos.SkillTTL = 5 * time.Minute

@@ -23,9 +23,6 @@ func TestNacosHotReloadBadConfigPreservesOldAndLeaseDrains(t *testing.T) {
 	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "appA",
 		Name:  "App A",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-a"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"shared-group"},
@@ -37,9 +34,6 @@ func TestNacosHotReloadBadConfigPreservesOldAndLeaseDrains(t *testing.T) {
 	_, err = rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "appB",
 		Name:  "App B",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-b"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"shared-group"},
@@ -196,9 +190,6 @@ profiles:
 	_, err := rig1.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "app-snap",
 		Name:  "Snapshot App",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-1"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"team-a"},
@@ -222,9 +213,6 @@ profiles:
 	_, err = rig1.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "app-broken",
 		Name:  "Broken App",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-2"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"team-b"},

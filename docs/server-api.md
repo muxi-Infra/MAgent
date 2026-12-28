@@ -56,7 +56,7 @@
 | `409 Conflict` | `approval_already_resolved` | 同一 `(run_id, tool_call_id)` 重复提交审批结果 |
 | `410 Gone` | `cursor_expired` | 调用 `GET /v1/sessions/{id}/events` 传入的 `Last-Event-ID` 或 `after_event_id` 已被 `RunBroadcaster` 内存环形缓冲覆盖淘汰，需客户端先拉快照再续流 |
 | `422 Unprocessable Entity` | `config_validation_failed` | YAML 语法非法、引用未注册模型或缺失供应商凭据、保留工具名冲突、使用禁用的 `stdio`/`sse`/`file` 配置、Skill 重名或不存在、或激活时 `optional: false` MCP 连通性探针失败 |
-| `422 Unprocessable Entity` | `invalid_endpoint_url` | `provider_configs.base_url` 或 `mcpServers.url` 命中回环、云元数据、中台内部中间件地址或未命中出站 SSRF 白名单 |
+| `422 Unprocessable Entity` | `invalid_endpoint_url` | `mcpServers.url` 命中回环、云元数据、中台内部中间件地址或未命中出站 SSRF 白名单 |
 | `429 Too Many Requests` | `rate_limit_exceeded` | 超过业务级入口速率上限 `max_qps` |
 | `429 Too Many Requests` | `concurrency_limit_exceeded` | 超过业务级总在途并发上限 `max_concurrent_runs`，或超过单用户 `(app_id, X-User-Id)` 非沙箱在途并发上限 `max_user_concurrent_runs`（默认 `3`） |
 | `429 Too Many Requests` | `sandbox_concurrency_exceeded` | 同一 `(app_id, X-User-Id)` 已有 `1` 个在途沙箱 Run（`sandbox: true`）时并发发起第 2 个沙箱 Run |
@@ -130,20 +130,14 @@ sequenceDiagram
 ### 3.1 开通业务线
 
 - **方法与路径**：`POST /admin/v1/apps`
-- **说明**：创建业务档案并一次性返回明文 `app_token`（服务端仅存 SHA-256 哈希）。`provider_configs` 为可选字段（不传则自动使用平台 `server.yaml` 托管的全局网关凭据，传入则作为该业务线的专属覆盖）。业务提交的大模型 `provider_configs` 与下游 MCP 服务间认证凭据 `mcp_configs` 均由中台使用主密钥加密落库（密文带 `v1:` 版本前缀），严禁通过环境变量占位符读取宿主机密钥。
+- **说明**：创建业务档案并一次性返回明文 `app_token`（服务端仅存 SHA-256 哈希）。模型凭据与端点完全由平台 `server.yaml` 托管网关统一供给，业务侧**没有** `provider_configs` 字段（请求携带将因未定义字段被 400 拒绝）；下游 MCP 服务间认证凭据 `mcp_configs` 由中台使用主密钥加密落库（密文带 `v1:` 版本前缀），严禁通过环境变量占位符读取宿主机密钥。
 - **请求体**：
 
 ```json
 {
 	"app_id": "after-sales-cn",
 	"name": "国内售后客服",
-	"allowed_models": ["openai/deepseek-chat", "openai/deepseek-reasoner"],
-	"provider_configs": {
-		"openai": {
-			"api_key": "sk-xxxxxxxxxxxxxxxx",
-			"base_url": "https://api.deepseek.com/v1"
-		}
-	},
+	"allowed_models": ["mu-xi/deepseek-chat", "mu-xi/deepseek-reasoner"],
 	"mcp_configs": {
 		"order_api": {
 			"bearer_token": "mcp_svc_secret_xxxxxx",
@@ -188,13 +182,7 @@ sequenceDiagram
 		{
 			"app_id": "after-sales-cn",
 			"name": "国内售后客服",
-			"allowed_models": ["openai/deepseek-chat", "openai/deepseek-reasoner"],
-			"provider_configs": {
-				"openai": {
-					"has_api_key": true,
-					"base_url": "https://api.deepseek.com/v1"
-				}
-			},
+			"allowed_models": ["mu-xi/deepseek-chat", "mu-xi/deepseek-reasoner"],
 			"mcp_configs": {
 				"order_api": {
 					"has_bearer_token": true,
@@ -220,13 +208,13 @@ sequenceDiagram
 - **方法与路径**：`PATCH /admin/v1/apps/{app_id}`
 - **局部更新语义**：
   - 顶层未传入的字段保持原值不变。
-  - 更新 `provider_configs`、`mcp_configs`、`allowed_nacos_groups` 或 `status` 时，服务端在 per-app 串行锁内联动重建并原子切换 `Runtime`。
+  - 更新 `mcp_configs`、`allowed_nacos_groups` 或 `status` 时，服务端在 per-app 串行锁内联动重建并原子切换 `Runtime`。
   - 更新 `allowed_models`、限流参数或 `daily_token_limit` 立即在准入层生效，不中断或重建现有 `Runtime`。
 - **请求体示例**：
 
 ```json
 {
-	"allowed_models": ["openai/deepseek-chat"],
+	"allowed_models": ["mu-xi/deepseek-chat"],
 	"mcp_configs": {
 		"order_api": {
 			"bearer_token": "mcp_svc_secret_rotated_yyyy"
@@ -340,7 +328,7 @@ sequenceDiagram
 - **阻断性预检规则（失败返回 `422` 或 `403`）**：
   1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`schemaSource`、`skillSources`）必须全部在 `allowed_nacos_groups` 内，否则返回 `403 forbidden`。
   2. **MCP 协议与 Schema 校验**：仅允许 `transport: http`（禁用 `stdio`、`sse`），`url` 须通过 SSRF 白名单校验；每个 `mcpServers.<alias>` 必须内联声明 `tools` Schema 列表或绑定有效的 Nacos `schemaSource`；`forwardHeaders` 严禁包含 `Authorization`。
-  3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须同时存在于平台有效模型目录（含网关 `/v1/models` 同步模型与 `models.yaml` 静态模型）及 `allowed_models`，且平台全局 `providers` 或业务 `provider_configs` 至少有一方为该 `provider` 提供有效 `api_key`；禁止自定义工具占用全局保留名（`load_skill`、`read_offload`、`grep_offload`）及开启 `sandbox: true` 时的沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）；禁用本地文件路径字段 `systemPromptFile` 与 `from: file`。
+  3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须同时存在于平台有效模型目录（含网关 `/v1/models` 同步模型与 `models.yaml` 字典条目）、`allowed_models`，且该 `provider` 必须在平台全局 `providers` 中托管——引用未托管 provider 的配置直接拒绝（直连上游已被平台禁用）；模型凭据与端点完全由平台托管网关统一供给，业务侧无任何模型凭据覆盖字段；禁止自定义工具占用全局保留名（`load_skill`、`read_offload`、`grep_offload`）及开启 `sandbox: true` 时的沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）；禁用本地文件路径字段 `systemPromptFile` 与 `from: file`。
   4. **Skill 存在性与按需同步**：公共与私有 Skill 禁止重名；若本地缓存缺失配置引用的 Skill，预检自动触发一次 Nacos Skill Registry 同步拉取，仍不存在则返回 `422`。
   5. **激活期连通性探针**：当 `activate: true` 时，并行探测所有 MCP Server 连通性；任一 `optional: false` MCP 探针失败将直接阻断激活并返回 `422 config_validation_failed`。
 - **响应**（`201 Created`）：
@@ -443,7 +431,7 @@ sequenceDiagram
 		{
 			"agent_id": "after-sales",
 			"description": "国内售后订单查询与退款助手",
-			"provider": "openai",
+			"provider": "mu-xi",
 			"model": "deepseek-chat",
 			"sandbox": false,
 			"ready": true,
@@ -565,7 +553,7 @@ sequenceDiagram
 {
 	"session_id": "sess_01J...",
 	"agent_id": "after-sales",
-	"provider": "openai",
+	"provider": "mu-xi",
 	"model": "deepseek-chat",
 	"thinking_level": "off",
 	"tools": ["order_api__query", "order_api__refund", "load_skill", "read_offload", "grep_offload"],

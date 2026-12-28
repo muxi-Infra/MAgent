@@ -52,7 +52,7 @@ sandbox:
     timeout: 30s
 
 providers:
-  # 平台托管的大模型统一网关：作为业务 provider_configs 的默认回退，并可从 /v1/models 自动同步模型目录。
+  # 平台托管的大模型统一网关：唯一模型入口（业务线无法直连上游），并可从 /v1/models 自动同步模型目录。
   mu-xi:
     api: openai-completions
     baseUrl: "${MAGENT_GATEWAY_BASE_URL}"
@@ -62,7 +62,8 @@ providers:
     defaultMaxTokens: 16384
 
 ssrf:
-  allowedDomains: [api.openai.com, api.deepseek.com]
+  # 托管网关域名由 EffectiveSSRF 自动放行；此处仅需补充业务 MCP 等其他出站目标域名。
+  allowedDomains: []
   allowedCidrs: []
   blockedCidrs: [127.0.0.0/8, 169.254.0.0/16, "::1/128", "fe80::/10"]
 
@@ -95,5 +96,7 @@ telemetry:
   maxQueueSize: 2048
 
 modelsFile: configs/models.yaml
-defaultProvider: openai
-defaultModel: gpt-4o-mini
+# 全平台默认模型必须指向托管 provider 及其目录中的模型 ID（serve 模式启动期强制校验）。
+# 上线前按网关 /v1/models 实际返回的 ID 填写。
+defaultProvider: mu-xi
+defaultModel: "" # 例如 gpt-4o-mini；留空启动 fail-fast

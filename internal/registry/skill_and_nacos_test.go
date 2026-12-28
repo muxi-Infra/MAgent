@@ -99,9 +99,6 @@ func TestSkillTTLAsyncRefreshAndForceActivateAndCacheGC(t *testing.T) {
 	_, err := rig.reg.CreateApp(ctx, CreateAppInput{
 		AppID: "ttl-app",
 		Name:  "TTL App",
-		ProviderConfigs: map[string]storage.ProviderCredential{
-			"deepseek": {APIKey: "sk-ttl"},
-		},
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:      []string{"deepseek/deepseek-chat"},
 			AllowedNacosGroups: []string{"team-a"},

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,7 +10,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +24,7 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/auth"
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/registry"
+	"github.com/muxi-Infra/MAgent/internal/sandbox"
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -48,6 +53,8 @@ type fakeServerStore struct {
 	convergeCalled bool
 	convergeMsg    string
 	apps           map[string]storage.App
+	configs        map[string]map[int64]storage.AppConfig
+	snapshots      map[string]storage.AppSnapshot
 	runs           map[string]storage.RunRecord
 	closed         bool
 }
@@ -67,7 +74,9 @@ func newFakeServerStore() *fakeServerStore {
 				},
 			},
 		},
-		runs: make(map[string]storage.RunRecord),
+		configs:   make(map[string]map[int64]storage.AppConfig),
+		snapshots: make(map[string]storage.AppSnapshot),
+		runs:      make(map[string]storage.RunRecord),
 	}
 }
 
@@ -93,6 +102,52 @@ func (f *fakeServerStore) GetApp(_ context.Context, appID string) (storage.App, 
 		return storage.App{}, storage.ErrNotFound
 	}
 	return app, nil
+}
+func (f *fakeServerStore) GetAppByTokenHash(_ context.Context, tokenHash string) (storage.App, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, app := range f.apps {
+		if app.TokenHash == tokenHash {
+			return app, nil
+		}
+	}
+	return storage.App{}, storage.ErrNotFound
+}
+func (f *fakeServerStore) ListActiveApps(context.Context) ([]storage.App, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []storage.App
+	for _, app := range f.apps {
+		if app.Status == storage.AppStatusActive {
+			out = append(out, app)
+		}
+	}
+	return out, nil
+}
+func (f *fakeServerStore) GetConfig(_ context.Context, appID string, configID int64) (storage.AppConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.configs[appID]; ok {
+		if cfg, ok := m[configID]; ok {
+			return cfg, nil
+		}
+	}
+	return storage.AppConfig{}, storage.ErrNotFound
+}
+func (f *fakeServerStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	snap, ok := f.snapshots[appID]
+	if !ok {
+		return storage.AppSnapshot{}, storage.ErrNotFound
+	}
+	return snap, nil
+}
+func (f *fakeServerStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshots[snap.AppID] = snap
+	return nil
 }
 func (f *fakeServerStore) ConvergeStaleRuns(_ context.Context, msg string, _ time.Time) (int64, error) {
 	f.mu.Lock()
@@ -234,7 +289,88 @@ func (noopControl) ListTools(context.Context, string) ([]registry.ToolSummary, e
 }
 func (noopControl) Ready(context.Context) error { return nil }
 
-func TestRunServerValidationAndPendingAdaptersFailFast(t *testing.T) {
+// newTestS3Stub 构造最小 Path-Style S3 桩服务，供 cmd/server 侧验证生产 OSS 装配与读写闭环。
+func newTestS3Stub(t *testing.T, bucket string) (*httptest.Server, func() []string) {
+	t.Helper()
+	var (
+		mu      sync.Mutex
+		objects = make(map[string][]byte)
+		paths   []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		if trimmed == bucket && r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>`+bucket+`</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`)
+			return
+		}
+		prefix := bucket + "/"
+		if !strings.HasPrefix(trimmed, prefix) {
+			http.Error(w, "invalid bucket", http.StatusNotFound)
+			return
+		}
+		key := strings.TrimPrefix(trimmed, prefix)
+
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			mu.Lock()
+			objects[key] = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			mu.Lock()
+			data, ok := objects[key]
+			mu.Unlock()
+			if !ok {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), paths...)
+	}
+}
+
+// syncBuffer 为 slog 测试捕获提供并发安全缓冲。
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRunServerValidationFailFast(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -250,33 +386,200 @@ func TestRunServerValidationAndPendingAdaptersFailFast(t *testing.T) {
 	if err := runServer(context.Background(), missingModels, serverDeps{Logger: discard}); err == nil || !strings.Contains(err.Error(), "load model catalog") {
 		t.Fatalf("expected models catalog failure, got %v", err)
 	}
+}
 
-	// OSS / Nacos 在 Phase A 显式配置但未注入适配器时 fail-fast。
-	ossCfg := validTestServeConfig(t)
-	ossCfg.OSS.Endpoint = "https://oss.example.com"
-	ossCfg.OSS.Bucket = "magent"
-	ossCfg.OSS.AccessKeyID = "ak"
-	ossCfg.OSS.AccessKeySecret = "sk"
-	err := runServer(context.Background(), ossCfg, serverDeps{
-		Logger:       discard,
-		Store:        newFakeServerStore(),
-		SessionStore: memSessionProvider{persistent: memory.NewFactory()},
-	})
-	if err == nil || !strings.Contains(err.Error(), "#67") {
-		t.Fatalf("expected OSS pending #67 error, got %v", err)
+func TestResolveOffloadProductionWiring(t *testing.T) {
+	ctx := context.Background()
+
+	// 未配置 OSS 时返回 nil。
+	emptyCfg := validTestServeConfig(t)
+	offload, err := resolveOffload(emptyCfg, serverDeps{})
+	if err != nil || offload != nil {
+		t.Fatalf("resolveOffload(empty) = (%v, %v), want (nil, nil)", offload, err)
 	}
 
-	nacosCfg := validTestServeConfig(t)
-	nacosCfg.Nacos.ServerAddr = "10.0.0.5:8848"
-	nacosCfg.Nacos.CacheDir = t.TempDir()
-	err = runServer(context.Background(), nacosCfg, serverDeps{
-		Logger:       discard,
-		Store:        newFakeServerStore(),
-		SessionStore: memSessionProvider{persistent: memory.NewFactory()},
-	})
-	if err == nil || !strings.Contains(err.Error(), "#69") {
-		t.Fatalf("expected Nacos pending #69 error, got %v", err)
+	// 配置 OSS 指向本地 S3 桩：装配真实 *storage.OffloadRepo，并走通 Save/Read 往返。
+	s3Srv, getPaths := newTestS3Stub(t, "magent-offload")
+	cfg := validTestServeConfig(t)
+	cfg.OSS.Endpoint = s3Srv.URL
+	cfg.OSS.Bucket = "magent-offload"
+	cfg.OSS.AccessKeyID = "ak-test"
+	cfg.OSS.AccessKeySecret = "sk-test"
+	cfg.OSS.Prefix = "offload"
+
+	offload, err = resolveOffload(cfg, serverDeps{})
+	if err != nil {
+		t.Fatalf("resolveOffload(oss) failed: %v", err)
 	}
+	repo, ok := offload.(*storage.OffloadRepo)
+	if !ok || repo == nil {
+		t.Fatalf("expected *storage.OffloadRepo, got %T", offload)
+	}
+
+	scoped := repo.ForSession("app-1", "sess-1")
+	ref, err := scoped.Save(ctx, "sess-1", "tc-1", "alpha\nbeta\n")
+	if err != nil {
+		t.Fatalf("offload Save failed: %v", err)
+	}
+	if ref != "app-1/sess-1/tc-1" {
+		t.Fatalf("unexpected offload ref %q", ref)
+	}
+	out, err := scoped.Read(ctx, ref, 1, 10)
+	if err != nil || !strings.Contains(out, "alpha\nbeta") {
+		t.Fatalf("offload Read = (%q, %v), want content containing alpha/beta", out, err)
+	}
+	gotPaths := getPaths()
+	wantPaths := []string{
+		"PUT /magent-offload/offload/app-1/sess-1/tc-1",
+		"GET /magent-offload/offload/app-1/sess-1/tc-1",
+	}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("S3 stub requests = %v, want %v", gotPaths, wantPaths)
+	}
+
+	// 显式注入 deps.Offload 时优先返回注入实例。
+	injected, err := resolveOffload(emptyCfg, serverDeps{Offload: repo})
+	if err != nil || injected != repo {
+		t.Fatalf("resolveOffload(injected) = (%v, %v), want injected repo", injected, err)
+	}
+}
+
+func TestResolveNacosProductionWiring(t *testing.T) {
+	// 未配置 Nacos 时返回全空。
+	emptyCfg := validTestServeConfig(t)
+	cfgClient, skillClient, closeFn, err := resolveNacos(emptyCfg, serverDeps{})
+	if err != nil || cfgClient != nil || skillClient != nil || closeFn != nil {
+		t.Fatalf("resolveNacos(empty) = (%v, %v, closeNil=%v, %v), want all nil", cfgClient, skillClient, closeFn == nil, err)
+	}
+
+	// 配置 Nacos 时装配真实 *registry.NacosConfigClient 与 *registry.Nacos3xSkillClient，且关闭回调幂等生效。
+	cfg := validTestServeConfig(t)
+	cfg.Nacos.ServerAddr = "127.0.0.1:8848"
+	cfg.Nacos.CacheDir = t.TempDir()
+
+	cfgClient, skillClient, closeFn, err = resolveNacos(cfg, serverDeps{})
+	if err != nil {
+		t.Fatalf("resolveNacos(configured) failed: %v", err)
+	}
+	nacosCfg, ok := cfgClient.(*registry.NacosConfigClient)
+	if !ok || nacosCfg == nil {
+		t.Fatalf("expected *registry.NacosConfigClient, got %T", cfgClient)
+	}
+	nacosSkill, ok := skillClient.(*registry.Nacos3xSkillClient)
+	if !ok || nacosSkill == nil {
+		t.Fatalf("expected *registry.Nacos3xSkillClient, got %T", skillClient)
+	}
+	if closeFn == nil {
+		t.Fatal("expected non-nil close callback")
+	}
+
+	// 连续调用两次关闭回调必须幂等无 panic，且关闭后 GetConfig 立即返回 closed 错误而不建连。
+	closeFn()
+	closeFn()
+	if _, err := nacosCfg.GetConfig(context.Background(), "", "DEFAULT_GROUP", "app.yaml"); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error after closeFn, got %v", err)
+	}
+
+	// 显式注入自定义客户端时不返回生产关闭回调。
+	gotCfg, gotSkill, gotClose, err := resolveNacos(cfg, serverDeps{ConfigClient: nacosCfg, SkillClient: nacosSkill})
+	if err != nil || gotCfg != nacosCfg || gotSkill != nacosSkill || gotClose != nil {
+		t.Fatalf("resolveNacos(injected) = (%v, %v, closeNil=%v, %v)", gotCfg, gotSkill, gotClose == nil, err)
+	}
+
+	// 非法 serverAddr 失败快退。
+	badCfg := validTestServeConfig(t)
+	badCfg.Nacos.ServerAddr = "127.0.0.1:65000"
+	if _, _, _, err := resolveNacos(badCfg, serverDeps{}); err == nil {
+		t.Fatal("expected invalid nacos serverAddr error")
+	}
+}
+
+func TestResolveSandboxProviders(t *testing.T) {
+	ctx := context.Background()
+	st := newFakeServerStore()
+
+	t.Run("none", func(t *testing.T) {
+		cfg := validTestServeConfig(t)
+		cfg.Sandbox.Provider = config.SandboxProviderNone
+		ws, cleaner, err := resolveSandbox(cfg, st, serverDeps{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil || ws != nil || cleaner != nil {
+			t.Fatalf("resolveSandbox(none) = (%v, %v, %v), want all nil", ws, cleaner, err)
+		}
+	})
+
+	t.Run("local", func(t *testing.T) {
+		rootDir := t.TempDir()
+		cfg := validTestServeConfig(t)
+		cfg.Sandbox.Provider = config.SandboxProviderLocal
+		cfg.Sandbox.Local.RootDir = rootDir
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		wsProvider, cleaner, err := resolveSandbox(cfg, st, serverDeps{}, logger)
+		if err != nil {
+			t.Fatalf("resolveSandbox(local) failed: %v", err)
+		}
+		if cleaner != nil {
+			t.Fatalf("expected nil cleaner for local sandbox, got %T", cleaner)
+		}
+		if _, ok := wsProvider.(*sandbox.LocalWorkspaceProvider); !ok {
+			t.Fatalf("expected *sandbox.LocalWorkspaceProvider, got %T", wsProvider)
+		}
+
+		// 验证显式输出 WARN 告警且携带 root_dir。
+		logs := logBuf.String()
+		if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "container isolation") || !strings.Contains(logs, rootDir) {
+			t.Fatalf("expected local sandbox WARN log with root_dir=%q, got:\n%s", rootDir, logs)
+		}
+
+		// 验证真实 LocalWorkspaceProvider 可完整执行 WriteFile -> ReadFile -> Exec -> Close。
+		ws, err := wsProvider.Open(ctx, runtime.WorkspaceOpenRequest{AppID: "app-1", UserID: "u1"})
+		if err != nil {
+			t.Fatalf("LocalWorkspaceProvider.Open failed: %v", err)
+		}
+		defer func() { _ = ws.Close() }()
+
+		if err := ws.WriteFile(ctx, "/workspace/hello.txt", []byte("hello-local")); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+		got, err := ws.ReadFile(ctx, "/workspace/hello.txt")
+		if err != nil || string(got) != "hello-local" {
+			t.Fatalf("ReadFile = (%q, %v), want hello-local", string(got), err)
+		}
+		execRes, err := ws.Exec(ctx, runtime.ExecRequest{Command: "cat /workspace/hello.txt"})
+		if err != nil || execRes.ExitCode != 0 || strings.TrimSpace(execRes.Stdout) != "hello-local" {
+			t.Fatalf("Exec = (%+v, %v), want stdout=hello-local", execRes, err)
+		}
+	})
+
+	t.Run("shellberth", func(t *testing.T) {
+		cfg := validTestServeConfig(t)
+		cfg.Sandbox.Provider = config.SandboxProviderShellBerth
+		cfg.Sandbox.ShellBerth.BaseURL = "http://127.0.0.1:18080"
+		cfg.Sandbox.ShellBerth.AdminKey = "sb-secret"
+
+		wsProvider, cleaner, err := resolveSandbox(cfg, st, serverDeps{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("resolveSandbox(shellberth) failed: %v", err)
+		}
+		sbProvider, ok := wsProvider.(*sandbox.ShellBerthProvider)
+		if !ok || sbProvider == nil {
+			t.Fatalf("expected *sandbox.ShellBerthProvider, got %T", wsProvider)
+		}
+		if cleaner != sbProvider {
+			t.Fatalf("expected cleaner to be same *sandbox.ShellBerthProvider, got %T", cleaner)
+		}
+	})
+
+	t.Run("unsupported", func(t *testing.T) {
+		cfg := validTestServeConfig(t)
+		cfg.Sandbox.Provider = "docker"
+		_, _, err := resolveSandbox(cfg, st, serverDeps{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err == nil || !strings.Contains(err.Error(), "unsupported sandbox provider") {
+			t.Fatalf("expected unsupported sandbox provider error, got %v", err)
+		}
+	})
 }
 
 func TestRunServerStartFailureCallsCloseAll(t *testing.T) {
@@ -284,6 +587,8 @@ func TestRunServerStartFailureCallsCloseAll(t *testing.T) {
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	cfg := validTestServeConfig(t)
+	cfg.Nacos.ServerAddr = "127.0.0.1:8848"
+	cfg.Nacos.CacheDir = t.TempDir()
 	st := newFakeServerStore()
 	closeAllCalled := false
 
@@ -291,6 +596,7 @@ func TestRunServerStartFailureCallsCloseAll(t *testing.T) {
 		Logger:       discard,
 		Store:        st,
 		SessionStore: memSessionProvider{persistent: memory.NewFactory()},
+		OnNacosClose: func() { st.record("nacos.Close") },
 		BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore, _ *service.SessionService) (*controlBundle, error) {
 			return &controlBundle{
 				Control: noopControl{},
@@ -315,10 +621,418 @@ func TestRunServerStartFailureCallsCloseAll(t *testing.T) {
 	}
 	st.mu.Lock()
 	closed := st.closed
+	events := append([]string(nil), st.events...)
 	st.mu.Unlock()
 	if !closed {
 		t.Fatalf("expected store.Close to be called when ctrl.Start fails")
 	}
+	wantEvents := []string{"store.ConvergeStaleRuns", "registry.CloseAll", "nacos.Close", "store.Close"}
+	if !slices.Equal(events, wantEvents) {
+		t.Fatalf("start failure cleanup order = %v, want %v", events, wantEvents)
+	}
+}
+
+func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("local_sandbox_oss_nacos_real_registry", func(t *testing.T) {
+		s3Srv, _ := newTestS3Stub(t, "magent-wire")
+		rootDir := t.TempDir()
+
+		cfg := validTestServeConfig(t)
+		cfg.Sandbox.Provider = config.SandboxProviderLocal
+		cfg.Sandbox.Local.RootDir = rootDir
+		cfg.OSS.Endpoint = s3Srv.URL
+		cfg.OSS.Bucket = "magent-wire"
+		cfg.OSS.AccessKeyID = "ak"
+		cfg.OSS.AccessKeySecret = "sk"
+		cfg.OSS.Prefix = "offload"
+		cfg.Nacos.ServerAddr = "127.0.0.1:8848"
+		cfg.Nacos.CacheDir = t.TempDir()
+
+		st := newFakeServerStore()
+		activeCfgID := int64(1)
+		st.apps["app-1"] = storage.App{
+			AppID:          "app-1",
+			Name:           "wire-app",
+			TokenHash:      auth.HashAppToken("app-token-wire"),
+			Status:         storage.AppStatusActive,
+			ActiveConfigID: &activeCfgID,
+			ProviderConfigs: map[string]storage.ProviderCredential{
+				"openai": {APIKey: "sk-wire"},
+			},
+			AppPolicy: storage.AppPolicy{
+				AllowedModels:         []string{"openai/gpt-4o-mini"},
+				MaxQPS:                100,
+				MaxConcurrentRuns:     10,
+				MaxUserConcurrentRuns: 3,
+			},
+		}
+		inlineYAML := `profiles:
+  assistant:
+    description: 联调助手
+    provider: openai
+    model: gpt-4o-mini
+    sandbox: true
+    systemPrompt: 你是联调助手
+`
+		st.configs["app-1"] = map[int64]storage.AppConfig{
+			1: {
+				ID:         1,
+				AppID:      "app-1",
+				Name:       "v1",
+				ConfigMode: storage.ConfigModeInline,
+				ConfigYAML: &inlineYAML,
+			},
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var logBuf syncBuffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		readyAddrCh := make(chan string, 1)
+		sigCtx, cancelSig := context.WithCancel(context.Background())
+		t.Cleanup(cancelSig)
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- runServer(sigCtx, cfg, serverDeps{
+				Logger:       logger,
+				Listener:     ln,
+				OnReady:      func(addr string) { readyAddrCh <- addr },
+				OnNacosClose: func() { st.record("nacos.Close") },
+				Store:        st,
+				SessionStore: memSessionProvider{persistent: memory.NewFactory()},
+			})
+		}()
+
+		addr := <-readyAddrCh
+		baseURL := "http://" + addr
+		testClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+		// 1) 验证 local sandbox 告警已记录且含 root_dir。
+		if logs := logBuf.String(); !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, rootDir) {
+			t.Fatalf("expected local sandbox WARN log with root_dir=%q, got:\n%s", rootDir, logs)
+		}
+
+		// 2) 验证真实 AppRegistry 冷启就绪。
+		readyResp, err := testClient.Get(baseURL + "/readyz")
+		if err != nil {
+			t.Fatalf("GET /readyz failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, readyResp.Body)
+		_ = readyResp.Body.Close()
+		if readyResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /readyz status = %d, want 200", readyResp.StatusCode)
+		}
+
+		// 3) 验证真实 AppRegistry 同时装配了 local sandbox 工具与 OSS offload 工具。
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/agents", nil)
+		req.Header.Set(auth.HeaderAuthorization, "Bearer app-token-wire")
+		agentsResp, err := testClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /v1/agents failed: %v", err)
+		}
+		bodyBytes, err := io.ReadAll(agentsResp.Body)
+		_ = agentsResp.Body.Close()
+		if err != nil || agentsResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/agents status=%d err=%v body=%s", agentsResp.StatusCode, err, string(bodyBytes))
+		}
+		var agentsPayload struct {
+			Items []registry.AgentSummary `json:"items"`
+		}
+		if err := json.Unmarshal(bodyBytes, &agentsPayload); err != nil {
+			t.Fatalf("unmarshal /v1/agents failed: %v (body=%s)", err, string(bodyBytes))
+		}
+		if len(agentsPayload.Items) != 1 {
+			t.Fatalf("expected 1 agent, got %+v (body=%s)", agentsPayload.Items, string(bodyBytes))
+		}
+		ag := agentsPayload.Items[0]
+		if ag.AgentID != "assistant" || !ag.Sandbox || !ag.Ready {
+			t.Fatalf("unexpected agent summary: %+v", ag)
+		}
+		for _, wantTool := range []string{"bash", "read_file", "write_file", "read_offload", "grep_offload", "stage_offload"} {
+			if !slices.Contains(ag.Tools, wantTool) {
+				t.Fatalf("expected wired tool %q in agent tools %v", wantTool, ag.Tools)
+			}
+		}
+
+		cancelSig()
+		select {
+		case runErr := <-doneCh:
+			if runErr != nil {
+				t.Fatalf("runServer returned error: %v", runErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("runServer did not exit cleanly")
+		}
+
+		st.mu.Lock()
+		events := append([]string(nil), st.events...)
+		st.mu.Unlock()
+		wantEvents := []string{"store.ConvergeStaleRuns", "nacos.Close", "store.Close"}
+		if !slices.Equal(events, wantEvents) {
+			t.Fatalf("full wiring lifecycle events = %v, want %v", events, wantEvents)
+		}
+	})
+
+	t.Run("shutdown_ordering", func(t *testing.T) {
+		discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+		s3Srv, _ := newTestS3Stub(t, "magent-order")
+
+		cfg := validTestServeConfig(t)
+		cfg.OSS.Endpoint = s3Srv.URL
+		cfg.OSS.Bucket = "magent-order"
+		cfg.OSS.AccessKeyID = "ak"
+		cfg.OSS.AccessKeySecret = "sk"
+		cfg.Nacos.ServerAddr = "127.0.0.1:8848"
+		cfg.Nacos.CacheDir = t.TempDir()
+		cfg.Sandbox.ShellBerth.IdleAccountDays = 30
+
+		st := newFakeServerStore()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inFlightEntered := make(chan struct{})
+		releaseRun := make(chan struct{})
+		var releaseRunOnce sync.Once
+		releaseInFlight := func() { releaseRunOnce.Do(func() { close(releaseRun) }) }
+		t.Cleanup(releaseInFlight)
+
+		provider := &mockModelProvider{
+			models: []*ai.Model{
+				{
+					BaseModel:     ai.BaseModel{ID: "m1", Name: "m1", API: ai.APIOpenAICompletions, Provider: "openai"},
+					ContextWindow: 4096,
+					MaxTokens:     512,
+				},
+			},
+			fn: func(ctx context.Context, model *ai.Model, _ ai.RequestContext, sink *ai.AssistantMessageEventSink) {
+				close(inFlightEntered)
+				select {
+				case <-releaseRun:
+					sink.Done(&ai.AssistantMessage{
+						Provider:   model.Provider,
+						Model:      model.ID,
+						Content:    []ai.Content{ai.TextContent{Text: "done"}},
+						StopReason: ai.StopReasonStop,
+						Usage:      ai.Usage{Input: 5, Output: 5, Total: 10},
+					})
+				case <-ctx.Done():
+					sink.Fail(&ai.AssistantMessage{
+						Provider:     model.Provider,
+						Model:        model.ID,
+						StopReason:   ai.StopReasonAborted,
+						ErrorMessage: ctx.Err().Error(),
+					}, ctx.Err())
+				}
+			},
+		}
+		rt, err := runtime.New(runtime.Config{
+			Models: ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{provider}}),
+			Profiles: []runtime.AgentProfile{
+				{Name: "assistant", Provider: "openai", Model: "m1"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		httpEntered := make(chan struct{})
+		releaseHTTP := make(chan struct{})
+		var releaseHTTPOnce sync.Once
+		unblockHTTP := func() { releaseHTTPOnce.Do(func() { close(releaseHTTP) }) }
+		t.Cleanup(unblockHTTP)
+
+		cleanerEntered := make(chan struct{})
+		var cleanerEnteredOnce sync.Once
+		releaseCleaner := make(chan struct{})
+		var releaseCleanerOnce sync.Once
+		unblockCleaner := func() { releaseCleanerOnce.Do(func() { close(releaseCleaner) }) }
+		t.Cleanup(unblockCleaner)
+
+		cleaner := &blockingCleaner{
+			onCall: func(ctx context.Context) (int, error) {
+				cleanerEnteredOnce.Do(func() { close(cleanerEntered) })
+				<-releaseCleaner
+				st.record("bgWG.done")
+				return 0, ctx.Err()
+			},
+		}
+
+		closeAllCalled := make(chan struct{})
+		readyAddrCh := make(chan string, 1)
+		sigCtx, cancelSig := context.WithCancel(context.Background())
+		t.Cleanup(cancelSig)
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- runServer(sigCtx, cfg, serverDeps{
+				Logger:          discard,
+				Listener:        ln,
+				OnReady:         func(addr string) { readyAddrCh <- addr },
+				OnNacosClose:    func() { st.record("nacos.Close") },
+				CleanupInterval: 10 * time.Millisecond,
+				Store:           st,
+				SessionStore:    memSessionProvider{persistent: memory.NewFactory()},
+				SandboxCleaner:  cleaner,
+				BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore, _ *service.SessionService) (*controlBundle, error) {
+					return &controlBundle{
+						Control: &blockingListControl{
+							onListAgents: func() {
+								close(httpEntered)
+								<-releaseHTTP
+							},
+						},
+						AppLookup: func(_ context.Context, hash string) (auth.AppRecord, bool, error) {
+							if hash == auth.HashAppToken("app-token-order") {
+								return auth.AppRecord{AppID: "app-1", Active: true}, true, nil
+							}
+							return auth.AppRecord{}, false, nil
+						},
+						GetRuntime: func(appID string) (*runtime.Runtime, error) {
+							if appID == "app-1" {
+								return rt, nil
+							}
+							return nil, registry.ErrNotFound
+						},
+						CheckAgentReady: func(context.Context, string, string) error { return nil },
+						CloseAll: func(context.Context) {
+							st.record("registry.CloseAll")
+							close(closeAllCalled)
+							_ = rt.Close(context.Background())
+						},
+					}, nil
+				},
+			})
+		}()
+
+		addr := <-readyAddrCh
+		baseURL := "http://" + addr
+		probeClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+		// 1) 启动在途 SSE Run、阻塞 HTTP 请求与后台沙箱巡检协程。
+		sseDone := make(chan error, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/runs", strings.NewReader(`{"agent_id":"assistant","ephemeral":true,"input":{"text":"hi"}}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(auth.HeaderAuthorization, "Bearer app-token-order")
+			req.Header.Set(auth.HeaderUserID, "u1")
+			resp, err := probeClient.Do(req)
+			if err != nil {
+				sseDone <- err
+				return
+			}
+			_, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			sseDone <- readErr
+		}()
+
+		httpDone := make(chan struct{})
+		go func() {
+			defer close(httpDone)
+			req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/agents", nil)
+			req.Header.Set(auth.HeaderAuthorization, "Bearer app-token-order")
+			resp, err := probeClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+
+		<-inFlightEntered
+		<-httpEntered
+		<-cleanerEntered
+
+		// 2) 触发停机信号：先卡在 Drain 阶段，HTTP 仍在服务（/readyz -> 503）。
+		cancelSig()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			resp, err := probeClient.Get(baseURL + "/readyz")
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusServiceUnavailable {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("expected /readyz to return 503 during drain")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// 3) 放行在途 Run，Drain 完成后进入 srv.Shutdown（立即关闭监听端口但等待阻塞 HTTP 返回）。
+		releaseInFlight()
+		if err := <-sseDone; err != nil {
+			t.Fatalf("in-flight SSE run failed during drain: %v", err)
+		}
+		st.record("drain.done")
+
+		deadline = time.Now().Add(2 * time.Second)
+		for {
+			resp, err := probeClient.Get(baseURL + "/readyz")
+			if err != nil {
+				break
+			}
+			_ = resp.Body.Close()
+			if time.Now().After(deadline) {
+				t.Fatal("expected HTTP listener to close once srv.Shutdown begins")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// 4) 放行阻塞 HTTP 请求，确认 bgWG 未完成前不会提前进入 registry.CloseAll。
+		unblockHTTP()
+		<-httpDone
+		st.record("http.shutdown")
+
+		select {
+		case <-closeAllCalled:
+			t.Fatal("registry.CloseAll ran before bgWG finished")
+		default:
+		}
+
+		// 5) 放行后台清理协程，验证完整停机链顺序。
+		unblockCleaner()
+		select {
+		case runErr := <-doneCh:
+			if runErr != nil {
+				t.Fatalf("runServer returned error: %v", runErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("runServer did not exit cleanly")
+		}
+
+		st.mu.Lock()
+		events := append([]string(nil), st.events...)
+		st.mu.Unlock()
+		wantOrder := []string{
+			"store.ConvergeStaleRuns",
+			"drain.done",
+			"http.shutdown",
+			"bgWG.done",
+			"registry.CloseAll",
+			"nacos.Close",
+			"store.Close",
+		}
+		if !slices.Equal(events, wantOrder) {
+			t.Fatalf("shutdown order = %v, want %v", events, wantOrder)
+		}
+	})
+}
+
+type blockingCleaner struct {
+	onCall func(ctx context.Context) (int, error)
+}
+
+func (c *blockingCleaner) CleanupStaleAccounts(ctx context.Context, _ time.Time) (int, error) {
+	return c.onCall(ctx)
 }
 
 func TestRunServerLifecycleGracefulDrainAndSandboxCleanup(t *testing.T) {

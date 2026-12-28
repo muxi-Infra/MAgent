@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +55,7 @@ type serverDeps struct {
 	AutoMigrate         bool
 	Listener            net.Listener
 	OnReady             func(addr string)
+	OnNacosClose        func()
 	CleanupInterval     time.Duration
 	HTTPShutdownTimeout time.Duration
 	Now                 func() time.Time
@@ -125,11 +128,26 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 	if err != nil {
 		return err
 	}
-	cfgClient, skillClient, err := resolveNacos(cfg, deps)
+	cfgClient, skillClient, rawCloseNacos, err := resolveNacos(cfg, deps)
 	if err != nil {
 		return err
 	}
-	wsProvider, cleaner, err := resolveSandbox(cfg, st, deps)
+	// 用 sync.Once 包装关闭回调并立即 defer，保证所有早退路径释放 Nacos gRPC 客户端；
+	// 正常停机时在 closeControlPlane 之后显式调用，确保晚于 Registry.CloseAll 且早于 Store.Close。
+	var closeNacosOnce sync.Once
+	closeNacos := func() {
+		if rawCloseNacos != nil {
+			closeNacosOnce.Do(func() {
+				rawCloseNacos()
+				if deps.OnNacosClose != nil {
+					deps.OnNacosClose()
+				}
+			})
+		}
+	}
+	defer closeNacos()
+
+	wsProvider, cleaner, err := resolveSandbox(cfg, st, deps, logger)
 	if err != nil {
 		return err
 	}
@@ -251,7 +269,7 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 		}
 	}
 
-	shutdownServer(cfg.Server.ShutdownTimeout, deps.HTTPShutdownTimeout, cancelBG, cancelRunRoot, svc, srv, &bgWG, ctrl, logger)
+	shutdownServer(cfg.Server.ShutdownTimeout, deps.HTTPShutdownTimeout, cancelBG, cancelRunRoot, svc, srv, &bgWG, ctrl, closeNacos, logger)
 	return runErr
 }
 
@@ -315,7 +333,7 @@ func translateRegistryReadyErr(err error) error {
 	}
 }
 
-// shutdownServer 按契约顺序执行停机链：停后台巡检 -> Drain 在途 Run -> 关 HTTP（超时强关）-> 等后台协程 -> 独立预算关 Registry。
+// shutdownServer 按契约顺序执行停机链：停后台巡检 -> Drain 在途 Run -> 关 HTTP（超时强关）-> 等后台协程 -> 独立预算关 Registry -> 关 Nacos。
 func shutdownServer(
 	shutdownTimeout time.Duration,
 	httpShutdownTimeout time.Duration,
@@ -325,6 +343,7 @@ func shutdownServer(
 	srv *http.Server,
 	bgWG *sync.WaitGroup,
 	ctrl *controlBundle,
+	closeNacos func(),
 	logger *slog.Logger,
 ) {
 	cancelBG()
@@ -351,9 +370,12 @@ func shutdownServer(
 		_ = srv.Close()
 	}
 
-	// 等待后台沙箱清理协程彻底退出后再以独立超时预算关闭 Registry（存储关闭由 runServer defer 兜底）。
+	// 等待后台沙箱清理协程彻底退出后再以独立超时预算关闭 Registry 与 Nacos 客户端（存储关闭由 runServer defer 兜底）。
 	bgWG.Wait()
 	closeControlPlane(ctrl)
+	if closeNacos != nil {
+		closeNacos()
+	}
 }
 
 func closeControlPlane(ctrl *controlBundle) {
@@ -413,34 +435,71 @@ func resolveOffload(cfg config.Config, deps serverDeps) (storage.OffloadService,
 		return deps.Offload, nil
 	}
 	if strings.TrimSpace(cfg.OSS.Endpoint) != "" {
-		return nil, errors.New("oss is configured in server config, but production OSS ObjectClient adapter is pending #67")
+		// 传 nil 使用独立标准客户端，严禁传入 SSRF protectedClient（受控基础设施网段默认在黑名单内）。
+		offload, err := storage.NewOSSOffloadRepo(cfg.OSS, nil)
+		if err != nil {
+			return nil, fmt.Errorf("init oss offload repo: %w", err)
+		}
+		return offload, nil
 	}
 	return nil, nil
 }
 
-func resolveNacos(cfg config.Config, deps serverDeps) (registry.ConfigClient, registry.SkillRegistryClient, error) {
+func resolveNacos(cfg config.Config, deps serverDeps) (registry.ConfigClient, registry.SkillRegistryClient, func(), error) {
 	if deps.ConfigClient != nil || deps.SkillClient != nil {
-		return deps.ConfigClient, deps.SkillClient, nil
+		return deps.ConfigClient, deps.SkillClient, nil, nil
 	}
 	if strings.TrimSpace(cfg.Nacos.ServerAddr) != "" {
-		return nil, nil, errors.New("nacos is configured in server config, but production Nacos client adapters are pending #69")
+		cfgClient, err := registry.NewNacosConfigClient(cfg.Nacos)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("init nacos config client: %w", err)
+		}
+		skillClient, err := registry.NewNacos3xSkillClient(cfg.Nacos, nil)
+		if err != nil {
+			cfgClient.Close()
+			return nil, nil, nil, fmt.Errorf("init nacos skill client: %w", err)
+		}
+		return cfgClient, skillClient, cfgClient.Close, nil
 	}
-	return nil, nil, nil
+	return nil, nil, nil, nil
 }
 
-func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps) (runtime.WorkspaceProvider, staleAccountCleaner, error) {
+func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps, logger *slog.Logger) (runtime.WorkspaceProvider, staleAccountCleaner, error) {
 	if deps.WorkspaceProvider != nil || deps.SandboxCleaner != nil {
 		return deps.WorkspaceProvider, deps.SandboxCleaner, nil
 	}
-	if strings.TrimSpace(cfg.Sandbox.ShellBerth.BaseURL) == "" {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	switch cfg.Sandbox.Provider {
+	case config.SandboxProviderNone:
 		return nil, nil, nil
+	case config.SandboxProviderLocal:
+		wsProvider, err := sandbox.NewLocalWorkspaceProvider(cfg.Sandbox.Local)
+		if err != nil {
+			return nil, nil, fmt.Errorf("init local sandbox provider: %w", err)
+		}
+		rootDir := cfg.Sandbox.Local.RootDir
+		if rootDir == "" {
+			rootDir = filepath.Join(os.TempDir(), "magent-sandbox")
+		} else if abs, absErr := filepath.Abs(filepath.Clean(rootDir)); absErr == nil {
+			rootDir = abs
+		}
+		logger.Warn(
+			"local sandbox enabled without container isolation; intended for development and testing only",
+			"root_dir", rootDir,
+		)
+		return wsProvider, nil, nil
+	case config.SandboxProviderShellBerth:
+		sandboxClient := &http.Client{Timeout: cfg.Sandbox.ShellBerth.Timeout}
+		wsProvider, err := sandbox.NewShellBerthProvider(cfg.Sandbox.ShellBerth, st, sandboxClient)
+		if err != nil {
+			return nil, nil, fmt.Errorf("init sandbox provider: %w", err)
+		}
+		return wsProvider, wsProvider, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported sandbox provider %q", cfg.Sandbox.Provider)
 	}
-	sandboxClient := &http.Client{Timeout: cfg.Sandbox.ShellBerth.Timeout}
-	wsProvider, err := sandbox.NewShellBerthProvider(cfg.Sandbox.ShellBerth, st, sandboxClient)
-	if err != nil {
-		return nil, nil, fmt.Errorf("init sandbox provider: %w", err)
-	}
-	return wsProvider, wsProvider, nil
 }
 
 func runSandboxCleanupLoop(ctx context.Context, cleaner staleAccountCleaner, idleDays int, interval time.Duration, nowFn func() time.Time, logger *slog.Logger) {

@@ -32,6 +32,7 @@ var (
 	ErrProfileUnavailable = errors.New("registry: agent profile unavailable")
 	ErrMCPUnavailable     = errors.New("registry: mcp unavailable")
 	ErrNotReady           = errors.New("registry: not ready")
+	ErrModelSyncFailed    = errors.New("registry: model sync failed")
 )
 
 const (
@@ -208,8 +209,10 @@ type ToolSummary = CapabilitySummary
 type AppRegistry struct {
 	deps RegistryDependencies
 
-	catalogMu sync.RWMutex
-	catalog   *config.ModelCatalog
+	catalogMu    sync.RWMutex
+	catalog      *config.ModelCatalog
+	syncedModels map[string][]config.ModelDefinition
+	syncMu       sync.Mutex
 
 	skillCache   *skillCache
 	ownsCacheDir bool
@@ -249,6 +252,7 @@ func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
 		hub:          newListenHub(deps.ConfigClient),
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
+		syncedModels: make(map[string][]config.ModelDefinition),
 		apps:         make(map[string]*appSlot),
 		retired:      make(map[*runtimeEntry]struct{}),
 		nowFn:        time.Now,
@@ -298,6 +302,7 @@ func (r *AppRegistry) Start(ctx context.Context) error {
 	if _, err := r.ensureCatalog(); err != nil {
 		return err
 	}
+	r.coldSyncModels(ctx)
 	if r.deps.Store != nil {
 		apps, err := r.deps.Store.ListActiveApps(ctx)
 		if err != nil {

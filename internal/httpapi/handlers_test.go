@@ -26,6 +26,7 @@ type mockControl struct {
 	listAppsFn       func(context.Context, storage.AppFilter) ([]storage.AppView, int, error)
 	patchAppFn       func(context.Context, string, registry.PatchAppInput) (storage.AppView, error)
 	rotateAppTokenFn func(context.Context, string) (registry.RotateTokenResult, error)
+	syncModelsFn     func(context.Context) (registry.ModelSyncResult, error)
 	listConfigsFn    func(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error)
 	createConfigFn   func(context.Context, string, registry.CreateConfigInput) (registry.ConfigCreateResult, error)
 	activateConfigFn func(context.Context, string, int64) (registry.ActivateConfigResult, error)
@@ -60,6 +61,13 @@ func (m *mockControl) RotateAppToken(ctx context.Context, appID string) (registr
 		return registry.RotateTokenResult{}, registry.ErrNotImplemented
 	}
 	return m.rotateAppTokenFn(ctx, appID)
+}
+
+func (m *mockControl) SyncModels(ctx context.Context) (registry.ModelSyncResult, error) {
+	if m.syncModelsFn == nil {
+		return registry.ModelSyncResult{}, registry.ErrNotImplemented
+	}
+	return m.syncModelsFn(ctx)
 }
 func (m *mockControl) ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error) {
 	if m.listConfigsFn == nil {

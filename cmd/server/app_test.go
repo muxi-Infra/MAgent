@@ -263,6 +263,9 @@ func (noopControl) PatchApp(context.Context, string, registry.PatchAppInput) (st
 func (noopControl) RotateAppToken(context.Context, string) (registry.RotateTokenResult, error) {
 	return registry.RotateTokenResult{}, registry.ErrNotImplemented
 }
+func (noopControl) SyncModels(context.Context) (registry.ModelSyncResult, error) {
+	return registry.ModelSyncResult{}, registry.ErrNotImplemented
+}
 func (noopControl) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error) {
 	return nil, nil, 0, registry.ErrNotImplemented
 }

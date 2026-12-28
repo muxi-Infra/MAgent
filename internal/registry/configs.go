@@ -731,8 +731,8 @@ func (r *AppRegistry) compileProfiles(
 		if _, exists := catalog.Find(string(providerID), string(modelID)); !exists {
 			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s references unknown model %s/%s", ErrConfigValidation, name, providerID, modelID)
 		}
-		if cred, ok := app.ProviderConfigs[string(providerID)]; !ok || strings.TrimSpace(cred.APIKey) == "" {
-			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s missing api_key in provider_configs[%q]", ErrConfigValidation, name, providerID)
+		if !r.hasProviderAPIKey(app, string(providerID)) {
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s missing api_key in provider_configs[%q] and platform providers[%q]", ErrConfigValidation, name, providerID, providerID)
 		}
 		if enforceAllowedModels && len(app.AllowedModels) > 0 {
 			fullModel := fmt.Sprintf("%s/%s", providerID, modelID)
@@ -787,7 +787,7 @@ func (r *AppRegistry) compileProfiles(
 }
 
 func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App, cfgRecord storage.AppConfig, opts buildOptions) (*builtRuntime, error) {
-	catalog, err := r.ensureCatalog()
+	catalog, err := r.effectiveCatalog()
 	if err != nil {
 		return nil, err
 	}
@@ -849,11 +849,13 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		LazyWorkspace:     true,
 		PromptHandler:     r.deps.PromptHandler,
 		GetAPIKey: func(_ context.Context, provider ai.ProviderID) (string, error) {
-			cred, ok := credsCopy[string(provider)]
-			if !ok || strings.TrimSpace(cred.APIKey) == "" {
-				return "", fmt.Errorf("registry: missing api_key for provider %q", provider)
+			if cred, ok := credsCopy[string(provider)]; ok && strings.TrimSpace(cred.APIKey) != "" {
+				return cred.APIKey, nil
 			}
-			return cred.APIKey, nil
+			if pc, ok := r.deps.Config.Providers[string(provider)]; ok && strings.TrimSpace(pc.APIKey) != "" {
+				return pc.APIKey, nil
+			}
+			return "", fmt.Errorf("registry: missing api_key for provider %q", provider)
 		},
 		MCPServers: mcpConfigs,
 	})
@@ -921,15 +923,28 @@ func (r *AppRegistry) buildAppModels(catalog *config.ModelCatalog, app storage.A
 
 	models := ai.NewModels(ai.ModelsOptions{Providers: providerList})
 	for _, def := range catalog.Models {
-		aiModel := convertModelDef(def)
-		if cred, ok := app.ProviderConfigs[def.Provider]; ok && strings.TrimSpace(cred.BaseURL) != "" {
-			aiModel.BaseURL = strings.TrimSpace(cred.BaseURL)
+		// 平台托管网关统一提供协议与默认地址；业务 provider_configs.base_url 优先级最高。
+		if pc, ok := r.deps.Config.Providers[def.Provider]; ok {
+			def.API = pc.API
+			def.BaseURL = pc.BaseURL
 		}
+		if cred, ok := app.ProviderConfigs[def.Provider]; ok && strings.TrimSpace(cred.BaseURL) != "" {
+			def.BaseURL = strings.TrimSpace(cred.BaseURL)
+		}
+		aiModel := convertModelDef(def)
 		if err := models.Register(aiModel); err != nil {
 			return nil, fmt.Errorf("registry: register model %s/%s: %w", def.Provider, def.ID, err)
 		}
 	}
 	return models, nil
+}
+
+func (r *AppRegistry) hasProviderAPIKey(app storage.App, provider string) bool {
+	if cred, ok := app.ProviderConfigs[provider]; ok && strings.TrimSpace(cred.APIKey) != "" {
+		return true
+	}
+	pc, ok := r.deps.Config.Providers[provider]
+	return ok && strings.TrimSpace(pc.APIKey) != ""
 }
 
 func convertModelDef(def config.ModelDefinition) *ai.Model {

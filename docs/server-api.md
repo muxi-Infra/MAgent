@@ -130,7 +130,7 @@ sequenceDiagram
 ### 3.1 开通业务线
 
 - **方法与路径**：`POST /admin/v1/apps`
-- **说明**：创建业务档案并一次性返回明文 `app_token`（服务端仅存 SHA-256 哈希）。业务提交的大模型 `provider_configs` 与下游 MCP 服务间认证凭据 `mcp_configs` 均由中台使用主密钥加密落库（密文带 `v1:` 版本前缀），严禁通过环境变量占位符读取宿主机密钥。
+- **说明**：创建业务档案并一次性返回明文 `app_token`（服务端仅存 SHA-256 哈希）。`provider_configs` 为可选字段（不传则自动使用平台 `server.yaml` 托管的全局网关凭据，传入则作为该业务线的专属覆盖）。业务提交的大模型 `provider_configs` 与下游 MCP 服务间认证凭据 `mcp_configs` 均由中台使用主密钥加密落库（密文带 `v1:` 版本前缀），严禁通过环境变量占位符读取宿主机密钥。
 - **请求体**：
 
 ```json
@@ -255,6 +255,25 @@ sequenceDiagram
 }
 ```
 
+### 3.5 手动同步平台模型目录
+
+- **方法与路径**：`POST /admin/v1/models/sync`
+- **说明**：立即从所有配置了 `syncModels: true` 的平台托管网关（`/v1/models`）拉取最新可用模型 ID，结合本地 `models.yaml` 规格字典与网关默认窗口完成规格匹配，更新平台内存模型目录并刷新受影响业务线的 `*ai.Models`。若上游网关不可达，返回同步失败明细并保持现有有效目录不变。
+- **响应**（`200 OK`）：
+
+```json
+{
+	"providers": {
+		"mu-xi": {
+			"synced": 25,
+			"matched_catalog": 18,
+			"fallback_default": 7
+		}
+	},
+	"synced_at": "2026-12-28T14:40:00Z"
+}
+```
+
 ---
 
 ## 4. 业务配置与运行状态接口（`/v1/configs`, `/v1/runtime/status`）
@@ -321,7 +340,7 @@ sequenceDiagram
 - **阻断性预检规则（失败返回 `422` 或 `403`）**：
   1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`schemaSource`、`skillSources`）必须全部在 `allowed_nacos_groups` 内，否则返回 `403 forbidden`。
   2. **MCP 协议与 Schema 校验**：仅允许 `transport: http`（禁用 `stdio`、`sse`），`url` 须通过 SSRF 白名单校验；每个 `mcpServers.<alias>` 必须内联声明 `tools` Schema 列表或绑定有效的 Nacos `schemaSource`；`forwardHeaders` 严禁包含 `Authorization`。
-  3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须同时存在于平台模型目录、业务 `provider_configs` 与 `allowed_models`；禁止自定义工具占用全局保留名（`load_skill`、`read_offload`、`grep_offload`）及开启 `sandbox: true` 时的沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）；禁用本地文件路径字段 `systemPromptFile` 与 `from: file`。
+  3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须同时存在于平台有效模型目录（含网关 `/v1/models` 同步模型与 `models.yaml` 静态模型）及 `allowed_models`，且平台全局 `providers` 或业务 `provider_configs` 至少有一方为该 `provider` 提供有效 `api_key`；禁止自定义工具占用全局保留名（`load_skill`、`read_offload`、`grep_offload`）及开启 `sandbox: true` 时的沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）；禁用本地文件路径字段 `systemPromptFile` 与 `from: file`。
   4. **Skill 存在性与按需同步**：公共与私有 Skill 禁止重名；若本地缓存缺失配置引用的 Skill，预检自动触发一次 Nacos Skill Registry 同步拉取，仍不存在则返回 `422`。
   5. **激活期连通性探针**：当 `activate: true` 时，并行探测所有 MCP Server 连通性；任一 `optional: false` MCP 探针失败将直接阻断激活并返回 `422 config_validation_failed`。
 - **响应**（`201 Created`）：

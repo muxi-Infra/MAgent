@@ -57,6 +57,7 @@
 
 - [ ] 实现 `inline`（MySQL）与 `nacos` 双配置源加载，校验 `nacos_group` 必须命中 `platform_apps.allowed_nacos_groups`。
 - [ ] 接入 Nacos `ListenConfig` 实时监听 `runtime.yaml`、`systemPromptSource` 与 MCP `schemaSource` 变更；按 `app_id` 合并平台 `models.yaml` 与业务 `provider_configs` 构建独立 `*ai.Models`（不在目录层按 `allowed_models` 裁剪）。
+- [ ] 支持平台级托管网关 `providers`（默认 `apiKey`、`baseUrl`、`api` 与默认上下文窗口回退，业务 `provider_configs` 改为可选覆盖）、`models.yaml` 规格字典匹配，以及冷启动 / `POST /admin/v1/models/sync` 拉取 `/v1/models`（失败时降级用本地 `models.yaml` 或缓存目录兜底，不阻塞启动）。
 - [ ] 实现 `Nacos3xSkillAdapter`：
   - 宿主机物理缓存按 `(namespace, group, skill_name, version_hash)` 全局去重落盘为只读不可变目录，配合 `singleflight` 消除并发重复下载。
   - 在流量入口按 5 分钟 TTL 触发后台异步版本检查（stale-while-revalidate），并在配置预检发现缺失 Skill 时同步按需拉取一次。

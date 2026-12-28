@@ -452,6 +452,9 @@ func (c *e2eControlPlane) RotateAppToken(ctx context.Context, appID string) (reg
 	}
 	return registry.RotateTokenResult{AppID: appID, AppToken: plain, RotatedAt: now}, nil
 }
+func (c *e2eControlPlane) SyncModels(context.Context) (registry.ModelSyncResult, error) {
+	return registry.ModelSyncResult{Providers: map[string]registry.ProviderModelSyncStats{}, SyncedAt: time.Now().UTC()}, nil
+}
 func (c *e2eControlPlane) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error) {
 	return []storage.AppConfigSummary{}, nil, 0, nil
 }

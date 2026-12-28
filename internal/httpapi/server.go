@@ -67,6 +67,7 @@ type ControlPlane interface {
 	ListApps(ctx context.Context, filter storage.AppFilter) ([]storage.AppView, int, error)
 	PatchApp(ctx context.Context, appID string, in registry.PatchAppInput) (storage.AppView, error)
 	RotateAppToken(ctx context.Context, appID string) (registry.RotateTokenResult, error)
+	SyncModels(ctx context.Context) (registry.ModelSyncResult, error)
 
 	ListConfigs(ctx context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, *int64, int, error)
 	CreateConfig(ctx context.Context, appID string, in registry.CreateConfigInput) (registry.ConfigCreateResult, error)
@@ -150,6 +151,7 @@ func NewHandler(deps Dependencies) http.Handler {
 		admin.GET("/apps", s.handleListApps)
 		admin.PATCH("/apps/:app_id", s.handlePatchApp)
 		admin.POST("/apps/:app_id/rotate-token", s.handleRotateAppToken)
+		admin.POST("/models/sync", s.handleSyncModels)
 	}
 
 	appReadOnly := r.Group("/v1", auth.AppMiddleware(deps.AppLookup, false))
@@ -481,6 +483,7 @@ var domainErrorTable = []mappedError{
 	{target: registry.ErrProfileUnavailable, status: http.StatusConflict, code: errCodeAgentProfileUnavailable},
 	{target: registry.ErrMCPUnavailable, status: http.StatusServiceUnavailable, code: errCodeMCPUnavailable},
 	{target: registry.ErrNotReady, status: http.StatusServiceUnavailable, code: errCodeServiceUnavailable},
+	{target: registry.ErrModelSyncFailed, status: http.StatusInternalServerError, code: errCodeInternalError},
 	{target: service.ErrNotImplemented, status: http.StatusNotImplemented, code: errCodeNotImplemented},
 	{target: service.ErrInvalidArgument, status: http.StatusBadRequest, code: errCodeInvalidArgument},
 	{target: service.ErrForbidden, status: http.StatusForbidden, code: errCodeForbidden},

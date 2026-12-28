@@ -46,6 +46,8 @@ const (
 	defaultTelemetryMaxAttrBytes  = 32768
 	defaultTelemetryExportTimeout = 5 * time.Second
 	defaultTelemetryMaxQueueSize  = 2048
+	defaultProviderContextWindow  = 128000
+	defaultProviderMaxTokens      = 16384
 )
 
 const (
@@ -152,74 +154,34 @@ type LimitsConfig struct {
 	UserSandboxConcurrentRuns int           `yaml:"userSandboxConcurrentRuns"`
 }
 
-// TelemetryConfig 描述 OpenTelemetry 分布式追踪配置（兼容 CozeLoop / 通用 OTLP/HTTP 后端）。
-type TelemetryConfig struct {
-	Enabled            bool              `yaml:"enabled"`
-	ServiceName        string            `yaml:"serviceName"`
-	OTLPTracesEndpoint string            `yaml:"otlpTracesEndpoint"`
-	OTLPHeaders        map[string]string `yaml:"otlpHeaders" json:"-"`
-	SampleRatio        *float64          `yaml:"sampleRatio"`
-	ContentCapture     string            `yaml:"contentCapture"`
-	MaxAttributeBytes  int               `yaml:"maxAttributeBytes"`
-	ExportTimeout      time.Duration     `yaml:"exportTimeout"`
-	MaxQueueSize       int               `yaml:"maxQueueSize"`
-}
-
-func (t TelemetryConfig) EffectiveServiceName() string {
-	if s := strings.TrimSpace(t.ServiceName); s != "" {
-		return s
-	}
-	return defaultTelemetryServiceName
-}
-
-func (t TelemetryConfig) EffectiveSampleRatio() float64 {
-	if t.SampleRatio == nil {
-		return 1.0
-	}
-	return *t.SampleRatio
-}
-
-func (t TelemetryConfig) EffectiveContentCapture() string {
-	if s := strings.TrimSpace(t.ContentCapture); s != "" {
-		return s
-	}
-	return defaultTelemetryContentMode
-}
-
-func (t TelemetryConfig) EffectiveMaxAttributeBytes() int {
-	if t.MaxAttributeBytes > 0 {
-		return t.MaxAttributeBytes
-	}
-	return defaultTelemetryMaxAttrBytes
-}
-
-func (t TelemetryConfig) EffectiveExportTimeout() time.Duration {
-	if t.ExportTimeout > 0 {
-		return t.ExportTimeout
-	}
-	return defaultTelemetryExportTimeout
-}
-
-func (t TelemetryConfig) EffectiveMaxQueueSize() int {
-	if t.MaxQueueSize > 0 {
-		return t.MaxQueueSize
-	}
 	return defaultTelemetryMaxQueueSize
+}
+
+// ProviderConfig 描述平台托管的大模型统一网关配置。
+// 平台级凭据作为业务 provider_configs 的默认回退，syncModels 开启时从网关 /v1/models 动态发现模型。
+type ProviderConfig struct {
+	API                  string `yaml:"api"`
+	BaseURL              string `yaml:"baseUrl"`
+	APIKey               string `yaml:"apiKey" json:"-"`
+	SyncModels           bool   `yaml:"syncModels"`
+	DefaultContextWindow int    `yaml:"defaultContextWindow"`
+	DefaultMaxTokens     int    `yaml:"defaultMaxTokens"`
 }
 
 // Config 描述中台进程启动所需的平台级静态配置。
 type Config struct {
-	Server          ServerConfig    `yaml:"server"`
-	MySQL           MySQLConfig     `yaml:"mysql"`
-	Nacos           NacosConfig     `yaml:"nacos"`
-	OSS             OSSConfig       `yaml:"oss"`
-	Sandbox         SandboxConfig   `yaml:"sandbox"`
-	SSRF            SSRFConfig      `yaml:"ssrf"`
-	Limits          LimitsConfig    `yaml:"limits"`
-	Telemetry       TelemetryConfig `yaml:"telemetry"`
-	ModelsFile      string          `yaml:"modelsFile"`
-	DefaultProvider string          `yaml:"defaultProvider"`
-	DefaultModel    string          `yaml:"defaultModel"`
+	Server          ServerConfig              `yaml:"server"`
+	MySQL           MySQLConfig               `yaml:"mysql"`
+	Nacos           NacosConfig               `yaml:"nacos"`
+	OSS             OSSConfig                 `yaml:"oss"`
+	Sandbox         SandboxConfig             `yaml:"sandbox"`
+	SSRF            SSRFConfig                `yaml:"ssrf"`
+	Limits          LimitsConfig              `yaml:"limits"`
+	Telemetry       TelemetryConfig           `yaml:"telemetry"`
+	Providers       map[string]ProviderConfig `yaml:"providers"`
+	ModelsFile      string                    `yaml:"modelsFile"`
+	DefaultProvider string                    `yaml:"defaultProvider"`
+	DefaultModel    string                    `yaml:"defaultModel"`
 }
 
 // Default 返回带默认值的配置对象。
@@ -287,6 +249,26 @@ func (c *Config) ApplyDefaults() {
 	if strings.TrimSpace(c.ModelsFile) == "" {
 		c.ModelsFile = defaultModelsFile
 	}
+	c.applyProviderDefaults()
+}
+
+// applyProviderDefaults 只在字段缺省（零值）时回填网关默认窗口，负值留给 Validate 拒绝。
+func (c *Config) applyProviderDefaults() {
+	if len(c.Providers) == 0 {
+		return
+	}
+	// 复制 map 后再回写，避免 ApplyDefaults 修改调用方共享的 map。
+	cloned := make(map[string]ProviderConfig, len(c.Providers))
+	for name, p := range c.Providers {
+		if p.DefaultContextWindow == 0 {
+			p.DefaultContextWindow = defaultProviderContextWindow
+		}
+		if p.DefaultMaxTokens == 0 {
+			p.DefaultMaxTokens = defaultProviderMaxTokens
+		}
+		cloned[name] = p
+	}
+	c.Providers = cloned
 }
 
 // Validate 校验全局配置的必填边界与合法性（阻止未经 ApplyDefaults 初始化的零值配置通过校验）。
@@ -380,6 +362,34 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: invalid telemetry.contentCapture %q", c.Telemetry.ContentCapture)
 	}
+	if err := validateProviders(c.Providers); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateProviders(providers map[string]ProviderConfig) error {
+	for name, p := range providers {
+		if !ValidModelID(name, 64) {
+			return fmt.Errorf("config: invalid provider name %q", name)
+		}
+		switch p.API {
+		case "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai":
+		default:
+			return fmt.Errorf("config: providers.%s.api is invalid", name)
+		}
+		if !validHTTPURL(p.BaseURL) || strings.ContainsAny(p.BaseURL, "?#") {
+			return fmt.Errorf("config: providers.%s.baseUrl is invalid", name)
+		}
+		if p.APIKey != "" {
+			if strings.TrimSpace(p.APIKey) != p.APIKey || !utf8.ValidString(p.APIKey) || strings.IndexFunc(p.APIKey, unicode.IsControl) >= 0 {
+				return fmt.Errorf("config: providers.%s.apiKey is invalid", name)
+			}
+		}
+		if p.DefaultContextWindow <= 0 || p.DefaultMaxTokens <= 0 || p.DefaultMaxTokens > p.DefaultContextWindow {
+			return fmt.Errorf("config: providers.%s requires positive defaultContextWindow and defaultMaxTokens <= defaultContextWindow", name)
+		}
+	}
 	return nil
 }
 
@@ -434,6 +444,12 @@ func (c *Config) expandStringFields() {
 	for k, v := range c.Telemetry.OTLPHeaders {
 		c.Telemetry.OTLPHeaders[k] = os.ExpandEnv(v)
 	}
+	for name, p := range c.Providers {
+		p.API = os.ExpandEnv(p.API)
+		p.BaseURL = os.ExpandEnv(p.BaseURL)
+		p.APIKey = os.ExpandEnv(p.APIKey)
+		c.Providers[name] = p
+	}
 	for _, f := range fields {
 		if *f != "" {
 			*f = os.ExpandEnv(*f)
@@ -462,6 +478,7 @@ func Load(path string) (Config, error) {
 	if !decodeSingleYAML(raw, &cfg) {
 		return Config{}, fmt.Errorf("config: invalid server YAML")
 	}
+	cfg.applyProviderDefaults()
 	cfg.expandStringFields()
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -654,6 +671,43 @@ func (c Config) EffectiveSSRF() SSRFConfig {
 	}
 	addHostIP(extractEndpointHost(c.Sandbox.ShellBerth.BaseURL))
 	addHostIP(extractEndpointHost(c.OSS.Endpoint))
+
+	// 平台托管网关属于平台级可信出站目标，自动加入 SSRF 放行集合，业务无需重复配置。
+	allowedDomains := make(map[string]struct{}, len(out.AllowedDomains))
+	for _, domain := range out.AllowedDomains {
+		allowedDomains[strings.ToLower(strings.TrimSuffix(domain, "."))] = struct{}{}
+	}
+	allowedPrefixes := make(map[string]struct{}, len(out.AllowedCIDRs))
+	for _, raw := range out.AllowedCIDRs {
+		allowedPrefixes[raw] = struct{}{}
+	}
+	providerNames := make([]string, 0, len(c.Providers))
+	for name := range c.Providers {
+		providerNames = append(providerNames, name)
+	}
+	slices.Sort(providerNames)
+	for _, name := range providerNames {
+		host := strings.TrimSpace(extractEndpointHost(c.Providers[name].BaseURL))
+		if host == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+			prefix := netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()).String()
+			if _, ok := allowedPrefixes[prefix]; !ok {
+				allowedPrefixes[prefix] = struct{}{}
+				out.AllowedCIDRs = append(out.AllowedCIDRs, prefix)
+			}
+			continue
+		}
+		domain := strings.ToLower(strings.TrimSuffix(host, "."))
+		if !ValidDomainRule(domain) {
+			continue
+		}
+		if _, ok := allowedDomains[domain]; !ok {
+			allowedDomains[domain] = struct{}{}
+			out.AllowedDomains = append(out.AllowedDomains, domain)
+		}
+	}
 	return out
 }
 

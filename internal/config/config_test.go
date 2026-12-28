@@ -105,6 +105,8 @@ func TestServerDefaultsAndExample(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MAGENT_MASTER_KEY", "example-secret")
+	t.Setenv("MAGENT_GATEWAY_BASE_URL", "https://llm-gw.internal/v1")
+	t.Setenv("MAGENT_GATEWAY_API_KEY", "example-gateway-key")
 	for _, key := range []string{"OSS_ENDPOINT", "OSS_BUCKET", "OSS_REGION", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET",
 		"NACOS_USERNAME", "NACOS_PASSWORD", "NACOS_ACCESS_KEY", "NACOS_SECRET_KEY", "SHELLBERTH_BASE_URL"} {
 		t.Setenv(key, "")
@@ -116,6 +118,9 @@ func TestServerDefaultsAndExample(t *testing.T) {
 	if cfg.Server.MasterKey != "example-secret" || cfg.DefaultProvider != "openai" || cfg.DefaultModel != "gpt-4o-mini" ||
 		cfg.Limits.MaxTurns != 24 || cfg.Limits.MaxToolCalls != 48 {
 		t.Fatal("missing example settings")
+	}
+	if gw, ok := cfg.Providers["mu-xi"]; !ok || gw.BaseURL != "https://llm-gw.internal/v1" || gw.APIKey != "example-gateway-key" || !gw.SyncModels {
+		t.Fatalf("missing example provider settings: %+v", gw)
 	}
 	for _, c := range []Config{Default(), cfg} {
 		if c.Server.Timezone != "Asia/Shanghai" || c.Server.ActiveKeyVersion != "v1" ||

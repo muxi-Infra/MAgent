@@ -104,6 +104,21 @@ func (s *server) handleRotateAppToken(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
+func (s *server) handleSyncModels(c *gin.Context) {
+	if !s.requireControl(c) {
+		return
+	}
+	res, err := s.deps.Control.SyncModels(c.Request.Context())
+	if err != nil {
+		s.writeDomainError(c, err)
+		return
+	}
+	if res.Providers == nil {
+		res.Providers = map[string]registry.ProviderModelSyncStats{}
+	}
+	c.JSON(http.StatusOK, res)
+}
+
 func normalizeAppViews(items []storage.AppView) []storage.AppView {
 	if len(items) == 0 {
 		return []storage.AppView{}

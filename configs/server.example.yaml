@@ -26,7 +26,8 @@ nacos:
   skillTTL: 5m
 
 oss:
-  # 支持 S3 兼容协议；七牛云 Kodo 示例：endpoint 填 https://s3.cn-east-1.qiniucs.com，region 填对应区域如 cn-east-1。
+  # 支持 S3 兼容协议；七牛云 Kodo 示例：endpoint 填 https://s3.cn-east-1.qiniucs.com，
+  # region 填对应区域如 cn-east-1。
   endpoint: "${OSS_ENDPOINT}"
   bucket: "${OSS_BUCKET}"
   region: "${OSS_REGION}"
@@ -49,6 +50,16 @@ sandbox:
     # 留空时默认在系统临时目录下创建 magent-sandbox 子目录。
     rootDir: ""
     timeout: 30s
+
+providers:
+  # 平台托管的大模型统一网关：作为业务 provider_configs 的默认回退，并可从 /v1/models 自动同步模型目录。
+  mu-xi:
+    api: openai-completions
+    baseUrl: "${MAGENT_GATEWAY_BASE_URL}"
+    apiKey: "${MAGENT_GATEWAY_API_KEY}"
+    syncModels: true
+    defaultContextWindow: 128000
+    defaultMaxTokens: 16384
 
 ssrf:
   allowedDomains: [api.openai.com, api.deepseek.com]

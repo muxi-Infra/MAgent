@@ -418,7 +418,8 @@ func readBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 func parseNacosHTTPBaseURLs(serverAddr string) ([]string, error) {
-	servers, err := parseNacosServerConfigs(serverAddr)
+	// Skill Registry 仅使用 HTTP Open API，不受 Nacos Config gRPC (+1000) 端口偏移上限限制。
+	servers, err := parseNacosEndpointConfigs(serverAddr, false)
 	if err != nil {
 		return nil, err
 	}

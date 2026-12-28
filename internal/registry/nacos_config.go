@@ -188,6 +188,10 @@ func (c *NacosConfigClient) Close() {
 }
 
 func parseNacosServerConfigs(serverAddr string) ([]constant.ServerConfig, error) {
+	return parseNacosEndpointConfigs(serverAddr, true)
+}
+
+func parseNacosEndpointConfigs(serverAddr string, requireGRPCOffset bool) ([]constant.ServerConfig, error) {
 	var out []constant.ServerConfig
 	for _, item := range strings.Split(strings.TrimSpace(serverAddr), ",") {
 		item = strings.TrimSpace(item)
@@ -226,16 +230,18 @@ func parseNacosServerConfigs(serverAddr string) ([]constant.ServerConfig, error)
 		if strings.TrimSpace(host) == "" {
 			return nil, fmt.Errorf("%w: empty nacos host in %q", ErrInvalidArgument, item)
 		}
-		if port+nacosGRPCOffset > 65535 {
-			return nil, fmt.Errorf("%w: nacos grpc port (%d) exceeds 65535 for %q", ErrInvalidArgument, port+nacosGRPCOffset, item)
-		}
-
-		out = append(out, *constant.NewServerConfig(
-			host, port,
+		opts := []constant.ServerOption{
 			constant.WithScheme(scheme),
 			constant.WithContextPath(contextPath),
-			constant.WithGrpcPort(port+nacosGRPCOffset),
-		))
+		}
+		if requireGRPCOffset {
+			if port+nacosGRPCOffset > 65535 {
+				return nil, fmt.Errorf("%w: nacos grpc port (%d) exceeds 65535 for %q", ErrInvalidArgument, port+nacosGRPCOffset, item)
+			}
+			opts = append(opts, constant.WithGrpcPort(port+nacosGRPCOffset))
+		}
+
+		out = append(out, *constant.NewServerConfig(host, port, opts...))
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%w: nacos.serverAddr is required", ErrInvalidArgument)

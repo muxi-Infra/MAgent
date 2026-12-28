@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,22 +35,38 @@ import (
 type e2ePlatformStore struct {
 	mu           sync.Mutex
 	apps         map[string]storage.App
+	configs      map[string]map[int64]storage.AppConfig
+	snapshots    map[string]storage.AppSnapshot
 	sessions     map[string]storage.SessionRecord
 	runs         map[string]storage.RunRecord
 	dailyUsage   map[string]int64
 	usageLogs    []storage.UsageLog
 	approvalLogs []storage.ApprovalLog
+	nextConfigID int64
 	sessionMem   store.Factory
 }
 
 func newE2EPlatformStore() *e2ePlatformStore {
 	return &e2ePlatformStore{
 		apps:       make(map[string]storage.App),
+		configs:    make(map[string]map[int64]storage.AppConfig),
+		snapshots:  make(map[string]storage.AppSnapshot),
 		sessions:   make(map[string]storage.SessionRecord),
 		runs:       make(map[string]storage.RunRecord),
 		dailyUsage: make(map[string]int64),
 		sessionMem: memory.NewFactory(),
 	}
+}
+
+func (s *e2ePlatformStore) hasApprovalDecision(toolCallID string, decision storage.ApprovalDecision) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, entry := range s.approvalLogs {
+		if entry.ToolCallID == toolCallID && entry.Decision == decision {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *e2ePlatformStore) Ping(context.Context) error { return nil }
@@ -82,12 +99,60 @@ func (s *e2ePlatformStore) GetAppByTokenHash(_ context.Context, tokenHash string
 	}
 	return storage.App{}, storage.ErrNotFound
 }
-func (s *e2ePlatformStore) ListActiveApps(context.Context) ([]storage.App, error) { return nil, nil }
-func (s *e2ePlatformStore) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
-	return nil, 0, nil
+func (s *e2ePlatformStore) ListActiveApps(context.Context) ([]storage.App, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []storage.App
+	for _, app := range s.apps {
+		if app.Status == storage.AppStatusActive {
+			out = append(out, app)
+		}
+	}
+	return out, nil
 }
-func (s *e2ePlatformStore) PatchApp(context.Context, string, storage.AppPatch) (storage.AppView, error) {
-	return storage.AppView{}, nil
+func (s *e2ePlatformStore) ListApps(_ context.Context, filter storage.AppFilter) ([]storage.AppView, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var matched []storage.App
+	for _, app := range s.apps {
+		if filter.Status != nil && app.Status != *filter.Status {
+			continue
+		}
+		matched = append(matched, app)
+	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].AppID < matched[j].AppID })
+	total := len(matched)
+	page, pageSize := filter.Page, filter.PageSize
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	start := (page - 1) * pageSize
+	if start >= total {
+		return []storage.AppView{}, total, nil
+	}
+	end := min(start+pageSize, total)
+	out := make([]storage.AppView, 0, end-start)
+	for _, app := range matched[start:end] {
+		out = append(out, storage.BuildAppView(app))
+	}
+	return out, total, nil
+}
+func (s *e2ePlatformStore) PatchApp(_ context.Context, appID string, patch storage.AppPatch) (storage.AppView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	app, ok := s.apps[appID]
+	if !ok {
+		return storage.AppView{}, storage.ErrNotFound
+	}
+	if patch.Status != nil {
+		app.Status = *patch.Status
+	}
+	app.UpdatedAt = patch.UpdatedAt
+	s.apps[appID] = app
+	return storage.BuildAppView(app), nil
 }
 func (s *e2ePlatformStore) RotateAppToken(_ context.Context, appID, newHash string, at time.Time) error {
 	s.mu.Lock()
@@ -101,20 +166,89 @@ func (s *e2ePlatformStore) RotateAppToken(_ context.Context, appID, newHash stri
 	s.apps[appID] = app
 	return nil
 }
-func (s *e2ePlatformStore) CreateConfig(context.Context, storage.AppConfig) (storage.AppConfigSummary, error) {
-	return storage.AppConfigSummary{}, nil
+func (s *e2ePlatformStore) CreateConfig(_ context.Context, cfg storage.AppConfig) (storage.AppConfigSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextConfigID++
+	cfg.ID = s.nextConfigID
+	if s.configs[cfg.AppID] == nil {
+		s.configs[cfg.AppID] = make(map[int64]storage.AppConfig)
+	}
+	s.configs[cfg.AppID][cfg.ID] = cfg
+	return storage.AppConfigSummary{
+		ID:             cfg.ID,
+		Name:           cfg.Name,
+		ConfigMode:     cfg.ConfigMode,
+		NacosNamespace: cfg.NacosNamespace,
+		NacosGroup:     cfg.NacosGroup,
+		NacosDataID:    cfg.NacosDataID,
+		CreatedAt:      cfg.CreatedAt,
+	}, nil
 }
-func (s *e2ePlatformStore) GetConfig(context.Context, string, int64) (storage.AppConfig, error) {
-	return storage.AppConfig{}, nil
+func (s *e2ePlatformStore) GetConfig(_ context.Context, appID string, id int64) (storage.AppConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, ok := s.configs[appID][id]
+	if !ok {
+		return storage.AppConfig{}, storage.ErrNotFound
+	}
+	return cfg, nil
 }
-func (s *e2ePlatformStore) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, int, error) {
-	return nil, 0, nil
+func (s *e2ePlatformStore) ListConfigs(_ context.Context, appID string, page, pageSize int) ([]storage.AppConfigSummary, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var list []storage.AppConfig
+	for _, cfg := range s.configs[appID] {
+		list = append(list, cfg)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID > list[j].ID })
+	total := len(list)
+	start := (page - 1) * pageSize
+	if start >= total {
+		return []storage.AppConfigSummary{}, total, nil
+	}
+	end := min(start+pageSize, total)
+	out := make([]storage.AppConfigSummary, 0, end-start)
+	for _, cfg := range list[start:end] {
+		out = append(out, storage.AppConfigSummary{
+			ID:             cfg.ID,
+			Name:           cfg.Name,
+			ConfigMode:     cfg.ConfigMode,
+			NacosNamespace: cfg.NacosNamespace,
+			NacosGroup:     cfg.NacosGroup,
+			NacosDataID:    cfg.NacosDataID,
+			CreatedAt:      cfg.CreatedAt,
+		})
+	}
+	return out, total, nil
 }
-func (s *e2ePlatformStore) SetActiveConfig(context.Context, string, int64) error { return nil }
-func (s *e2ePlatformStore) GetSnapshot(context.Context, string) (storage.AppSnapshot, error) {
-	return storage.AppSnapshot{}, storage.ErrNotFound
+func (s *e2ePlatformStore) SetActiveConfig(_ context.Context, appID string, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	app, ok := s.apps[appID]
+	if !ok {
+		return storage.ErrNotFound
+	}
+	v := id
+	app.ActiveConfigID = &v
+	s.apps[appID] = app
+	return nil
 }
-func (s *e2ePlatformStore) UpsertSnapshot(context.Context, storage.AppSnapshot) error { return nil }
+func (s *e2ePlatformStore) GetSnapshot(_ context.Context, appID string) (storage.AppSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap, ok := s.snapshots[appID]
+	if !ok {
+		return storage.AppSnapshot{}, storage.ErrNotFound
+	}
+	return snap, nil
+}
+func (s *e2ePlatformStore) UpsertSnapshot(_ context.Context, snap storage.AppSnapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshots[snap.AppID] = snap
+	return nil
+}
 func (s *e2ePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }
@@ -413,26 +547,31 @@ type parsedSSEFrame struct {
 	Data  string
 }
 
-func readSSEFrames(t *testing.T, r io.Reader) []parsedSSEFrame {
-	t.Helper()
-	var frames []parsedSSEFrame
-	var cur parsedSSEFrame
+type sseStreamReader struct {
+	sc *bufio.Scanner
+}
+
+func newSSEStreamReader(r io.Reader) *sseStreamReader {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	return &sseStreamReader{sc: sc}
+}
+
+func (r *sseStreamReader) Next() (parsedSSEFrame, bool, error) {
+	var cur parsedSSEFrame
+	for r.sc.Scan() {
+		line := r.sc.Text()
 		switch {
 		case line == "":
 			if cur.Event != "" {
-				frames = append(frames, cur)
-				cur = parsedSSEFrame{}
+				return cur, true, nil
 			}
 		case strings.HasPrefix(line, ":"):
 			// 心跳注释帧不计入业务帧。
 		case strings.HasPrefix(line, "id: "):
 			id, err := strconv.ParseInt(strings.TrimPrefix(line, "id: "), 10, 64)
 			if err != nil {
-				t.Fatalf("invalid SSE id %q: %v", line, err)
+				return parsedSSEFrame{}, false, fmt.Errorf("invalid SSE id %q: %w", line, err)
 			}
 			cur.ID = id
 		case strings.HasPrefix(line, "event: "):
@@ -441,7 +580,31 @@ func readSSEFrames(t *testing.T, r io.Reader) []parsedSSEFrame {
 			cur.Data = strings.TrimPrefix(line, "data: ")
 		}
 	}
-	if err := sc.Err(); err != nil {
+	if err := r.sc.Err(); err != nil {
+		return parsedSSEFrame{}, false, err
+	}
+	return parsedSSEFrame{}, false, nil
+}
+
+func readAllSSEFrames(r io.Reader) ([]parsedSSEFrame, error) {
+	reader := newSSEStreamReader(r)
+	var out []parsedSSEFrame
+	for {
+		f, ok, err := reader.Next()
+		if err != nil {
+			return out, err
+		}
+		if !ok {
+			return out, nil
+		}
+		out = append(out, f)
+	}
+}
+
+func readSSEFrames(t *testing.T, r io.Reader) []parsedSSEFrame {
+	t.Helper()
+	frames, err := readAllSSEFrames(r)
+	if err != nil {
 		t.Fatalf("scan SSE failed: %v", err)
 	}
 	return frames

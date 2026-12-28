@@ -20,7 +20,7 @@
 公共链路与流式响应头约定如下：
 
 - **`X-Trace-Id`（可选请求头 / 必返响应头）**：调用方传入时原样透传至日志、计量流水与下游 MCP；未传入时服务端自动生成并在所有 HTTP 响应头及错误 JSON 体中回传。
-- **`X-Run-Id`（流式必返响应头）**：`POST /v1/runs` 与 `POST /v1/sessions/{id}/runs` 在建立 `200 OK` SSE 响应时通过响应头返回本次分配的全局唯一 `run_id`。
+- **`X-Run-Id`（流式必返响应头）**：`POST /v1/runs` 与 `POST /v1/sessions/{id}/runs` 在建立 `200 OK` SSE 响应时必返本次分配的全局唯一 `run_id`；`GET /v1/sessions/{id}/events` 建立 `200 OK` SSE 响应时亦同步回传实际订阅的 `run_id`（便于调用方省略 `run_id` 查询参数时直接获知目标 Run）。
 - **`X-Session-Id`（单轮直达必返响应头）**：`POST /v1/runs` 在响应头中额外返回自动分配的 `session_id`（含 `ephemeral: true` 场景）。
 - **密钥轮换与停用即时边界**：调用 `rotate-token` 或将业务置为 `disabled` 后，入口中间件立即拦截所有新 HTTP 与 SSE 请求（分别返回 `401` 与 `403`）；已在后台运行中的在途 `Run` 允许自然结算落盘。
 
@@ -43,10 +43,12 @@
 
 | HTTP 状态码 | `error.code` | 精确触发条件 |
 |-|-|-|
-| `400 Bad Request` | `invalid_argument` | JSON 语法错误、缺少必填字段、`input` 中 `text` 与 `images` 同时为空、非法枚举值或分页参数越界 |
+| `400 Bad Request` | `invalid_argument` | JSON 语法错误、顶层非 JSON 对象（如 `null`）、含未定义字段或尾随多余内容、请求体超过 `16 MiB` 上限、缺少必填字段、`input` 中 `text` 与 `images` 同时为空、非法枚举值、游标非合法非负整数或分页参数越界 |
 | `401 Unauthorized` | `unauthorized` | 缺失或无效的 `app_token`、`X-Admin-Token`，或会话接口缺失 `X-User-Id` |
 | `403 Forbidden` | `forbidden` | 业务线处于 `disabled` 状态；`nacos_group` 未命中 `allowed_nacos_groups`；目标 Profile 模型未命中 `allowed_models`（含管理员撤回模型）；或跨 `app_id` / `X-User-Id` 越权访问会话与 Run |
-| `404 Not Found` | `not_found` | 目标 `app_id`、配置 ID、`agent_id`、`session_id`、`run_id` 或 `tool_call_id` 不存在（或访问已结算释放的 `ephemeral` 会话历史） |
+| `404 Not Found` | `not_found` | 请求路径未匹配任何接口，或目标 `app_id`、配置 ID、`agent_id`、`session_id`、`run_id`、`tool_call_id` 不存在（含访问已结算释放的 `ephemeral` 会话历史） |
+| `405 Method Not Allowed` | `method_not_allowed` | 路径存在但使用了不支持的 HTTP 方法 |
+| `409 Conflict` | `conflict` | 资源冲突（如 `app_id` 已存在，或对已归档会话发起新一轮 `POST /v1/sessions/{id}/runs`） |
 | `409 Conflict` | `session_busy` | 会话存在活跃在途 Run（含等待工具审批）时重复发起 `POST /runs` 或调用 `DELETE /v1/sessions/{id}` |
 | `409 Conflict` | `agent_profile_unavailable` | 历史会话绑定的 `agent_id` 在当前最新激活配置中已被删除或重命名，需前端引导新建会话 |
 | `409 Conflict` | `run_not_active` | 订阅 `/events`、调用 `/steer`、`/abort` 或提交审批时，目标会话无活跃 Run 或指定的 `run_id` 已结算结束 |
@@ -263,7 +265,7 @@ sequenceDiagram
 
 - **方法与路径**：`GET /v1/configs`
 - **查询参数**：`page`（默认 `1`）、`page_size`（默认 `20`，最大 `100`）。
-- **响应**（`200 OK`）：
+- **响应**（`200 OK`）：业务线尚未激活任何配置时，顶层仍恒定返回 `"active_config_id": null`（不省略该字段）；无配置记录时 `items` 恒为 `[]`。
 
 ```json
 {
@@ -355,7 +357,7 @@ sequenceDiagram
 ### 4.4 干跑预检配置
 
 - **方法与路径**：`POST /v1/configs/validate`
-- **说明**：传入已保存的 `config_id` 或待测 `config_yaml`（二选一），执行与激活完全一致的静态预检与 MCP 连通性探测，但不修改 `active_config_id`、不影响线上流量。校验未通过时仍返回 `200 OK` 并在 `errors` 数组中列出结构化原因（仅入参格式本身非法时返回 `400`）。
+- **说明**：传入已保存的 `config_id` 或待测 `config_yaml`（严格二选一：两字段同时传入（即使 `config_yaml` 为空串）或同时缺省均返回 `400 invalid_argument`），执行与激活完全一致的静态预检与 MCP 连通性探测，但不修改 `active_config_id`、不影响线上流量。校验未通过时仍返回 `200 OK` 并在 `errors` 数组中列出结构化原因（仅入参格式本身非法时返回 `400`）。
 - **请求体**：
 
 ```json
@@ -675,10 +677,10 @@ sequenceDiagram
 - **方法与路径**：`GET /v1/sessions/{id}/events`
 - **查询参数与请求头**：
   - `run_id`（查询参数，推荐必传）：目标订阅的 `run_id`；省略时默认绑定当前会话正在执行的 `active_run_id`。
-  - 游标参数（可选）：优先读取查询参数 `?after_event_id=<int>`，未传时读取标准请求头 `Last-Event-ID: <int>`；两者均未传或为 `0` 时从当前环形缓冲最早可用帧开始推送（若缓冲尚未溢出则从 `id: 1` 开始）。
+  - 游标参数（可选）：优先读取查询参数 `?after_event_id=<int>`，未传该查询参数时才回退读取标准请求头 `Last-Event-ID: <int>`；显式传入空值（如 `?after_event_id=`）或非合法非负整数一律返回 `400 invalid_argument`；两者均未传或为 `0` 时从当前环形缓冲最早可用帧开始推送（若缓冲尚未溢出则从 `id: 1` 开始）。
 - **精确状态机契约**：
   1. **会话无活跃 Run 或 `run_id` 已结算结束**：返回 `409 run_not_active`（客户端此时直接调 `GET /v1/sessions/{id}/messages` 读取完整落盘结果即可）。
-  2. **游标命中环形缓冲窗口**：返回 `200 OK`（`Content-Type: text/event-stream`），先按序补发 `id > after_event_id` 的全部缓冲事件，随后无缝切换至实时推流直至 `run_settled`。
+  2. **游标命中环形缓冲窗口**：返回 `200 OK`（`Content-Type: text/event-stream`，响应头附带 `X-Run-Id` 与 `X-Trace-Id`），先按序补发 `id > after_event_id` 的全部缓冲事件，随后无缝切换至实时推流直至 `run_settled`。
   3. **游标早于环形缓冲保留的最老事件（缓冲已溢出覆盖）**：返回 `410 cursor_expired`。客户端标准恢复流程为：
      - 调用 `GET /v1/sessions/{id}/messages` 获取已完成的轮次消息；
      - 调用 `GET /v1/sessions/{id}` 获取当前正在生成的半成品 `streaming_message`、`pending_approvals` 与最新 `last_event_id`；

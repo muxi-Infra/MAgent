@@ -39,6 +39,32 @@ func (f *fakeAuthStore) GetAppByTokenHash(_ context.Context, tokenHash string) (
 	return app, nil
 }
 
+func (f *fakeAuthStore) GetApp(_ context.Context, appID string) (storage.App, error) {
+	if f.err != nil {
+		return storage.App{}, f.err
+	}
+	for _, app := range f.apps {
+		if app.AppID == appID {
+			return app, nil
+		}
+	}
+	return storage.App{}, storage.ErrNotFound
+}
+
+func (f *fakeAuthStore) ListApps(_ context.Context, _ storage.AppFilter) ([]storage.AppView, int, error) {
+	if f.err != nil {
+		return nil, 0, f.err
+	}
+	return []storage.AppView{}, 0, nil
+}
+
+func (f *fakeAuthStore) ListConfigs(_ context.Context, _ string, _, _ int) ([]storage.AppConfigSummary, int, error) {
+	if f.err != nil {
+		return nil, 0, f.err
+	}
+	return []storage.AppConfigSummary{}, 0, nil
+}
+
 // TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration 验证 httpapi 路由分组、auth 双层中间件与 registry.LookupAppByTokenHash 的端到端衔接。
 func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -77,21 +103,21 @@ func TestHTTPAPIDualLayerAuthAndRegistryLookupIntegration(t *testing.T) {
 		t.Fatalf("/healthz status=%d trace=%q", rec.Code, rec.Header().Get(auth.HeaderTraceID))
 	}
 
-	// 管理端路由受 X-Admin-Token 保护；通过后进入尚未实现的 501 占位处理器。
+	// 管理端路由受 X-Admin-Token 保护；通过后进入真实 AppRegistry.ListApps 返回 200。
 	if rec := do(http.MethodGet, "/admin/v1/apps", nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("missing admin token status=%d, want 401", rec.Code)
 	}
-	if rec := do(http.MethodGet, "/admin/v1/apps", map[string]string{auth.HeaderAdminToken: adminSecret}); rec.Code != http.StatusNotImplemented {
-		t.Fatalf("valid admin token status=%d, want 501 (passed auth middleware)", rec.Code)
+	if rec := do(http.MethodGet, "/admin/v1/apps", map[string]string{auth.HeaderAdminToken: adminSecret}); rec.Code != http.StatusOK {
+		t.Fatalf("valid admin token status=%d, want 200 (passed auth middleware)", rec.Code)
 	}
 
-	// 配置与能力只读路由豁免 X-User-Id。
+	// 配置与能力只读路由豁免 X-User-Id；通过后由真实 AppRegistry 返回 200。
 	for _, path := range []string{"/v1/configs", "/v1/runtime/status", "/v1/agents", "/v1/skills", "/v1/tools"} {
 		rec := do(http.MethodGet, path, map[string]string{
 			auth.HeaderAuthorization: "Bearer " + activeToken,
 		})
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("exempt route %s status=%d, want 501 (passed auth middleware)", path, rec.Code)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("exempt route %s status=%d, want 200 (passed auth middleware)", path, rec.Code)
 		}
 	}
 

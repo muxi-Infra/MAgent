@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,96 +13,14 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/auth"
 	"github.com/muxi-Infra/MAgent/internal/registry"
 	"github.com/muxi-Infra/MAgent/internal/service"
-	"github.com/muxi-Infra/MAgent/internal/storage"
 )
-
-type stubControl struct {
-	readyErr error
-}
-
-func (s *stubControl) CreateApp(context.Context, registry.CreateAppInput) (registry.CreateAppResult, error) {
-	return registry.CreateAppResult{}, registry.ErrNotImplemented
-}
-func (s *stubControl) ListApps(context.Context, storage.AppFilter) ([]storage.AppView, int, error) {
-	return nil, 0, registry.ErrNotImplemented
-}
-func (s *stubControl) PatchApp(context.Context, string, registry.PatchAppInput) (storage.AppView, error) {
-	return storage.AppView{}, registry.ErrNotImplemented
-}
-func (s *stubControl) RotateAppToken(context.Context, string) (registry.RotateTokenResult, error) {
-	return registry.RotateTokenResult{}, registry.ErrNotImplemented
-}
-func (s *stubControl) ListConfigs(context.Context, string, int, int) ([]storage.AppConfigSummary, *int64, int, error) {
-	return nil, nil, 0, registry.ErrNotImplemented
-}
-func (s *stubControl) CreateConfig(context.Context, string, registry.CreateConfigInput) (registry.ConfigCreateResult, error) {
-	return registry.ConfigCreateResult{}, registry.ErrNotImplemented
-}
-func (s *stubControl) ActivateConfig(context.Context, string, int64) (registry.ActivateConfigResult, error) {
-	return registry.ActivateConfigResult{}, registry.ErrNotImplemented
-}
-func (s *stubControl) ValidateConfig(context.Context, string, registry.ValidateConfigInput) (registry.ValidateConfigResult, error) {
-	return registry.ValidateConfigResult{}, registry.ErrNotImplemented
-}
-func (s *stubControl) RuntimeStatus(context.Context, string) (registry.RuntimeStatus, error) {
-	return registry.RuntimeStatus{}, registry.ErrNotImplemented
-}
-func (s *stubControl) ListAgents(context.Context, string) ([]registry.AgentSummary, error) {
-	return nil, registry.ErrNotImplemented
-}
-func (s *stubControl) ListSkills(context.Context, string) ([]registry.SkillSummary, error) {
-	return nil, registry.ErrNotImplemented
-}
-func (s *stubControl) ListTools(context.Context, string) ([]registry.ToolSummary, error) {
-	return nil, registry.ErrNotImplemented
-}
-func (s *stubControl) Ready(context.Context) error { return s.readyErr }
-
-type stubSessions struct {
-	readyErr error
-}
-
-func (s *stubSessions) CreateSession(context.Context, string, string, string, string) (storage.SessionView, error) {
-	return storage.SessionView{}, service.ErrNotImplemented
-}
-func (s *stubSessions) ListSessions(context.Context, string, string, storage.SessionStatus, int, int) ([]storage.SessionView, int, error) {
-	return nil, 0, service.ErrNotImplemented
-}
-func (s *stubSessions) GetSessionSnapshot(context.Context, string, string, string) (service.SessionSnapshot, error) {
-	return service.SessionSnapshot{}, service.ErrNotImplemented
-}
-func (s *stubSessions) ListMessages(context.Context, string, string, string, string, int) (service.MessagePage, error) {
-	return service.MessagePage{}, service.ErrNotImplemented
-}
-func (s *stubSessions) ArchiveSession(context.Context, string, string, string) (storage.SessionView, error) {
-	return storage.SessionView{}, service.ErrNotImplemented
-}
-func (s *stubSessions) StartRun(context.Context, string, string, service.StartRunRequest) (*service.RunStream, error) {
-	return nil, service.ErrNotImplemented
-}
-func (s *stubSessions) StartSessionRun(context.Context, string, string, string, service.UserInput) (*service.RunStream, error) {
-	return nil, service.ErrNotImplemented
-}
-func (s *stubSessions) SubscribeEvents(context.Context, string, string, string, string, int64) (*service.RunStream, error) {
-	return nil, service.ErrNotImplemented
-}
-func (s *stubSessions) Steer(context.Context, string, string, string, service.UserInput) (service.SteerResult, error) {
-	return service.SteerResult{}, service.ErrNotImplemented
-}
-func (s *stubSessions) Abort(context.Context, string, string, string) (service.AbortResult, error) {
-	return service.AbortResult{}, service.ErrNotImplemented
-}
-func (s *stubSessions) SubmitApproval(context.Context, string, string, string, string, string, service.ApprovalInput) (service.ApprovalResult, error) {
-	return service.ApprovalResult{}, service.ErrNotImplemented
-}
-func (s *stubSessions) Ready(context.Context) error { return s.readyErr }
 
 func TestHealthAndReadyEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	h := NewHandler(Dependencies{
-		Control:  &stubControl{},
-		Sessions: &stubSessions{},
+		Control:  &mockControl{},
+		Sessions: &mockSessions{},
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
@@ -121,8 +38,8 @@ func TestHealthAndReadyEndpoints(t *testing.T) {
 	}
 
 	unready := NewHandler(Dependencies{
-		Control:  &stubControl{readyErr: errors.New("mysql://secret:dsn@10.0.0.1")},
-		Sessions: &stubSessions{},
+		Control:  &mockControl{readyErr: errors.New("mysql://secret:dsn@10.0.0.1")},
+		Sessions: &mockSessions{},
 	})
 	req = httptest.NewRequest(http.MethodGet, "/readyz", nil)
 	req.Header.Set(auth.HeaderTraceID, "tr_ready_err")

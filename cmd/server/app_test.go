@@ -253,12 +253,10 @@ func TestRunServerValidationAndPendingAdaptersFailFast(t *testing.T) {
 
 	// OSS / Nacos 在 Phase A 显式配置但未注入适配器时 fail-fast。
 	ossCfg := validTestServeConfig(t)
-	ossCfg.OSS = config.OSSConfig{
-		Endpoint:        "https://oss.example.com",
-		Bucket:          "magent",
-		AccessKeyID:     "ak",
-		AccessKeySecret: "sk",
-	}
+	ossCfg.OSS.Endpoint = "https://oss.example.com"
+	ossCfg.OSS.Bucket = "magent"
+	ossCfg.OSS.AccessKeyID = "ak"
+	ossCfg.OSS.AccessKeySecret = "sk"
 	err := runServer(context.Background(), ossCfg, serverDeps{
 		Logger:       discard,
 		Store:        newFakeServerStore(),

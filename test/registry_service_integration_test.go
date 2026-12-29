@@ -24,7 +24,6 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/registry"
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
-	"github.com/muxi-Infra/MAgent/pkg/runtime"
 	"github.com/muxi-Infra/MAgent/pkg/session/store"
 	"github.com/muxi-Infra/MAgent/pkg/session/store/memory"
 )
@@ -218,16 +217,18 @@ profiles:
 	sessFactory := memory.NewFactory()
 	platStore.factory = sessFactory
 
-	var reg *registry.AppRegistry
-	svc := service.NewSessionService(service.ServiceDependencies{
-		RootCtx:      ctx,
+	reg := registry.NewAppRegistry(registry.RegistryDependencies{
 		Config:       cfg,
 		Store:        platStore,
-		SessionStore: integSessionStoreProvider{factory: sessFactory},
-		GetRuntime:   func(appID string) (*runtime.Runtime, error) { return reg.GetRuntime(appID) },
-		AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
-			return reg.AcquireRuntime(appID)
-		},
+		ConfigClient: nacosCfg,
+	})
+	svc := service.NewSessionService(service.ServiceDependencies{
+		RootCtx:        ctx,
+		Config:         cfg,
+		Store:          platStore,
+		SessionStore:   integSessionStoreProvider{factory: sessFactory},
+		GetRuntime:     reg.GetRuntime,
+		AcquireRuntime: reg.AcquireRuntime,
 		CheckAgentReady: func(c context.Context, appID, agentID string) error {
 			err := reg.CheckAgentReady(c, appID, agentID)
 			switch {
@@ -241,13 +242,6 @@ profiles:
 				return err
 			}
 		},
-	})
-
-	reg = registry.NewAppRegistry(registry.RegistryDependencies{
-		Config:        cfg,
-		Store:         platStore,
-		PromptHandler: svc.PromptHandler(),
-		ConfigClient:  nacosCfg,
 	})
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -339,10 +333,9 @@ profiles:
 	// 6. 必填 MCP 离线时 Start 启动期探针失败并 fail-fast。
 	mcpFail.Store(true)
 	coldReg := registry.NewAppRegistry(registry.RegistryDependencies{
-		Config:        cfg,
-		Store:         platStore,
-		PromptHandler: svc.PromptHandler(),
-		ConfigClient:  nacosCfg,
+		Config:       cfg,
+		Store:        platStore,
+		ConfigClient: nacosCfg,
 	})
 	defer coldReg.CloseAll(ctx)
 	if err := coldReg.Start(ctx); !errors.Is(err, registry.ErrConfigValidation) {

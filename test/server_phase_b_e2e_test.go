@@ -31,7 +31,6 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/sandbox"
 	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
-	"github.com/muxi-Infra/MAgent/pkg/runtime"
 )
 
 const (
@@ -212,20 +211,25 @@ profiles:
 	newStack := func(t *testing.T) *phaseBServerStack {
 		t.Helper()
 		runRootCtx, cancelRunRoot := context.WithCancel(context.Background())
-		var reg *registry.AppRegistry
+		// 与 test/registry_service_integration_test.go 保持一致：auth.EndpointValidator 硬禁 127.0.0.0/8，
+		// 集成测试对接本地 httptest OpenAI 服务端时将 EndpointValidator/HTTPClient 留空以允许本地回环调用。
+		reg := registry.NewAppRegistry(registry.RegistryDependencies{
+			Config:            cfg,
+			Store:             platStore,
+			WorkspaceProvider: wsProvider,
+			Offload:           offloadRepo,
+			ConfigClient:      nacosCfg,
+			SkillClient:       skillClient,
+		})
 
 		svc := service.NewSessionService(service.ServiceDependencies{
-			RootCtx:      runRootCtx,
-			Config:       cfg,
-			Store:        platStore,
-			SessionStore: platStore.sessionStoreProvider(),
-			Offload:      offloadRepo,
-			GetRuntime: func(appID string) (*runtime.Runtime, error) {
-				return reg.GetRuntime(appID)
-			},
-			AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
-				return reg.AcquireRuntime(appID)
-			},
+			RootCtx:        runRootCtx,
+			Config:         cfg,
+			Store:          platStore,
+			SessionStore:   platStore.sessionStoreProvider(),
+			Offload:        offloadRepo,
+			GetRuntime:     reg.GetRuntime,
+			AcquireRuntime: reg.AcquireRuntime,
 			CheckAgentReady: func(c context.Context, appID, agentID string) error {
 				err := reg.CheckAgentReady(c, appID, agentID)
 				switch {
@@ -241,18 +245,6 @@ profiles:
 					return err
 				}
 			},
-		})
-
-		// 与 test/registry_service_integration_test.go 保持一致：auth.EndpointValidator 硬禁 127.0.0.0/8，
-		// 集成测试对接本地 httptest OpenAI 服务端时将 EndpointValidator/HTTPClient 留空以允许本地回环调用。
-		reg = registry.NewAppRegistry(registry.RegistryDependencies{
-			Config:            cfg,
-			Store:             platStore,
-			PromptHandler:     svc.PromptHandler(),
-			WorkspaceProvider: wsProvider,
-			Offload:           offloadRepo,
-			ConfigClient:      nacosCfg,
-			SkillClient:       skillClient,
 		})
 
 		if err := reg.Start(ctx); err != nil {

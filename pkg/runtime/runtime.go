@@ -94,6 +94,21 @@ func WithExtraSystemPrompt(extra string) OpenOption {
 	}
 }
 
+type promptHandlerOverride struct {
+	handler ApprovalPromptHandler
+}
+
+func (p *promptHandlerOverride) Approve(_ context.Context, _ session.ApprovalRequest) (session.Approval, error) {
+	return session.Approval{Allow: false, Reason: "unresolved prompt handler override"}, nil
+}
+
+// WithPromptHandler 为单次打开的会话注入宿主审批回调；仅在 Profile 配置了 Approval 策略时生效。
+func WithPromptHandler(handler ApprovalPromptHandler) OpenOption {
+	return func(o *session.Options) {
+		o.Approver = &promptHandlerOverride{handler: handler}
+	}
+}
+
 // Config 定义初始化 Runtime 所需的模型目录、工具池、Profile 与技能注册表。
 type Config struct {
 	Models            *ai.Models
@@ -509,6 +524,17 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 	for _, override := range overrides {
 		if override != nil {
 			override(&opts)
+		}
+	}
+	if ph, ok := opts.Approver.(*promptHandlerOverride); ok {
+		if p.Approval == nil {
+			opts.Approver = nil
+		} else {
+			resolvedApprover, buildErr := p.Approval.buildApprover(ph.handler)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+			opts.Approver = resolvedApprover
 		}
 	}
 	opts.SystemPromptBuilder = resolveSystemPromptBuilder(opts.SystemPromptBuilder, skillIndex)

@@ -1,0 +1,71 @@
+# MAgent 本地开发基础设施编排
+# 默认仅启动 MySQL（最小启动）；按需通过 --profile 启用 Nacos 或 MinIO：
+#   docker compose up -d                         # 仅 MySQL（端口 3307）
+#   docker compose --profile nacos up -d         # MySQL + Nacos 3.2（8848 / 9848，控制台 18080）
+#   docker compose --profile oss up -d           # MySQL + MinIO（API 9000，控制台 9001）
+#   docker compose --profile nacos --profile oss up -d
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: magent-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: magent_root_dev
+      MYSQL_DATABASE: magent
+      MYSQL_USER: magent
+      MYSQL_PASSWORD: magent
+      TZ: Asia/Shanghai
+    ports:
+      # 使用 3307 避免与本机其他项目的 3306 实例冲突
+      - "3307:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - magent_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-pmagent_root_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  nacos:
+    image: nacos/nacos-server:v3.2.0
+    container_name: magent-nacos
+    profiles: ["nacos"]
+    restart: unless-stopped
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "false"
+      JVM_XMS: 256m
+      JVM_XMX: 512m
+    ports:
+      # Nacos 3.x 控制台默认占用 8080，映射到 18080 避免与 MAgent :8080 冲突
+      - "18080:8080"
+      - "8848:8848"
+      - "9848:9848"
+    volumes:
+      - magent_nacos_data:/home/nacos/data
+      - magent_nacos_logs:/home/nacos/logs
+
+  minio:
+    image: minio/minio:latest
+    container_name: magent-minio
+    profiles: ["oss"]
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin_dev
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - magent_minio_data:/data
+
+volumes:
+  magent_mysql_data:
+  magent_nacos_data:
+  magent_nacos_logs:
+  magent_minio_data:

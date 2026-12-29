@@ -108,6 +108,106 @@ func TestRuntimeProfileValidation(t *testing.T) {
 	if err != nil || approval.Allow || approval.Reason == "" {
 		t.Fatalf("默认 ask 且无 PromptHandler 应 fail-closed: %+v %v", approval, err)
 	}
+
+	// 验证 WithPromptHandler 端到端行为：nil Approval 不触发回调，显式 Approval 触发会话级回调。
+	var toolTurns int
+	callModels := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{&toolCallOnceProvider{turns: &toolTurns}}})
+	echoTool := &stubEchoTool{}
+	rtCall, err := New(Config{
+		Models:       callModels,
+		StoreFactory: jsonl.NewFactory(t.TempDir(), jsonl.Options{}),
+		Tools:        []agent.Tool{echoTool},
+		Profiles: []AgentProfile{
+			{Name: "nil-approval", Provider: "stub", Model: "m1", Tools: []string{"echo"}},
+			{Name: "explicit-approval", Provider: "stub", Model: "m1", Tools: []string{"echo"}, Approval: &ApprovalPolicy{}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calledNil := false
+	toolTurns = 0
+	sNilOverride, err := rtCall.CreateSession(ctx, "nil-approval", SessionCreateOptions{},
+		WithPromptHandler(func(context.Context, session.ApprovalRequest) (session.Approval, error) {
+			calledNil = true
+			return session.Approval{Allow: true}, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSession(nil-approval + WithPromptHandler) failed: %v", err)
+	}
+	defer func() { _ = sNilOverride.Close(context.Background()) }()
+	if _, err := sNilOverride.Prompt(ctx, session.Input{Text: "hi"}); err != nil {
+		t.Fatalf("Prompt(nil-approval) failed: %v", err)
+	}
+	if err := sNilOverride.WaitForIdle(ctx); err != nil {
+		t.Fatalf("WaitForIdle(nil-approval) failed: %v", err)
+	}
+	if calledNil {
+		t.Fatal("nil Approval 传入 WithPromptHandler 不应触发审批回调")
+	}
+
+	calledExplicit := false
+	toolTurns = 0
+	sOverride, err := rtCall.CreateSession(ctx, "explicit-approval", SessionCreateOptions{},
+		WithPromptHandler(func(_ context.Context, req session.ApprovalRequest) (session.Approval, error) {
+			calledExplicit = true
+			return session.Approval{Allow: req.ToolName == "echo"}, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSession(explicit-approval + WithPromptHandler) failed: %v", err)
+	}
+	defer func() { _ = sOverride.Close(context.Background()) }()
+	if _, err := sOverride.Prompt(ctx, session.Input{Text: "hi"}); err != nil {
+		t.Fatalf("Prompt(explicit-approval) failed: %v", err)
+	}
+	if err := sOverride.WaitForIdle(ctx); err != nil {
+		t.Fatalf("WaitForIdle(explicit-approval) failed: %v", err)
+	}
+	if !calledExplicit {
+		t.Fatal("explicit Approval 传入 WithPromptHandler 应触发会话级审批回调")
+	}
+}
+
+type toolCallOnceProvider struct {
+	turns *int
+}
+
+func (p *toolCallOnceProvider) ID() ai.ProviderID          { return "stub" }
+func (p *toolCallOnceProvider) Name() string               { return "stub" }
+func (p *toolCallOnceProvider) BaseURL() string            { return "" }
+func (p *toolCallOnceProvider) Headers() map[string]string { return nil }
+func (p *toolCallOnceProvider) ChatModels() []*ai.Model {
+	return []*ai.Model{{BaseModel: ai.BaseModel{Provider: "stub", ID: "m1"}, ContextWindow: 1000, MaxTokens: 100}}
+}
+func (p *toolCallOnceProvider) Stream(_ *ai.Model, _ ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
+	stream, sink := ai.NewAssistantMessageEventStream()
+	*p.turns++
+	if *p.turns == 1 {
+		sink.Done(&ai.AssistantMessage{
+			StopReason: ai.StopReasonToolUse,
+			Content: []ai.Content{
+				ai.ToolCall{ID: "tc-1", Name: "echo", Arguments: []byte("{}")},
+			},
+		})
+	} else {
+		sink.Done(&ai.AssistantMessage{StopReason: ai.StopReasonStop})
+	}
+	return stream
+}
+func (p *toolCallOnceProvider) StreamSimple(m *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+	return p.Stream(m, req, opts)
+}
+
+type stubEchoTool struct{}
+
+func (t *stubEchoTool) Declaration() ai.Tool {
+	return ai.Tool{Name: "echo", Description: "echo", Parameters: []byte(`{"type":"object"}`)}
+}
+func (t *stubEchoTool) Execute(_ context.Context, _ agent.ToolCall, _ func(agent.PartialResult)) (agent.ToolResult, error) {
+	return agent.ToolResult{Content: []ai.Content{ai.TextContent{Text: "ok"}}}, nil
 }
 
 func TestRuntimeCreateOpenSession(t *testing.T) {

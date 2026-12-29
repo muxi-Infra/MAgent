@@ -542,6 +542,7 @@ func (s *SessionService) launchRun(ctx context.Context, p launchParams) (*RunStr
 	}
 
 	overrides := []runtime.OpenOption{
+		runtime.WithPromptHandler(s.PromptHandler()),
 		func(o *session.Options) {
 			o.OverrideRestoredModel = true
 			o.TraceConfig = traceCfg

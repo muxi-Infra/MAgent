@@ -520,7 +520,6 @@ func (e *testEnv) mountRuntime(appID string, profiles []runtime.AgentProfile, ex
 		OffloadStore:      e.offload.ForSession(appID, ""),
 		WorkspaceProvider: e.workspace,
 		LazyWorkspace:     true,
-		PromptHandler:     e.svc.PromptHandler(),
 	})
 	if err != nil {
 		e.t.Fatalf("runtime.New failed: %v", err)

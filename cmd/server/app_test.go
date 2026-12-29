@@ -26,7 +26,6 @@ import (
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/registry"
 	"github.com/muxi-Infra/MAgent/internal/sandbox"
-	"github.com/muxi-Infra/MAgent/internal/service"
 	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
@@ -529,7 +528,7 @@ func TestRunServerStartFailureCallsCloseAll(t *testing.T) {
 		Store:        st,
 		SessionStore: memSessionProvider{persistent: memory.NewFactory()},
 		OnNacosClose: func() { st.record("nacos.Close") },
-		BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore, _ *service.SessionService) (*controlBundle, error) {
+		BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore) (*controlBundle, error) {
 			return &controlBundle{
 				Control: noopControl{},
 				Start: func(context.Context) error {
@@ -809,7 +808,7 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
 				Store:           st,
 				SessionStore:    memSessionProvider{persistent: memory.NewFactory()},
 				SandboxCleaner:  cleaner,
-				BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore, _ *service.SessionService) (*controlBundle, error) {
+				BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore) (*controlBundle, error) {
 					return &controlBundle{
 						Control: &blockingListControl{
 							onListAgents: func() {
@@ -1061,7 +1060,7 @@ func TestRunServerLifecycleGracefulDrainAndSandboxCleanup(t *testing.T) {
 				st.record("migrate")
 				return nil
 			},
-			BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore, _ *service.SessionService) (*controlBundle, error) {
+			BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore) (*controlBundle, error) {
 				return &controlBundle{
 					Control: noopControl{},
 					AppLookup: func(_ context.Context, hash string) (auth.AppRecord, bool, error) {
@@ -1226,7 +1225,7 @@ func TestRunServerCloseAllGetsFreshContextAfterHTTPShutdownTimeout(t *testing.T)
 			HTTPShutdownTimeout: 30 * time.Millisecond,
 			Store:               st,
 			SessionStore:        memSessionProvider{persistent: memory.NewFactory()},
-			BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore, _ *service.SessionService) (*controlBundle, error) {
+			BuildControl: func(_ context.Context, _ config.Config, _ storage.PlatformStore) (*controlBundle, error) {
 				return &controlBundle{
 					Control: ctrl,
 					AppLookup: func(_ context.Context, hash string) (auth.AppRecord, bool, error) {

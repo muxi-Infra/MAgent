@@ -48,3 +48,6 @@ example/cli_chat/cli_chat
 # Postman local workspace state
 .postman/
 postman/
+
+# Local Nacos runtime cache
+data/

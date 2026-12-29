@@ -462,4 +462,68 @@ func TestModelCatalogCachePersistsAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestSyncModelsPreservesMCPReadiness(t *testing.T) {
+	ctx := context.Background()
+	gw := &fakeGateway{models: []string{"glm-5.3-flash"}}
+	gwSrv := httptest.NewServer(http.HandlerFunc(gw.handler))
+	t.Cleanup(gwSrv.Close)
+
+	mcpSrv := newFakeMCPServer(t, "query")
+	appFile := writeDeclaredAppFile(t, `mcpServers:
+  order_api:
+    transport: http
+    url: "`+mcpSrv.URL()+`"
+    optional: false
+    tools:
+      - name: query
+        description: "查询订单"
+        inputSchema:
+          type: object
+          properties:
+            order_id: {type: string}
+profiles:
+  ops:
+    provider: mu-xi
+    model: glm-5.3-flash
+    tools: ["order_api__query"]
+    systemPrompt: "ops"
+`)
+
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.DefaultProvider = "mu-xi"
+		d.Config.DefaultModel = "glm-5.3-flash"
+		d.Config.Providers = map[string]config.ProviderConfig{
+			"mu-xi": platformProvider(gwSrv.URL+"/v1", true),
+		}
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:         "sync-mcp-app",
+			Name:          "Sync MCP App",
+			Token:         "tok-sync-mcp",
+			AllowedModels: []string{"mu-xi/glm-5.3-flash"},
+			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
+		}}
+	})
+	if err := rig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := rig.reg.CheckAgentReady(ctx, "sync-mcp-app", "ops"); err != nil {
+		t.Fatalf("CheckAgentReady before SyncModels: %v", err)
+	}
+
+	// 手动触发模型目录同步重建 Runtime 后，必需 MCP 必须完成探针建连并保持就绪，不得降级为 503 mcp_unavailable。
+	if _, err := rig.reg.SyncModels(ctx); err != nil {
+		t.Fatalf("SyncModels: %v", err)
+	}
+	status, err := rig.reg.RuntimeStatus(ctx, "sync-mcp-app")
+	if err != nil {
+		t.Fatalf("RuntimeStatus: %v", err)
+	}
+	if status.Degraded {
+		t.Fatalf("expected runtime not degraded after SyncModels, status=%+v", status)
+	}
+	if err := rig.reg.CheckAgentReady(ctx, "sync-mcp-app", "ops"); err != nil {
+		t.Fatalf("CheckAgentReady after SyncModels: %v", err)
+	}
+}
+
 func ptrString(s string) *string { return &s }

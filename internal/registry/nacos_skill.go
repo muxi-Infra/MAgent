@@ -30,6 +30,7 @@ const (
 	maxSkillExtractedFiles     = 1024
 	skillAuthTokenRefreshSkew  = 30 * time.Second
 	defaultSkillTokenTTLSecond = 18000
+	nacosClientSkillAPIPath    = "/v3/client/ai/skills"
 )
 
 type cachedSkillToken struct {
@@ -80,10 +81,10 @@ func (c *Nacos3xSkillClient) now() time.Time {
 	return time.Now()
 }
 
-func (c *Nacos3xSkillClient) getSkillAPI(ctx context.Context, apiPath, op, namespace, group, skillName, version string) ([]byte, error) {
+func (c *Nacos3xSkillClient) getSkillAPI(ctx context.Context, apiPath, op, namespace, group, skillName, version string) ([]byte, http.Header, error) {
 	skillName = strings.TrimSpace(skillName)
 	if skillName == "" {
-		return nil, fmt.Errorf("%w: skillName is required", ErrInvalidArgument)
+		return nil, nil, fmt.Errorf("%w: skillName is required", ErrInvalidArgument)
 	}
 	q := url.Values{"name": {skillName}}
 	if ns := firstNonEmpty(namespace, c.defaultNS); ns != "" {
@@ -96,40 +97,55 @@ func (c *Nacos3xSkillClient) getSkillAPI(ctx context.Context, apiPath, op, names
 		q.Set("version", v)
 	}
 
-	body, status, err := c.doAuthedGET(ctx, apiPath, q)
+	body, hdr, status, err := c.doAuthedGET(ctx, apiPath, q)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status == http.StatusNotFound {
-		return nil, fmt.Errorf("%w: skill %q", ErrNotFound, skillName)
+		return nil, nil, fmt.Errorf("%w: skill %q", ErrNotFound, skillName)
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("registry: nacos skill %s HTTP %d: %s", op, status, truncateSnippet(body, 256))
+		return nil, nil, fmt.Errorf("registry: nacos skill %s HTTP %d: %s", op, status, truncateSnippet(body, 256))
 	}
-	return body, nil
+	return body, hdr, nil
 }
 
-// ResolveVersion 查询 Nacos 3.2+ Skill 详情接口并返回版本哈希标识。
+// ResolveVersion 调用 Nacos 3.2+ Client Skill 接口（/v3/client/ai/skills）解析当前在线版本或内容摘要。
 func (c *Nacos3xSkillClient) ResolveVersion(ctx context.Context, namespace, group, skillName string) (string, error) {
-	body, err := c.getSkillAPI(ctx, "/v3/ai/skill/detail", "detail", namespace, group, skillName, "")
+	body, hdr, err := c.getSkillAPI(ctx, nacosClientSkillAPIPath, "resolve", namespace, group, skillName, "")
 	if err != nil {
 		return "", err
 	}
-	target, err := decodeNacosEnvelope(body, skillName, "detail")
-	if err != nil {
-		return "", err
-	}
-	for _, key := range []string{"versionHash", "version_hash", "version", "md5", "contentHash", "latestVersion", "updateTime"} {
-		if v, ok := target[key]; ok && v != nil {
-			if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" {
-				return s, nil
+	// Nacos 3.2+ 客户端接口在正常时返回 ZIP 包体，但异常或定制网关可能返回 JSON 信封。
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '{' {
+		target, err := decodeNacosEnvelope(trimmed, skillName, "resolve")
+		if err != nil {
+			return "", err
+		}
+		for _, key := range []string{"versionHash", "version_hash", "version", "md5", "contentHash", "latestVersion", "updateTime"} {
+			if v, ok := target[key]; ok && v != nil {
+				if s := strings.TrimSpace(fmt.Sprint(v)); s != "" && s != "<nil>" {
+					return s, nil
+				}
 			}
 		}
+		if len(target) == 0 {
+			return "", fmt.Errorf("%w: skill %q", ErrNotFound, skillName)
+		}
 	}
-	if len(target) == 0 {
+	if ver := strings.TrimSpace(hdr.Get("X-Nacos-Skill-Resolved-Version")); ver != "" {
+		return ver, nil
+	}
+	if md5Val := strings.TrimSpace(hdr.Get("X-Nacos-Skill-Md5")); md5Val != "" {
+		return "md5-" + md5Val, nil
+	}
+	if etag := strings.Trim(strings.TrimPrefix(strings.TrimSpace(hdr.Get("ETag")), "W/"), "\""); etag != "" {
+		return "md5-" + etag, nil
+	}
+	if len(body) == 0 {
 		return "", fmt.Errorf("%w: skill %q", ErrNotFound, skillName)
 	}
-	// 无显式版本字段时以响应体 SHA-256 兜底生成稳定版本哈希。
+	// Nacos 3.2.0 默认不附带版本响应头，直接对下载包体取 SHA-256 作为稳定内容版本标识。
 	sum := sha256.Sum256(body)
 	return "sha256-" + hex.EncodeToString(sum[:8]), nil
 }
@@ -139,7 +155,12 @@ func (c *Nacos3xSkillClient) DownloadSkill(ctx context.Context, namespace, group
 	if strings.TrimSpace(destDir) == "" {
 		return fmt.Errorf("%w: skillName and destDir are required", ErrInvalidArgument)
 	}
-	body, err := c.getSkillAPI(ctx, "/v3/ai/skill/download", "download", namespace, group, skillName, versionHash)
+	// 本地内容摘要（sha256-/md5-）并非 Nacos 版本号，透传为 version 参数会触发 404，需省略以拉取在线版本。
+	queryVer := strings.TrimSpace(versionHash)
+	if strings.HasPrefix(queryVer, "sha256-") || strings.HasPrefix(queryVer, "md5-") {
+		queryVer = ""
+	}
+	body, _, err := c.getSkillAPI(ctx, nacosClientSkillAPIPath, "download", namespace, group, skillName, queryVer)
 	if err != nil {
 		return err
 	}
@@ -167,33 +188,34 @@ func (c *Nacos3xSkillClient) DownloadSkill(ctx context.Context, namespace, group
 	return os.WriteFile(filepath.Join(destDir, "SKILL.md"), content, 0o644)
 }
 
-func (c *Nacos3xSkillClient) doAuthedGET(ctx context.Context, apiPath string, q url.Values) ([]byte, int, error) {
+func (c *Nacos3xSkillClient) doAuthedGET(ctx context.Context, apiPath string, q url.Values) ([]byte, http.Header, int, error) {
 	var (
 		lastBody   []byte
+		lastHeader http.Header
 		lastStatus int
 		lastErr    error
 	)
 	for _, baseURL := range c.baseURLs {
-		body, status, err := c.doSingleBaseGET(ctx, baseURL, apiPath, q)
+		body, hdr, status, err := c.doSingleBaseGET(ctx, baseURL, apiPath, q)
 		if err == nil && status < http.StatusInternalServerError {
-			return body, status, nil
+			return body, hdr, status, nil
 		}
-		lastBody, lastStatus, lastErr = body, status, err
+		lastBody, lastHeader, lastStatus, lastErr = body, hdr, status, err
 		if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
+			return nil, nil, 0, ctx.Err()
 		}
 	}
 	if lastErr != nil {
-		return nil, 0, lastErr
+		return nil, nil, 0, lastErr
 	}
-	return lastBody, lastStatus, nil
+	return lastBody, lastHeader, lastStatus, nil
 }
 
-func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPath string, q url.Values) ([]byte, int, error) {
+func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPath string, q url.Values) ([]byte, http.Header, int, error) {
 	for attempt := range 2 {
 		token, err := c.getAccessToken(ctx, baseURL, attempt > 0)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		params := make(url.Values, len(q)+1)
 		for k, v := range q {
@@ -209,15 +231,15 @@ func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPa
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		if token != "" {
 			req.Header.Set("accessToken", token)
 		}
 
-		body, status, err := c.doHTTP(req, baseURL+apiPath, "nacos skill http request", maxSkillDownloadBytes)
+		body, hdr, status, err := c.doHTTP(req, baseURL+apiPath, "nacos skill http request", maxSkillDownloadBytes)
 		if err != nil {
-			return nil, status, err
+			return nil, nil, status, err
 		}
 
 		// 开启鉴权且遇到 401/403 时，刷新一次该节点 accessToken 后重试。
@@ -227,9 +249,9 @@ func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPa
 			c.tokenMu.Unlock()
 			continue
 		}
-		return body, status, nil
+		return body, hdr, status, nil
 	}
-	return nil, http.StatusUnauthorized, fmt.Errorf("registry: nacos skill auth failed after token refresh")
+	return nil, nil, http.StatusUnauthorized, fmt.Errorf("registry: nacos skill auth failed after token refresh")
 }
 
 func (c *Nacos3xSkillClient) getAccessToken(ctx context.Context, baseURL string, forceRefresh bool) (string, error) {
@@ -251,7 +273,7 @@ func (c *Nacos3xSkillClient) getAccessToken(ctx context.Context, baseURL string,
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	body, status, err := c.doHTTP(req, loginURL, "nacos login request", 1<<20)
+	body, _, status, err := c.doHTTP(req, loginURL, "nacos login request", 1<<20)
 	if err != nil {
 		return "", err
 	}
@@ -280,14 +302,14 @@ func (c *Nacos3xSkillClient) getAccessToken(ctx context.Context, baseURL string,
 	return loginResp.AccessToken, nil
 }
 
-func (c *Nacos3xSkillClient) doHTTP(req *http.Request, safeURL, errLabel string, maxBytes int64) ([]byte, int, error) {
+func (c *Nacos3xSkillClient) doHTTP(req *http.Request, safeURL, errLabel string, maxBytes int64) ([]byte, http.Header, int, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("registry: %s: %w", errLabel, sanitizeURLError(err, safeURL))
+		return nil, nil, 0, fmt.Errorf("registry: %s: %w", errLabel, sanitizeURLError(err, safeURL))
 	}
 	body, readErr := readBodyWithLimit(resp.Body, maxBytes)
 	_ = resp.Body.Close()
-	return body, resp.StatusCode, readErr
+	return body, resp.Header.Clone(), resp.StatusCode, readErr
 }
 
 // sanitizeURLError 脱敏 *url.Error 中的 URL 查询串，防止 accessToken 泄漏至日志或 RuntimeStatus 接口。
@@ -351,7 +373,7 @@ func extractZipSafely(data []byte, destDir string) error {
 	}
 	destPrefix := cleanDest + string(os.PathSeparator)
 
-	var totalBytes int64
+	// 先全量校验原始条目路径合法性，再检测是否存在 Nacos 3.2+ 单层 <skillName>/ 外壳目录并剥离。
 	for _, f := range zr.File {
 		if f.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: skill zip contains forbidden symlink %q", ErrConfigValidation, f.Name)
@@ -359,7 +381,20 @@ func extractZipSafely(data []byte, destDir string) error {
 		if strings.Contains(f.Name, "\\") || filepath.IsAbs(f.Name) || strings.HasPrefix(f.Name, "/") {
 			return fmt.Errorf("%w: skill zip contains illegal path %q", ErrConfigValidation, f.Name)
 		}
-		targetPath := filepath.Clean(filepath.Join(cleanDest, f.Name))
+		rawTarget := filepath.Clean(filepath.Join(cleanDest, f.Name))
+		if rawTarget != cleanDest && !strings.HasPrefix(rawTarget, destPrefix) {
+			return fmt.Errorf("%w: skill zip entry %q escapes destination directory", ErrConfigValidation, f.Name)
+		}
+	}
+	stripPrefix := detectSingleSkillRootPrefix(zr.File)
+
+	var totalBytes int64
+	for _, f := range zr.File {
+		relName := strings.TrimPrefix(f.Name, stripPrefix)
+		if relName == "" || relName == "." {
+			continue
+		}
+		targetPath := filepath.Clean(filepath.Join(cleanDest, relName))
 		if targetPath != cleanDest && !strings.HasPrefix(targetPath, destPrefix) {
 			return fmt.Errorf("%w: skill zip entry %q escapes destination directory", ErrConfigValidation, f.Name)
 		}
@@ -379,6 +414,46 @@ func extractZipSafely(data []byte, destDir string) error {
 		}
 	}
 	return nil
+}
+
+// detectSingleSkillRootPrefix 在压缩包全部条目归属单一顶层目录且含 <top>/SKILL.md 时返回 "<top>/"，
+// 用于把 Nacos 3.2+ 打包的 "<skillName>/SKILL.md" 归一化解压到缓存根目录。
+func detectSingleSkillRootPrefix(files []*zip.File) string {
+	var top string
+	hasWrappedSkillMD := false
+	for _, f := range files {
+		cleaned := strings.TrimSuffix(f.Name, "/")
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if cleaned == "SKILL.md" {
+			return ""
+		}
+		seg, rest, ok := strings.Cut(cleaned, "/")
+		if !ok {
+			if f.FileInfo().IsDir() {
+				if top == "" {
+					top = seg
+				} else if top != seg {
+					return ""
+				}
+				continue
+			}
+			return ""
+		}
+		if top == "" {
+			top = seg
+		} else if top != seg {
+			return ""
+		}
+		if rest == "SKILL.md" {
+			hasWrappedSkillMD = true
+		}
+	}
+	if top == "" || !hasWrappedSkillMD {
+		return ""
+	}
+	return top + "/"
 }
 
 func extractZipEntry(f *zip.File, targetPath string, remaining int64) (int64, error) {

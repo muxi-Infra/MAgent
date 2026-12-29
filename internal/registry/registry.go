@@ -64,7 +64,6 @@ type SkillRegistryClient interface {
 type RegistryDependencies struct {
 	Config            config.Config
 	Store             storage.PlatformStore
-	PromptHandler     runtime.ApprovalPromptHandler
 	EndpointValidator *auth.EndpointValidator
 	HTTPClient        *http.Client
 	WorkspaceProvider runtime.WorkspaceProvider

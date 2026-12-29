@@ -685,7 +685,6 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		WorkspaceProvider: r.deps.WorkspaceProvider,
 		WorkspaceMounts:   mounts,
 		LazyWorkspace:     true,
-		PromptHandler:     r.deps.PromptHandler,
 		// 模型凭据唯一来源是平台托管网关；缺失已在 compileProfiles 编译期拦截。
 		GetAPIKey: func(_ context.Context, provider ai.ProviderID) (string, error) {
 			if pc, ok := r.deps.Config.Providers[string(provider)]; ok && strings.TrimSpace(pc.APIKey) != "" {

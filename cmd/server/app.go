@@ -68,7 +68,7 @@ type serverDeps struct {
 	WorkspaceProvider runtime.WorkspaceProvider
 	SandboxCleaner    staleAccountCleaner
 	MigrateFn         func(ctx context.Context) error
-	BuildControl      func(ctx context.Context, cfg config.Config, st storage.PlatformStore, svc *service.SessionService) (*controlBundle, error)
+	BuildControl      func(ctx context.Context, cfg config.Config, st storage.PlatformStore) (*controlBundle, error)
 }
 
 // runServer 执行完整的强校验、依赖装配、冷启收敛、HTTP/SSE 服务与优雅停机闭环。
@@ -172,52 +172,49 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 	runRootCtx, cancelRunRoot := context.WithCancel(context.Background())
 	defer cancelRunRoot()
 
-	var ctrl *controlBundle
-	declaredApps := service.BuildDeclaredAppIndex(cfg.Apps)
+	ctrl, err := buildControlBundle(sigCtx, cfg, st, validator, protectedClient, wsProvider, offload, cfgClient, skillClient, deps)
+	if err != nil {
+		return err
+	}
+
+	getRuntime := ctrl.GetRuntime
+	if getRuntime == nil {
+		getRuntime = func(string) (*runtime.Runtime, error) {
+			return nil, registry.ErrNotReady
+		}
+	}
+	acquireRuntime := ctrl.AcquireRuntime
+	if acquireRuntime == nil {
+		acquireRuntime = func(appID string) (*runtime.Runtime, func(), error) {
+			rt, err := getRuntime(appID)
+			return rt, func() {}, err
+		}
+	}
+	getApp := ctrl.GetApp
+	if getApp == nil {
+		declaredApps := service.BuildDeclaredAppIndex(cfg.Apps)
+		getApp = func(appID string) (storage.App, bool) {
+			app, ok := declaredApps[appID]
+			return app, ok
+		}
+	}
+
 	svc := service.NewSessionService(service.ServiceDependencies{
-		RootCtx:      runRootCtx,
-		Config:       cfg,
-		Store:        st,
-		SessionStore: sessionStores,
-		Offload:      offload,
-		GetRuntime: func(appID string) (*runtime.Runtime, error) {
-			if ctrl == nil || ctrl.GetRuntime == nil {
-				return nil, registry.ErrNotReady
-			}
-			return ctrl.GetRuntime(appID)
-		},
-		AcquireRuntime: func(appID string) (*runtime.Runtime, func(), error) {
-			if ctrl == nil {
-				return nil, nil, registry.ErrNotReady
-			}
-			if ctrl.AcquireRuntime != nil {
-				return ctrl.AcquireRuntime(appID)
-			}
-			if ctrl.GetRuntime != nil {
-				rt, err := ctrl.GetRuntime(appID)
-				return rt, func() {}, err
-			}
-			return nil, nil, registry.ErrNotReady
-		},
+		RootCtx:        runRootCtx,
+		Config:         cfg,
+		Store:          st,
+		SessionStore:   sessionStores,
+		Offload:        offload,
+		GetRuntime:     getRuntime,
+		AcquireRuntime: acquireRuntime,
 		CheckAgentReady: func(ctx context.Context, appID, agentID string) error {
-			if ctrl == nil || ctrl.CheckAgentReady == nil {
+			if ctrl.CheckAgentReady == nil {
 				return registry.ErrNotReady
 			}
 			return translateRegistryReadyErr(ctrl.CheckAgentReady(ctx, appID, agentID))
 		},
-		GetApp: func(appID string) (storage.App, bool) {
-			if ctrl == nil || ctrl.GetApp == nil {
-				app, ok := declaredApps[appID]
-				return app, ok
-			}
-			return ctrl.GetApp(appID)
-		},
+		GetApp: getApp,
 	})
-
-	ctrl, err = buildControlBundle(sigCtx, cfg, st, svc, validator, protectedClient, wsProvider, offload, cfgClient, skillClient, deps)
-	if err != nil {
-		return err
-	}
 
 	if ctrl.Start != nil {
 		if err := ctrl.Start(sigCtx); err != nil {
@@ -294,7 +291,6 @@ func buildControlBundle(
 	ctx context.Context,
 	cfg config.Config,
 	st storage.PlatformStore,
-	svc *service.SessionService,
 	validator *auth.EndpointValidator,
 	protectedClient *http.Client,
 	wsProvider runtime.WorkspaceProvider,
@@ -304,7 +300,7 @@ func buildControlBundle(
 	deps serverDeps,
 ) (*controlBundle, error) {
 	if deps.BuildControl != nil {
-		ctrl, err := deps.BuildControl(ctx, cfg, st, svc)
+		ctrl, err := deps.BuildControl(ctx, cfg, st)
 		if err != nil {
 			return nil, fmt.Errorf("build control plane: %w", err)
 		}
@@ -313,7 +309,6 @@ func buildControlBundle(
 	reg := registry.NewAppRegistry(registry.RegistryDependencies{
 		Config:            cfg,
 		Store:             st,
-		PromptHandler:     svc.PromptHandler(),
 		EndpointValidator: validator,
 		HTTPClient:        protectedClient,
 		WorkspaceProvider: wsProvider,

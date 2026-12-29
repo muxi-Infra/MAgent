@@ -565,7 +565,6 @@ func TestHTTPAPIAndSessionServiceEndToEnd(t *testing.T) {
 				},
 			},
 		},
-		PromptHandler: svc.PromptHandler(),
 	})
 	if err != nil {
 		t.Fatal(err)

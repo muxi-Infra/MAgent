@@ -1193,30 +1193,16 @@ func (s *phaseBNacosSkillServer) handler() http.Handler {
 				"accessToken": "phase-b-nacos-token",
 				"tokenTtl":    3600,
 			})
-		case "/nacos/v3/ai/skill/detail":
+		case "/nacos/v3/client/ai/skills":
 			if r.URL.Query().Get("accessToken") != "phase-b-nacos-token" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			s.detailCalls.Add(1)
-			name := r.URL.Query().Get("name")
-			s.mu.Lock()
-			entry, ok := s.skills[name]
-			s.mu.Unlock()
-			if !ok {
-				http.NotFound(w, r)
-				return
+			if r.URL.Query().Get("version") == "" {
+				s.detailCalls.Add(1)
+			} else {
+				s.downloadCalls.Add(1)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"code": 0,
-				"data": map[string]any{"version": entry.version},
-			})
-		case "/nacos/v3/ai/skill/download":
-			if r.URL.Query().Get("accessToken") != "phase-b-nacos-token" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			s.downloadCalls.Add(1)
 			name := r.URL.Query().Get("name")
 			s.mu.Lock()
 			entry, ok := s.skills[name]
@@ -1226,6 +1212,7 @@ func (s *phaseBNacosSkillServer) handler() http.Handler {
 				return
 			}
 			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("X-Nacos-Skill-Resolved-Version", entry.version)
 			_, _ = w.Write(entry.zipData)
 		default:
 			http.NotFound(w, r)

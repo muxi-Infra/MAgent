@@ -63,8 +63,8 @@ func TestEndpointValidator_ValidateURL(t *testing.T) {
 	t.Run("url normalization, single-level wildcard, and scheme checks", func(t *testing.T) {
 		v, err := NewEndpointValidator(config.SSRFConfig{
 			AllowedDomains: []string{"api.deepseek.com", "*.openai.com"},
-			AllowedCIDRs:   []string{"10.20.0.0/16", "172.16.5.0/24", "100.64.0.0/10", "fc00::/7", "127.0.0.0/8", "169.254.0.0/16", "::/96"},
-			BlockedCIDRs:   []string{"10.20.0.10/32"},
+			AllowedCIDRs:   []string{"10.20.0.0/16", "172.16.5.0/24", "100.64.0.0/10", "fc00::/7"},
+			BlockedCIDRs:   []string{"10.20.0.10/32", "100.100.100.200/32", "fd00:ec2::254/128"},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -100,16 +100,16 @@ func TestEndpointValidator_ValidateURL(t *testing.T) {
 			"https://api.openai.com:0/v1",         // 非法端口 0
 			"http://[10.20.1.5]/mcp",              // 方括号包裹 IPv4 非法（RFC 3986）
 			"http://[10.20.1.5]:8080/mcp",         // 方括号包裹 IPv4+端口非法
-			"http://127.0.0.1:8080/admin",         // 永远硬禁（即使配置在 AllowedCIDRs 中）
-			"http://[::1]:8080/admin",             // IPv6 回环永远硬禁
-			"http://[::127.0.0.1]:8080/admin",     // IPv4-compatible IPv6 永远硬禁
-			"http://[::ffff:0:169.254.169.254]/x", // IPv4-translated IPv6 永远硬禁
-			"http://[::ffff:127.0.0.1]/x",         // IPv4-mapped IPv6 回环永远硬禁
-			"http://169.254.169.254/latest",       // 云元数据永远硬禁
-			"http://100.100.100.200/latest",       // 阿里云元数据永远硬禁（即使放行 100.64.0.0/10）
-			"http://[fd00:ec2::254]/latest",       // AWS IPv6 元数据永远硬禁（即使放行 fc00::/7）
-			"http://[fe80::1]/x",                  // 链路本地永远硬禁
-			"http://0.0.0.0:8080/",                // 未指定地址永远硬禁
+			"http://127.0.0.1:8080/admin",         // 未授权回环地址默认禁止
+			"http://[::1]:8080/admin",             // 未授权 IPv6 回环默认禁止
+			"http://[::127.0.0.1]:8080/admin",     // 未授权 IPv4-compatible IPv6 默认禁止
+			"http://[::ffff:0:169.254.169.254]/x", // 未授权 IPv4-translated IPv6 默认禁止
+			"http://[::ffff:127.0.0.1]/x",         // 未授权 IPv4-mapped IPv6 回环默认禁止
+			"http://169.254.169.254/latest",       // 未授权云元数据默认禁止
+			"http://100.100.100.200/latest",       // BlockedCIDRs 优先于 AllowedCIDRs（100.64.0.0/10）
+			"http://[fd00:ec2::254]/latest",       // BlockedCIDRs 优先于 AllowedCIDRs（fc00::/7）
+			"http://[fe80::1]/x",                  // 未授权链路本地默认禁止
+			"http://0.0.0.0:8080/",                // 未授权未指定地址默认禁止
 			"http://10.20.0.10:3306/",             // BlockedCIDRs 优先于 AllowedCIDRs
 			"http://10.21.0.1:8080/mcp",           // 未授权私有网段 10/8
 			"http://172.17.0.1:8080/mcp",          // 未授权私有网段 172.16/12
@@ -413,4 +413,32 @@ func TestProtectedHTTPClient_DialSecurityAndRedirects(t *testing.T) {
 			t.Fatalf("expected transport to configure TLSHandshakeTimeout and ResponseHeaderTimeout")
 		}
 	})
+}
+
+func TestEndpointValidator_ExplicitAllowedCIDROverridesDefaultBlock(t *testing.T) {
+	defaultValidator, err := NewEndpointValidator(config.SSRFConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"https://198.18.2.135/v1", "http://127.0.0.1:8080/v1", "http://169.254.169.254/latest"} {
+		if err := defaultValidator.ValidateURL(raw); !errors.Is(err, ErrInvalidEndpointURL) {
+			t.Fatalf("expected %s blocked by default, got %v", raw, err)
+		}
+	}
+
+	allowedValidator, err := NewEndpointValidator(config.SSRFConfig{
+		AllowedCIDRs: []string{"198.18.0.0/15", "127.0.0.0/8", "169.254.0.0/16"},
+		BlockedCIDRs: []string{"169.254.169.254/32"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"https://198.18.2.135/v1", "http://127.0.0.1:8080/v1"} {
+		if err := allowedValidator.ValidateURL(raw); err != nil {
+			t.Fatalf("expected %s allowed when explicitly in allowedCidrs, got %v", raw, err)
+		}
+	}
+	if err := allowedValidator.ValidateURL("http://169.254.169.254/latest"); !errors.Is(err, ErrInvalidEndpointURL) {
+		t.Fatalf("expected blockedCidrs to take precedence over allowedCidrs, got %v", err)
+	}
 }

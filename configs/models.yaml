@@ -38,6 +38,51 @@ models:
     maxTokens: 16384
     reasoning: false
 
+  - provider: mu-xi
+    id: deepseek-v4.1-flash
+    name: DeepSeek V4.1 Flash
+    api: openai-completions
+    input: [text]
+    contextWindow: 1000000
+    maxTokens: 16384
+    reasoning: false
+
+  - provider: mu-xi
+    id: glm-5.4
+    name: GLM-5.4
+    api: openai-completions
+    input: [text, image]
+    contextWindow: 1000000
+    maxTokens: 16384
+    reasoning: false
+
+  - provider: mu-xi
+    id: glm-5.3-flash
+    name: GLM-5.3-Flash
+    api: openai-completions
+    input: [text]
+    contextWindow: 1000000
+    maxTokens: 16384
+    reasoning: false
+
+  - provider: mu-xi
+    id: glm-5.3
+    name: GLM-5.3
+    api: openai-completions
+    input: [text]
+    contextWindow: 1000000
+    maxTokens: 16384
+    reasoning: false
+
+  - provider: mu-xi
+    id: ark-code-latest
+    name: Ark Code Latest
+    api: openai-completions
+    input: [text]
+    contextWindow: 200000
+    maxTokens: 16384
+    reasoning: false
+
   # 别名覆写示例（取消注释即生效）：
   # - provider: mu-xi
   #   id: ark-code-latest

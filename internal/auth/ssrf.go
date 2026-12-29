@@ -68,14 +68,18 @@ func invalidEndpointErr(format string, args ...any) error {
 }
 
 var (
-	// 永远硬禁网段：即使配置在 allowedCidrs 中也不可放行，覆盖回环、未指定、链路本地、云元数据、组播与保留/过渡段。
-	hardBlockedPrefixes = mustParsePrefixes(
+	// 默认禁止的非公网/特殊用途网段：未配置 allowedCidrs 时全部拦截，显式配置在 allowedCidrs 且未命中 blockedCidrs 时放行。
+	defaultBlockedPrefixes = mustParsePrefixes(
 		"0.0.0.0/8",
+		"10.0.0.0/8",
+		"100.64.0.0/10",
 		"100.100.100.200/32", // 阿里云云元数据地址
 		"127.0.0.0/8",
 		"169.254.0.0/16", // 链路本地与云元数据（AWS/GCP/Azure 等）
+		"172.16.0.0/12",
 		"192.0.0.0/24",
 		"192.0.2.0/24",
+		"192.168.0.0/16",
 		"198.18.0.0/15",
 		"198.51.100.0/24",
 		"203.0.113.0/24",
@@ -89,19 +93,11 @@ var (
 		"2001::/32",
 		"2001:db8::/32",
 		"2002::/16",
+		"fc00::/7",
 		"fd00:ec2::254/128", // AWS IPv6 云元数据地址
 		"fe80::/10",
 		"fec0::/10",
 		"ff00::/8",
-	)
-
-	// 私有内网段：默认禁止，仅在显式命中 allowedCidrs 且未命中 blockedCidrs 时放行。
-	privatePrefixes = mustParsePrefixes(
-		"10.0.0.0/8",
-		"100.64.0.0/10",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"fc00::/7",
 	)
 )
 
@@ -219,15 +215,12 @@ func (v *EndpointValidator) validateAddr(addr netip.Addr, domainAllowed bool) er
 		return invalidEndpointErr("invalid target IP")
 	}
 	addr = addr.Unmap()
-	if matchesAnyPrefix(hardBlockedPrefixes, addr) {
-		return invalidEndpointErr("target IP is permanently blocked")
-	}
 	if matchesAnyPrefix(v.blockedCIDRs, addr) {
 		return invalidEndpointErr("target IP is in blocked CIDR")
 	}
-	if matchesAnyPrefix(privatePrefixes, addr) {
+	if matchesAnyPrefix(defaultBlockedPrefixes, addr) {
 		if !matchesAnyPrefix(v.allowedCIDRs, addr) {
-			return invalidEndpointErr("private target IP requires explicit allowedCidrs")
+			return invalidEndpointErr("target IP requires explicit allowedCidrs")
 		}
 		return nil
 	}

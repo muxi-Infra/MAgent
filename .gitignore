@@ -44,3 +44,10 @@ example/cli_chat/cli_chat
 
 # Model catalog sync cache
 *.cache.json
+
+# Postman local workspace state
+.postman/
+postman/
+
+# Local Nacos runtime cache
+data/

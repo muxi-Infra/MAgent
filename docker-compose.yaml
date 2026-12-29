@@ -1,8 +1,8 @@
 # MAgent 本地开发基础设施编排
-# 默认仅启动 MySQL（最小启动）；按需通过 --profile 启用 Nacos 或 MinIO：
+# 默认仅启动 MySQL（最小启动）；按需通过 --profile 启用 Nacos 或 S3 对象存储（RustFS）：
 #   docker compose up -d                         # 仅 MySQL（端口 3307）
 #   docker compose --profile nacos up -d         # MySQL + Nacos 3.2（8848 / 9848，控制台 18080）
-#   docker compose --profile oss up -d           # MySQL + MinIO（API 9000，控制台 9001）
+#   docker compose --profile oss up -d           # MySQL + RustFS（S3 API 9000，控制台 9001）
 #   docker compose --profile nacos --profile oss up -d
 
 services:
@@ -38,6 +38,9 @@ services:
     environment:
       MODE: standalone
       NACOS_AUTH_ENABLE: "false"
+      NACOS_AUTH_TOKEN: "U2VjcmV0S2V5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMw=="
+      NACOS_AUTH_IDENTITY_KEY: "magent_identity_key"
+      NACOS_AUTH_IDENTITY_VALUE: "magent_identity_value"
       JVM_XMS: 256m
       JVM_XMX: 512m
     ports:
@@ -49,23 +52,27 @@ services:
       - magent_nacos_data:/home/nacos/data
       - magent_nacos_logs:/home/nacos/logs
 
-  minio:
-    image: minio/minio:latest
-    container_name: magent-minio
+  oss:
+    image: rustfs/rustfs:latest
+    container_name: magent-oss
     profiles: ["oss"]
     restart: unless-stopped
+    user: "0:0"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin_dev
-    command: server /data --console-address ":9001"
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: minioadmin
+      RUSTFS_SECRET_KEY: minioadmin_dev
     ports:
       - "9000:9000"
       - "9001:9001"
     volumes:
-      - magent_minio_data:/data
+      - magent_oss_data:/data
 
 volumes:
   magent_mysql_data:
   magent_nacos_data:
   magent_nacos_logs:
-  magent_minio_data:
+  magent_oss_data:

@@ -178,6 +178,10 @@ func TestNacos3xSkillClientAuthRefreshAndZipSlipProtection(t *testing.T) {
 		"SKILL.md":        "---\nname: billing\ndescription: 计费\n---\n计费正文",
 		"scripts/calc.py": "print(1)\n",
 	})
+	wrappedZip := buildZip(map[string]string{
+		"order-sop/SKILL.md":        "---\nname: order-sop\ndescription: 售后规范\n---\n售后正文",
+		"order-sop/scripts/util.sh": "echo hi\n",
+	})
 	evilZip := buildZip(map[string]string{
 		"../escaped.txt": "pwned",
 	})
@@ -195,26 +199,7 @@ func TestNacos3xSkillClientAuthRefreshAndZipSlipProtection(t *testing.T) {
 				"accessToken": tok,
 				"tokenTtl":    3600,
 			})
-		case "/nacos/v3/ai/skill/detail":
-			if r.URL.Query().Get("accessToken") != validToken.Load().(string) {
-				http.Error(w, "expired", http.StatusUnauthorized)
-				return
-			}
-			switch r.URL.Query().Get("name") {
-			case "billing":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 0,
-					"data": map[string]any{"version": "v1.2.3"},
-				})
-			case "evil":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 0,
-					"data": map[string]any{"version": "v-evil"},
-				})
-			default:
-				http.NotFound(w, r)
-			}
-		case "/nacos/v3/ai/skill/download":
+		case "/nacos/v3/client/ai/skills":
 			if r.URL.Query().Get("accessToken") != validToken.Load().(string) {
 				http.Error(w, "expired", http.StatusUnauthorized)
 				return
@@ -222,12 +207,26 @@ func TestNacos3xSkillClientAuthRefreshAndZipSlipProtection(t *testing.T) {
 			switch r.URL.Query().Get("name") {
 			case "billing":
 				w.Header().Set("Content-Type", "application/zip")
+				w.Header().Set("X-Nacos-Skill-Resolved-Version", "v1.2.3")
 				_, _ = w.Write(goodZip)
+			case "order-sop":
+				// 模拟 Nacos 3.2.0 不带版本响应头，且拒绝未知 version 查询参数。
+				if r.URL.Query().Get("version") != "" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(wrappedZip)
 			case "evil":
 				w.Header().Set("Content-Type", "application/zip")
+				w.Header().Set("X-Nacos-Skill-Resolved-Version", "v-evil")
 				_, _ = w.Write(evilZip)
 			default:
-				http.NotFound(w, r)
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":    20004,
+					"message": "resource not found",
+				})
 			}
 		default:
 			http.NotFound(w, r)
@@ -245,7 +244,7 @@ func TestNacos3xSkillClientAuthRefreshAndZipSlipProtection(t *testing.T) {
 		t.Fatalf("NewNacos3xSkillClient: %v", err)
 	}
 
-	// 首次调用登录拿到 tok-1。
+	// 首次调用登录拿到 tok-1，并通过 X-Nacos-Skill-Resolved-Version 识别版本。
 	ver, err := cli.ResolveVersion(ctx, "prod", "fin", "billing")
 	if err != nil || ver != "v1.2.3" {
 		t.Fatalf("ResolveVersion = (%q, %v), want v1.2.3", ver, err)
@@ -266,6 +265,24 @@ func TestNacos3xSkillClientAuthRefreshAndZipSlipProtection(t *testing.T) {
 	rawMD, err := os.ReadFile(filepath.Join(dest, "SKILL.md"))
 	if err != nil || !strings.Contains(string(rawMD), "计费正文") {
 		t.Fatalf("extracted SKILL.md = (%q, %v)", string(rawMD), err)
+	}
+
+	// Nacos 3.2.0 无版本头且含 <skillName>/ 外壳目录时：ResolveVersion 走 SHA-256 兜底，
+	// DownloadSkill 不透传 sha256- 作为 version 参数，且自动剥离单层外壳目录。
+	wrappedVer, err := cli.ResolveVersion(ctx, "prod", "fin", "order-sop")
+	if err != nil || !strings.HasPrefix(wrappedVer, "sha256-") {
+		t.Fatalf("wrapped ResolveVersion = (%q, %v), want sha256-*", wrappedVer, err)
+	}
+	wrappedDest := filepath.Join(t.TempDir(), "order-sop")
+	if err := cli.DownloadSkill(ctx, "prod", "fin", "order-sop", wrappedVer, wrappedDest); err != nil {
+		t.Fatalf("wrapped DownloadSkill failed: %v", err)
+	}
+	wrappedMD, err := os.ReadFile(filepath.Join(wrappedDest, "SKILL.md"))
+	if err != nil || !strings.Contains(string(wrappedMD), "售后正文") {
+		t.Fatalf("wrapped extracted SKILL.md = (%q, %v)", string(wrappedMD), err)
+	}
+	if _, err := os.Stat(filepath.Join(wrappedDest, "scripts", "util.sh")); err != nil {
+		t.Fatalf("wrapped nested script missing: %v", err)
 	}
 
 	// 不存在的 Skill 返回 ErrNotFound。

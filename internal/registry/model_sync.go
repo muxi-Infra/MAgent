@@ -340,9 +340,10 @@ func (r *AppRegistry) refreshRuntimesForProviders(ctx context.Context, providers
 			continue
 		}
 		built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
-			allowSkillFetch: true,
-			viewID:          slot.nextViewID(),
-			configSource:    configSourceLive,
+			probeRequiredMCPs: true,
+			allowSkillFetch:   true,
+			viewID:            slot.nextViewID(),
+			configSource:      configSourceLive,
 		})
 		if err != nil {
 			slog.WarnContext(ctx, "registry: rebuild runtime for model refresh failed, keeping old runtime",

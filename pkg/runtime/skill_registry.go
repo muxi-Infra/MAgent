@@ -336,13 +336,22 @@ func FormatSkillIndex(metas []SkillMeta) string {
 
 // NewLoadSkillTool 基于 SkillRegistry 构造内置 load_skill 工具，支持白名单限制。
 func NewLoadSkillTool(reg SkillRegistry, allowedSkills ...string) agent.Tool {
+	return newLoadSkillToolWithBaseDir(reg, "", allowedSkills...)
+}
+
+func newLoadSkillToolWithBaseDir(reg SkillRegistry, skillBaseDir string, allowedSkills ...string) agent.Tool {
 	if reg == nil {
 		return tools.NewLoadSkillTool(nil, allowedSkills...)
 	}
+	baseDir := strings.TrimRight(strings.TrimSpace(skillBaseDir), "/")
 	return tools.NewLoadSkillTool(func(ctx context.Context, name string) (string, error) {
 		sk, err := reg.Get(ctx, name)
 		if err != nil {
 			return "", err
+		}
+		if baseDir != "" {
+			// 运行时动态注入当前沙箱内的真实技能目录，避免业务 SKILL.md 写死底层挂载点名称。
+			return fmt.Sprintf("Base directory in sandbox: %s/%s\n\n%s", baseDir, name, sk.Content), nil
 		}
 		return sk.Content, nil
 	}, allowedSkills...)
@@ -351,6 +360,10 @@ func NewLoadSkillTool(reg SkillRegistry, allowedSkills ...string) agent.Tool {
 // PrepareSkills 从 SkillRegistry 校验并筛选指定技能的轻量元数据，
 // 返回格式化后的技能目录提示词与内置 load_skill 工具，实现开箱即用的渐进式加载。
 func PrepareSkills(ctx context.Context, reg SkillRegistry, skillNames []string) (indexPrompt string, metas []SkillMeta, loadTool agent.Tool, err error) {
+	return prepareSkillsWithBaseDir(ctx, reg, skillNames, "")
+}
+
+func prepareSkillsWithBaseDir(ctx context.Context, reg SkillRegistry, skillNames []string, skillBaseDir string) (indexPrompt string, metas []SkillMeta, loadTool agent.Tool, err error) {
 	if len(skillNames) == 0 {
 		return "", nil, nil, nil
 	}
@@ -381,7 +394,7 @@ func PrepareSkills(ctx context.Context, reg SkillRegistry, skillNames []string) 
 		metas = append(metas, m)
 	}
 
-	return FormatSkillIndex(metas), metas, NewLoadSkillTool(reg, skillNames...), nil
+	return FormatSkillIndex(metas), metas, newLoadSkillToolWithBaseDir(reg, skillBaseDir, skillNames...), nil
 }
 
 type compositeSkillRegistry struct {

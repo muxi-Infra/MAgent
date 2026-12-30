@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
+	"github.com/muxi-Infra/MAgent/pkg/runtime"
 )
 
 func TestSkillSingleflightDeduplicationAndHardlinkReadOnlyView(t *testing.T) {
@@ -322,5 +323,123 @@ func TestParseNacosServerConfigs(t *testing.T) {
 	urls, err := parseNacosHTTPBaseURLs("http://127.0.0.1:65000/nacos")
 	if err != nil || len(urls) != 1 || urls[0] != "http://127.0.0.1:65000/nacos" {
 		t.Fatalf("parseNacosHTTPBaseURLs high port = (%v, %v)", urls, err)
+	}
+}
+
+type fakeSyncingWorkspaceProvider struct {
+	officialDir string
+	failErr     error
+	calls       int
+	lastAppID   string
+	lastDirs    []string
+}
+
+func (f *fakeSyncingWorkspaceProvider) Open(context.Context, runtime.WorkspaceOpenRequest) (runtime.Workspace, error) {
+	return nil, errors.New("not used")
+}
+func (f *fakeSyncingWorkspaceProvider) SkillSandboxDir() string { return f.officialDir }
+func (f *fakeSyncingWorkspaceProvider) SyncAppSkills(_ context.Context, appID string, sourceDirs []string) error {
+	f.calls++
+	f.lastAppID = appID
+	f.lastDirs = append([]string(nil), sourceDirs...)
+	return f.failErr
+}
+
+func TestRegistrySandboxSkillSyncFailFastAndHotReloadPreservesOldRuntime(t *testing.T) {
+	syncWS := &fakeSyncingWorkspaceProvider{officialDir: "/official", failErr: errors.New("s3 down")}
+	rig := newTestRig(t, func(deps *RegistryDependencies) {
+		deps.WorkspaceProvider = syncWS
+		deps.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:              "mall",
+			Name:               "Mall",
+			Token:              "tok-mall",
+			AllowedModels:      []string{"deepseek/deepseek-chat"},
+			AllowedNacosGroups: []string{"g1"},
+			Config:             config.DeclaredAppSourceConfig{Mode: "nacos", Group: "g1", DataID: "app.yaml"},
+		}}
+	})
+	rig.skClient.Put("prod", "g1", "order-skill", "v1", map[string]string{
+		"SKILL.md":       "---\nname: order-skill\ndescription: 订单技能\n---\nRun scripts/run.py\n",
+		"scripts/run.py": "print('v1')\n",
+	})
+	rig.cfgClient.Set("prod", "g1", "app.yaml", `
+skillSources:
+  - from: nacos
+    group: g1
+profiles:
+  helper:
+    provider: deepseek
+    model: deepseek-chat
+    sandbox: true
+    skills: [order-skill]
+`)
+
+	// 1. 启动期 S3 同步失败必须 fail-fast。
+	if err := rig.reg.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "s3 down") {
+		t.Fatalf("expected Start fail-fast on S3 sync error, got %v", err)
+	}
+
+	// 2. S3 恢复后启动成功，同步被调用且 SkillSandboxDir 正确透传。
+	syncWS.failErr = nil
+	if err := rig.reg.Start(t.Context()); err != nil {
+		t.Fatalf("Start after S3 recovery failed: %v", err)
+	}
+	if syncWS.lastAppID != "mall" || len(syncWS.lastDirs) != 1 {
+		t.Fatalf("unexpected sync call: app=%q dirs=%v", syncWS.lastAppID, syncWS.lastDirs)
+	}
+	oldRT, release, err := rig.reg.AcquireRuntime("mall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+
+	// 3. 运行期热更新时 S3 同步失败：保留旧 Runtime 继续服务，并在 RuntimeStatus.SkillSyncError 暴露错误。
+	rig.skClient.Put("prod", "g1", "order-skill", "v2", map[string]string{
+		"SKILL.md":       "---\nname: order-skill\ndescription: 订单技能 v2\n---\nRun scripts/run.py\n",
+		"scripts/run.py": "print('v2')\n",
+	})
+	syncWS.failErr = errors.New("s3 timeout")
+	rig.reg.reloadActiveConfig(t.Context(), "mall", watchKindSkill, true)
+
+	curRT, release2, err := rig.reg.AcquireRuntime("mall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release2()
+	if curRT != oldRT {
+		t.Fatal("failed hot-reload S3 sync must keep old active runtime")
+	}
+	status, err := rig.reg.RuntimeStatus(t.Context(), "mall")
+	if err != nil || !strings.Contains(status.SkillSyncError, "s3 timeout") {
+		t.Fatalf("expected SkillSyncError to contain s3 timeout, got status=%+v err=%v", status, err)
+	}
+
+	// 4. S3 恢复后，即便 Nacos 技能版本未再次变化，TTL 巡检遇到未决 SkillSyncError 也必须重试并最终清零错误。
+	syncWS.failErr = nil
+	rig.now = rig.now.Add(10 * time.Minute)
+	rig.reg.maybeTriggerSkillTTL("mall")
+	rig.reg.bgWG.Wait()
+
+	statusAfterRetry, err := rig.reg.RuntimeStatus(t.Context(), "mall")
+	if err != nil || statusAfterRetry.SkillSyncError != "" {
+		t.Fatalf("expected SkillSyncError cleared after TTL retry, got status=%+v err=%v", statusAfterRetry, err)
+	}
+
+	// 5. 构建阶段失败（如必选模型缺失）不得提前调用 SyncAppSkills 污染线上 S3。
+	beforeBadCalls := syncWS.calls
+	rig.cfgClient.Set("prod", "g1", "app.yaml", `
+skillSources:
+  - from: nacos
+    group: g1
+profiles:
+  helper:
+    provider: deepseek
+    model: nonexistent-model
+    sandbox: true
+    skills: [order-skill]
+`)
+	rig.reg.reloadActiveConfig(t.Context(), "mall", watchKindMain, false)
+	if syncWS.calls != beforeBadCalls {
+		t.Fatalf("failed runtime build must not invoke SyncAppSkills, calls before=%d after=%d", beforeBadCalls, syncWS.calls)
 	}
 }

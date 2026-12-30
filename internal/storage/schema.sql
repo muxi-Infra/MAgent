@@ -1,10 +1,17 @@
 -- SDK sessions 与 entries 由 mysqlstore.EnsureSchema 创建。平台时间统一存 UTC。
 -- 业务和用户标识区分大小写，避免唯一键冲突时合并不同归属。session_id 与 SDK sessions.id 保持一致。
+CREATE TABLE IF NOT EXISTS platform_sandbox_apps (
+    app_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+    sandbox_app_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+    app_key_enc TEXT NOT NULL,
+    updated_at DATETIME(3) NOT NULL,
+    UNIQUE KEY uk_sandbox_app_id (sandbox_app_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS platform_sandbox_accounts (
     account_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
     app_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
     user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
-    api_key_enc TEXT NOT NULL,
     updated_at DATETIME(3) NOT NULL,
     UNIQUE KEY uk_app_user (app_id, user_id),
     KEY idx_updated (updated_at)

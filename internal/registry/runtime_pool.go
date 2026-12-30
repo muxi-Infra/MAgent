@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -195,10 +196,12 @@ func (r *AppRegistry) acquireEntry(appID string) (*runtimeEntry, func(), error) 
 }
 
 type builtRuntime struct {
-	entry     *runtimeEntry
-	watchKeys []watchedConfig
-	agents    []string
-	tools     []string
+	entry             *runtimeEntry
+	watchKeys         []watchedConfig
+	agents            []string
+	tools             []string
+	syncSandboxSkills bool
+	sandboxSyncDirs   []string
 }
 
 type commitOptions struct {
@@ -207,9 +210,9 @@ type commitOptions struct {
 }
 
 // commitBuiltRuntimeLocked 在调用方持有 slot.opMu 的前提下统一执行：
-// 关闭检查 -> 代际校验 -> 原子替换指针 -> 同步监听 -> 排空旧实例。
+// 关闭检查 -> 代际校验 -> 沙箱只读 Skill 同步 -> 原子替换指针 -> 同步监听 -> 排空旧实例。
 func (r *AppRegistry) commitBuiltRuntimeLocked(
-	_ context.Context,
+	ctx context.Context,
 	slot *appSlot,
 	appID string,
 	built *builtRuntime,
@@ -222,6 +225,16 @@ func (r *AppRegistry) commitBuiltRuntimeLocked(
 	if opts.expectedEpoch != nil && slot.currentEpoch() != *opts.expectedEpoch {
 		r.discardBuiltRuntime(built)
 		return false, nil
+	}
+	// 在 Runtime 编译与 MCP 探针全部通过、且代际校验确认未被并发更新取代后，再串行同步远端 S3 Skill，
+	// 防止失败构建污染线上 /official 目录或并发热更新发生乱序覆盖。
+	if built.syncSandboxSkills {
+		if syncer, ok := r.deps.WorkspaceProvider.(appSkillSyncer); ok {
+			if err := syncer.SyncAppSkills(ctx, appID, built.sandboxSyncDirs); err != nil {
+				r.discardBuiltRuntime(built)
+				return false, fmt.Errorf("%w: sync app skills to sandbox: %v", errSandboxSkillSync, err)
+			}
+		}
 	}
 
 	r.skillCache.setSnapshotProtected(appID, built.entry.skillCacheDirs)
@@ -361,6 +374,18 @@ func (r *AppRegistry) triggerAsyncReload(appID string, kind watchKind) {
 	})
 }
 
+var errSandboxSkillSync = errors.New("registry: sandbox skill sync failed")
+
+// skillSandboxDirProvider 由支持只读技能目录的 WorkspaceProvider 可选实现（例如本地 /skills、ShellBerth /official）。
+type skillSandboxDirProvider interface {
+	SkillSandboxDir() string
+}
+
+// appSkillSyncer 由需要主动向远端同步只读技能目录的 WorkspaceProvider 可选实现（例如 ShellBerth S3 /official 同步）。
+type appSkillSyncer interface {
+	SyncAppSkills(ctx context.Context, appID string, sourceDirs []string) error
+}
+
 // reloadActiveConfig 执行锁外预编译与探针、锁内校验 epoch 并原子热切换，失败保留旧 Runtime。
 func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind watchKind, forceSkillRefresh bool) {
 	slot := r.getSlot(appID)
@@ -388,11 +413,17 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 	}
 
 	slot.opMu.Lock()
-	defer slot.opMu.Unlock()
-	_, _ = r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
+	_, commitErr := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
 		syncListeners: true,
 		expectedEpoch: &startEpoch,
 	})
+	slot.opMu.Unlock()
+	if commitErr != nil {
+		slot.setSyncError(kind, commitErr.Error())
+		if errors.Is(commitErr, errSandboxSkillSync) && kind != watchKindSkill {
+			slot.setSyncError(watchKindSkill, commitErr.Error())
+		}
+	}
 }
 
 func (r *AppRegistry) maybeTriggerSkillTTL(appID string) {
@@ -441,12 +472,13 @@ func (r *AppRegistry) maybeTriggerSkillTTL(appID string) {
 
 		slot.stateMu.Lock()
 		slot.lastSkillCheck = r.now().UTC()
-		if !changed {
+		pendingSkillErr := slot.syncErrors[watchKindSkill] != ""
+		if !changed && !pendingSkillErr {
 			slot.syncErrors[watchKindSkill] = ""
 		}
 		slot.stateMu.Unlock()
 
-		if changed {
+		if changed || pendingSkillErr {
 			r.reloadActiveConfig(ctx, appID, watchKindSkill, true)
 		}
 	})

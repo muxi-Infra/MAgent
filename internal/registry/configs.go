@@ -668,6 +668,29 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	if skillRes.viewDir != "" {
 		mounts = append(mounts, runtime.WorkspaceMount{HostPath: skillRes.viewDir, MountPath: "/skills", ReadOnly: true})
 	}
+	hasSandboxProfile := false
+	for _, p := range profiles {
+		if p.Sandbox {
+			hasSandboxProfile = true
+			break
+		}
+	}
+	skillSandboxDir := ""
+	if sp, ok := r.deps.WorkspaceProvider.(skillSandboxDirProvider); ok {
+		skillSandboxDir = sp.SkillSandboxDir()
+	}
+	var sandboxSyncDirs []string
+	if hasSandboxProfile {
+		sandboxSyncDirs = make([]string, 0, len(r.deps.PublicSkillMounts)+1)
+		for _, m := range r.deps.PublicSkillMounts {
+			if dir := strings.TrimSpace(m.HostPath); dir != "" {
+				sandboxSyncDirs = append(sandboxSyncDirs, dir)
+			}
+		}
+		if skillRes.viewDir != "" {
+			sandboxSyncDirs = append(sandboxSyncDirs, skillRes.viewDir)
+		}
+	}
 	var offloadStore session.OffloadStore
 	if r.deps.Offload != nil {
 		offloadStore = r.deps.Offload.ForSession(app.AppID, "")
@@ -684,6 +707,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		AppID:             app.AppID,
 		WorkspaceProvider: r.deps.WorkspaceProvider,
 		WorkspaceMounts:   mounts,
+		SkillSandboxDir:   skillSandboxDir,
 		LazyWorkspace:     true,
 		// 模型凭据唯一来源是平台托管网关；缺失已在 compileProfiles 编译期拦截。
 		GetAPIKey: func(_ context.Context, provider ai.ProviderID) (string, error) {
@@ -723,10 +747,12 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 
 	agentNames, toolNames := collectRuntimeSummary(rt)
 	return &builtRuntime{
-		entry:     entry,
-		watchKeys: watchKeys,
-		agents:    agentNames,
-		tools:     toolNames,
+		entry:             entry,
+		watchKeys:         watchKeys,
+		agents:            agentNames,
+		tools:             toolNames,
+		syncSandboxSkills: hasSandboxProfile,
+		sandboxSyncDirs:   sandboxSyncDirs,
 	}, nil
 }
 

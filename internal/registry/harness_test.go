@@ -39,6 +39,9 @@ func (f *fakePlatformStore) Ping(context.Context) error {
 }
 func (f *fakePlatformStore) Close() error { return nil }
 
+func (f *fakePlatformStore) GetOrCreateSandboxApp(context.Context, string, func(context.Context) (storage.SandboxApp, error)) (storage.SandboxApp, error) {
+	return storage.SandboxApp{}, storage.ErrNotImplemented
+}
 func (f *fakePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }

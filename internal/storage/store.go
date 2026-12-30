@@ -1,5 +1,5 @@
-// Package storage 定义中台 6 张运行时平台表的领域模型、加解密隔离与持久层契约。
-// 秘钥加解密完全收口在本包内部：调用方读写 SandboxAccount 仅接触明文，不感知密文格式。
+// Package storage 定义中台 7 张运行时平台表的领域模型、加解密隔离与持久层契约。
+// 秘钥加解密完全收口在本包内部：调用方读写 SandboxApp 仅接触明文，不感知密文格式。
 package storage
 
 import (
@@ -127,12 +127,19 @@ type AppConfig struct {
 	NacosDataID    *string
 }
 
-// SandboxAccount 对应 platform_sandbox_accounts 表，APIKey 为解密后的明文。
+// SandboxApp 对应 platform_sandbox_apps 表，AppKey 为解密后的明文。
+type SandboxApp struct {
+	AppID        string
+	SandboxAppID string
+	AppKey       string
+	UpdatedAt    time.Time
+}
+
+// SandboxAccount 对应 platform_sandbox_accounts 表，记录业务用户到 ShellBerth 用户的稳定映射。
 type SandboxAccount struct {
 	AccountID string
 	AppID     string
 	UserID    string
-	APIKey    string
 	UpdatedAt time.Time
 }
 
@@ -218,11 +225,14 @@ type ApprovalLog struct {
 	DecidedAt  time.Time
 }
 
-// PlatformStore 定义中台 6 张运行时平台表的统一存储接缝。
+// PlatformStore 定义中台 7 张运行时平台表的统一存储接缝。
 // 实现层（MySQL）在边界处负责主密钥加解密、事务一致性（含 sessions 与 platform_sessions 同库事务双写）与固定平台时区按日计数。
 type PlatformStore interface {
 	Ping(ctx context.Context) error
 	Close() error
+
+	// 沙箱应用凭据（platform_sandbox_apps）
+	GetOrCreateSandboxApp(ctx context.Context, appID string, initFn func(ctx context.Context) (SandboxApp, error)) (SandboxApp, error)
 
 	// 沙箱账号映射（platform_sandbox_accounts）
 	GetOrCreateSandboxAccount(ctx context.Context, appID, userID string, initFn func(ctx context.Context) (SandboxAccount, error)) (SandboxAccount, error)

@@ -416,6 +416,9 @@ func newIntegPlatformStore() *integPlatformStore {
 
 func (s *integPlatformStore) Ping(context.Context) error { return nil }
 func (s *integPlatformStore) Close() error               { return nil }
+func (s *integPlatformStore) GetOrCreateSandboxApp(context.Context, string, func(context.Context) (storage.SandboxApp, error)) (storage.SandboxApp, error) {
+	return storage.SandboxApp{}, storage.ErrNotImplemented
+}
 func (s *integPlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }

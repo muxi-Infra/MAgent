@@ -69,6 +69,9 @@ func (f *fakePlatformStore) GetApp(appID string) (storage.App, bool) {
 	app, ok := f.apps[appID]
 	return app, ok
 }
+func (f *fakePlatformStore) GetOrCreateSandboxApp(context.Context, string, func(context.Context) (storage.SandboxApp, error)) (storage.SandboxApp, error) {
+	return storage.SandboxApp{}, storage.ErrNotImplemented
+}
 func (f *fakePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }

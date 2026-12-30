@@ -754,12 +754,8 @@ func decodeSingleYAML(raw []byte, dst any) bool {
 	return decoder.Decode(&yaml.Node{}) == io.EOF
 }
 
-// Load 从 YAML 文件读取基础配置、按字段展开环境变量占位符并校验合法性。
-func Load(path string) (Config, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return Config{}, err
-	}
+// Parse 从 YAML 字节流解析基础配置、按字段展开环境变量占位符并校验合法性。
+func Parse(raw []byte) (Config, error) {
 	// 先填默认值，显式配置的零值或负值仍需通过 Validate。
 	cfg := Default()
 	if !decodeSingleYAML(raw, &cfg) {
@@ -771,6 +767,15 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// Load 从 YAML 文件读取基础配置、按字段展开环境变量占位符并校验合法性。
+func Load(path string) (Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	return Parse(raw)
 }
 
 // ValidKeyVersion 同时约束配置中的版本名和密文前缀。

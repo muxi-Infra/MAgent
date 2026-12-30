@@ -87,6 +87,7 @@ flowchart TD
 - [Agent 中台服务设计方案](docs/server-design.md)：从嵌入式 Go SDK 演进为多业务线隔离 Agent 中台服务的架构与表结构设计。
 - [Agent 中台 API 规范](docs/server-api.md)：中台 REST 与 SSE 接口契约、鉴权头、错误码及审批/断线续接时序。
 - [业务线接入指南](docs/business-onboarding.md)：新业务从入驻申请、Nacos 配置、HTTP MCP 与私有 Skill 接入到 BFF 对接与验收的全流程操作手册。
+- [服务器部署指南](docs/deployment.md)：基于阿里云 ACR、GitHub Actions、SSH + Docker Compose 与 Nacos 平台配置托管的自动化部署流程。
 - [服务端全栈测试报告](docs/server-e2e-test-report.md)：本地全栈环境（MySQL、Nacos 3.2、RustFS S3、HTTP MCP、本地沙箱）实测明细与缺陷修复记录。
 - [Runtime 装配约定](docs/runtime.md)：Profile 编译、模型回退、技能与工具暴露及 MCP 接入约定。
 - [上下文治理设计](docs/context-management.md)：上下文卸载（`OffloadStore` / `read_offload`）、L1 裁剪与 L2 摘要压缩机制。

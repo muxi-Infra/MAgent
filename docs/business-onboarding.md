@@ -76,7 +76,7 @@ ssrf:
 
 规则优先级如下。
 
-1. `blockedCidrs` 优先级最高，命中即拦截（同时 `EffectiveSSRF` 会自动把 `mysql.dsn`、`nacos.serverAddr`、`oss.endpoint`、`sandbox.shellBerth.baseUrl` 的字面量 IP 加入 `blockedCidrs`，防止业务 MCP 探测中台自身基础设施）。
+1. `blockedCidrs` 优先级最高，命中即拦截（同时 `EffectiveSSRF` 会自动把 `mysql.dsn`、`nacos.serverAddr`、`oss.endpoint`、`sandbox.shellBerth.baseUrl`、`sandbox.shellBerth.appsS3.endpoint` 的字面量 IP 加入 `blockedCidrs`，防止业务 MCP 探测中台自身基础设施）。
 2. 所有非公网与特殊网段（内网、回环、云元数据等）默认全部拦截，仅在显式配置于 `allowedCidrs` 且未命中 `blockedCidrs` 时放行。
 
 ### 2.3 同步模型目录并生效
@@ -295,7 +295,8 @@ description: 电商售后订单查询与退款处理规范，处理订单状态�
 
 - 中台通过 `GET /nacos/v3/client/ai/skills` 拉取 ZIP 包，自动剥离单层 `<skillName>/` 外壳并以只读权限缓存到本地。
 - 默认每 5 分钟（`nacos.skillTTL`）在入口请求时异步探测新版本并后台热切换，旧版本在所有在途 Run 释放后自动回收。
-- 模型可通过内置 `load_skill` 按需读取技能全文；若 Profile 开启 `sandbox: true`，中台同时将该业务已绑定的 Skill 以只读模式挂载至沙箱 `/skills/<skillName>/` 目录，沙箱内脚本可读不可写。
+- 模型可通过内置 `load_skill` 按需读取技能全文；若 Profile 开启 `sandbox: true`，中台会将该业务绑定的公共与私有 Skill 以只读方式暴露给沙箱（本地开发沙箱挂在 `/skills`，生产 ShellBerth 自动增量同步至独立应用 S3 桶 `<shellberth_app_id>/official/` 并挂载为 `/official`，受 rclone 目录缓存影响最多 15 秒生效）。
+- 编写 `SKILL.md` 时请始终使用**相对路径**（例如 `scripts/gen.py`）或在命令中引用 `$SKILLS_DIR`：运行时 `load_skill` 会自动附加当前沙箱的真实技能目录（`Base directory in sandbox: ...`），避免业务 Skill 与底层沙箱挂载名耦合。
 
 ## 6. 第五步 业务 BFF 后端接入
 

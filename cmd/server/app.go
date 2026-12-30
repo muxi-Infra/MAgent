@@ -499,7 +499,24 @@ func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps
 		return wsProvider, nil, nil
 	case config.SandboxProviderShellBerth:
 		sandboxClient := &http.Client{Timeout: cfg.Sandbox.ShellBerth.Timeout}
-		wsProvider, err := sandbox.NewShellBerthProvider(cfg.Sandbox.ShellBerth, st, sandboxClient)
+		overrides := make(map[string]sandbox.AppOverride)
+		for _, app := range cfg.Apps {
+			sbID := strings.TrimSpace(app.SandboxAppID)
+			sbKey := strings.TrimSpace(app.SandboxAppKey)
+			if sbID != "" || sbKey != "" {
+				overrides[strings.TrimSpace(app.AppID)] = sandbox.AppOverride{
+					SandboxAppID:  sbID,
+					SandboxAppKey: sbKey,
+				}
+			}
+		}
+		wsProvider, err := sandbox.NewShellBerthProvider(
+			cfg.Sandbox.ShellBerth,
+			st,
+			sandboxClient,
+			sandbox.WithAppOverrides(overrides),
+			sandbox.WithLogger(logger),
+		)
 		if err != nil {
 			return nil, nil, fmt.Errorf("init sandbox provider: %w", err)
 		}

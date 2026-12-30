@@ -15,7 +15,7 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
-// EnsureSchema 幂等创建六张治理表并校验租户列排序规则，不要求 DSN 开启 multiStatements。
+// EnsureSchema 幂等创建七张治理表并校验租户列排序规则，不要求 DSN 开启 multiStatements。
 // SDK 的 sessions 和 entries 另由 mysqlstore.EnsureSchema 创建。
 func EnsureSchema(ctx context.Context, db *sql.DB) error {
 	if db == nil {
@@ -40,6 +40,7 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 // IF NOT EXISTS 不会修正旧表。只检查参与租户隔离和凭据查找的列，不能用表默认值代替。
 func checkTenantCollations(ctx context.Context, db *sql.DB) error {
 	columns := [][2]string{
+		{"platform_sandbox_apps", "app_id"}, {"platform_sandbox_apps", "sandbox_app_id"},
 		{"platform_sandbox_accounts", "account_id"}, {"platform_sandbox_accounts", "app_id"}, {"platform_sandbox_accounts", "user_id"},
 		{"platform_sessions", "app_id"}, {"platform_sessions", "user_id"},
 		{"platform_runs", "app_id"}, {"platform_runs", "user_id"},
@@ -94,8 +95,9 @@ type MySQLPlatformStore struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	sandboxMu    sync.Mutex
-	sandboxLocks map[[2]string]*sandboxLock
+	sandboxMu       sync.Mutex
+	sandboxLocks    map[[2]string]*sandboxLock
+	sandboxAppLocks map[string]*sandboxLock
 }
 
 var _ PlatformStore = (*MySQLPlatformStore)(nil)
@@ -112,7 +114,12 @@ func NewMySQLPlatformStore(db *sql.DB, cipher *Cipher, opts ...MySQLOption) (*My
 	if db == nil || cipher == nil || cipher.keys[cipher.active] == nil {
 		return nil, ErrInvalidInput
 	}
-	s := &MySQLPlatformStore{db: db, cipher: cipher, sandboxLocks: make(map[[2]string]*sandboxLock)}
+	s := &MySQLPlatformStore{
+		db:              db,
+		cipher:          cipher,
+		sandboxLocks:    make(map[[2]string]*sandboxLock),
+		sandboxAppLocks: make(map[string]*sandboxLock),
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -184,8 +191,8 @@ func isDeadlock(err error) bool {
 	return errors.As(err, &me) && me.Number == 1213
 }
 
-func aadSandboxAPIKey(appID, userID, accountID string) []byte {
-	return []byte(fmt.Sprintf("platform_sandbox_accounts:%d:%s:%d:%s:%s:api_key", len(appID), appID, len(userID), userID, accountID))
+func aadSandboxAppKey(appID, sandboxAppID string) []byte {
+	return []byte(fmt.Sprintf("platform_sandbox_apps:%d:%s:%d:%s:app_key", len(appID), appID, len(sandboxAppID), sandboxAppID))
 }
 
 func dbError(err error) error {

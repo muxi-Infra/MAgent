@@ -207,10 +207,12 @@ func buildDeclaredAppAndConfig(appCfg config.DeclaredAppConfig) (storage.App, st
 		}
 	}
 	app := storage.App{
-		AppID:      appID,
-		Name:       name,
-		TokenHash:  auth.HashAppToken(appCfg.Token),
-		MCPConfigs: mcpCreds,
+		AppID:         appID,
+		Name:          name,
+		TokenHash:     auth.HashAppToken(appCfg.Token),
+		MCPConfigs:    mcpCreds,
+		SandboxAppID:  strings.TrimSpace(appCfg.SandboxAppID),
+		SandboxAppKey: appCfg.SandboxAppKey,
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:         slices.Clone(appCfg.AllowedModels),
 			AllowedNacosGroups:    groups,
@@ -668,6 +670,34 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	if skillRes.viewDir != "" {
 		mounts = append(mounts, runtime.WorkspaceMount{HostPath: skillRes.viewDir, MountPath: "/skills", ReadOnly: true})
 	}
+	hasSandboxProfile := false
+	for _, p := range profiles {
+		if p.Sandbox {
+			hasSandboxProfile = true
+			break
+		}
+	}
+	skillSandboxDir := ""
+	if sp, ok := r.deps.WorkspaceProvider.(skillSandboxDirProvider); ok {
+		skillSandboxDir = sp.SkillSandboxDir()
+	}
+	if hasSandboxProfile {
+		if syncer, ok := r.deps.WorkspaceProvider.(appSkillSyncer); ok {
+			syncDirs := make([]string, 0, len(r.deps.PublicSkillMounts)+1)
+			for _, m := range r.deps.PublicSkillMounts {
+				if dir := strings.TrimSpace(m.HostPath); dir != "" {
+					syncDirs = append(syncDirs, dir)
+				}
+			}
+			if skillRes.viewDir != "" {
+				syncDirs = append(syncDirs, skillRes.viewDir)
+			}
+			if err := syncer.SyncAppSkills(ctx, app.AppID, syncDirs); err != nil {
+				cleanup(nil)
+				return nil, fmt.Errorf("%w: sync app skills to sandbox: %v", errSandboxSkillSync, err)
+			}
+		}
+	}
 	var offloadStore session.OffloadStore
 	if r.deps.Offload != nil {
 		offloadStore = r.deps.Offload.ForSession(app.AppID, "")
@@ -684,6 +714,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 		AppID:             app.AppID,
 		WorkspaceProvider: r.deps.WorkspaceProvider,
 		WorkspaceMounts:   mounts,
+		SkillSandboxDir:   skillSandboxDir,
 		LazyWorkspace:     true,
 		// 模型凭据唯一来源是平台托管网关；缺失已在 compileProfiles 编译期拦截。
 		GetAPIKey: func(_ context.Context, provider ai.ProviderID) (string, error) {

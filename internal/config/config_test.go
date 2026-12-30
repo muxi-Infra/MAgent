@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -576,6 +577,59 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 	fullSB.Sandbox.ShellBerth.AdminKey = "sb-key"
 	if err := fullSB.ValidateForServe(); err != nil {
 		t.Fatalf("valid shellberth serve config failed: %v", err)
+	}
+	// 无 adminKey 时，若全部 declared apps 都配置了 sandboxAppKey 也应放行。
+	perAppKeySB := cfg
+	perAppKeySB.Sandbox.Provider = SandboxProviderShellBerth
+	perAppKeySB.Sandbox.ShellBerth.BaseURL = "http://shellberth.internal:9000"
+	perAppKeySB.Apps = []DeclaredAppConfig{{
+		AppID:         "mall",
+		Name:          "Mall",
+		Token:         "tok-mall",
+		SandboxAppKey: "sb-app-key-mall",
+		Config:        DeclaredAppSourceConfig{Mode: "file", File: "mall.yaml"},
+	}}
+	if err := perAppKeySB.ValidateForServe(); err != nil {
+		t.Fatalf("shellberth per-app sandboxAppKey serve config failed: %v", err)
+	}
+	// appsS3 半配必须拒绝，全配放行；officialDir 非法路径必须拒绝。
+	halfAppsS3 := fullSB
+	halfAppsS3.Sandbox.ShellBerth.AppsS3.Endpoint = "http://10.0.0.20:9000"
+	if err := halfAppsS3.ValidateForServe(); err == nil {
+		t.Fatal("incomplete shellBerth.appsS3 should fail ValidateForServe")
+	}
+	fullAppsS3 := fullSB
+	fullAppsS3.Sandbox.ShellBerth.AppsS3 = OSSConfig{
+		Endpoint:        "http://10.0.0.20:9000",
+		Bucket:          "sandbox-apps",
+		Region:          "us-east-1",
+		AccessKeyID:     "minio",
+		AccessKeySecret: "secret",
+		Timeout:         10 * time.Second,
+	}
+	if err := fullAppsS3.ValidateForServe(); err != nil {
+		t.Fatalf("valid shellberth appsS3 serve config failed: %v", err)
+	}
+	if !slices.Contains(fullAppsS3.EffectiveSSRF().BlockedCIDRs, "10.0.0.20/32") {
+		t.Fatalf("EffectiveSSRF should block shellBerth.appsS3 literal IP, got %v", fullAppsS3.EffectiveSSRF().BlockedCIDRs)
+	}
+	for _, badDir := range []string{"official", "/", "/workspace", "/workspace/skills", "/official/../etc", "/official dir"} {
+		bad := fullSB
+		bad.Sandbox.ShellBerth.OfficialDir = badDir
+		if err := bad.Validate(); err == nil {
+			t.Errorf("invalid officialDir %q should fail Validate", badDir)
+		}
+	}
+	badAlias := fullSB
+	badAlias.Apps = []DeclaredAppConfig{{
+		AppID:        "mall",
+		Name:         "Mall",
+		Token:        "tok-mall",
+		SandboxAppID: "Bad_Upper",
+		Config:       DeclaredAppSourceConfig{Mode: "file", File: "mall.yaml"},
+	}}
+	if err := badAlias.Validate(); err == nil {
+		t.Fatal("invalid sandboxAppId should fail Validate")
 	}
 
 	localCfg := cfg

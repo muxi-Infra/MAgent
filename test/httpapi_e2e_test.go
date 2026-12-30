@@ -63,6 +63,9 @@ func (s *e2ePlatformStore) hasApprovalDecision(toolCallID string, decision stora
 
 func (s *e2ePlatformStore) Ping(context.Context) error { return nil }
 func (s *e2ePlatformStore) Close() error               { return nil }
+func (s *e2ePlatformStore) GetOrCreateSandboxApp(context.Context, string, func(context.Context) (storage.SandboxApp, error)) (storage.SandboxApp, error) {
+	return storage.SandboxApp{}, storage.ErrNotImplemented
+}
 func (s *e2ePlatformStore) GetOrCreateSandboxAccount(context.Context, string, string, func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
 	return storage.SandboxAccount{}, storage.ErrNotImplemented
 }

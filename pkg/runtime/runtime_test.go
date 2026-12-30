@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -563,4 +564,75 @@ func TestRuntimeSystemPromptOptions(t *testing.T) {
 	if !strings.HasPrefix(got, "base prompt\n\n") || !strings.Contains(got, "helper: 协助排查") || strings.Contains(got, "   ") {
 		t.Fatalf("空白 WithExtraSystemPrompt 不应修改提示词: %q", got)
 	}
+}
+
+func TestSkillSandboxDirInjectedOnlyForSandboxProfiles(t *testing.T) {
+	models := runtimeTestModels()
+	skills := NewMemorySkillRegistry(Skill{
+		SkillMeta: SkillMeta{Name: "order-report", Description: "生成报表"},
+		Content:   "Run scripts/gen.py",
+	})
+	rt, err := New(Config{
+		Models:            models,
+		WorkspaceProvider: &noopWorkspaceProvider{},
+		SkillSandboxDir:   "/official/",
+		Skills:            skills,
+		Profiles: []AgentProfile{
+			{
+				Name:     "sb",
+				Provider: "stub",
+				Model:    "m1",
+				Sandbox:  true,
+				Skills:   []string{"order-report"},
+			},
+			{
+				Name:     "plain",
+				Provider: "stub",
+				Model:    "m1",
+				Sandbox:  false,
+				Skills:   []string{"order-report"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New runtime failed: %v", err)
+	}
+
+	execLoad := func(profileName string) string {
+		t.Helper()
+		ptools, ok := rt.ProfileTools(profileName)
+		if !ok {
+			t.Fatalf("missing profile %s", profileName)
+		}
+		for _, tool := range ptools {
+			if tool.Declaration().Name == "load_skill" {
+				res, err := tool.Execute(t.Context(), agent.ToolCall{
+					ID:        "c1",
+					Name:      "load_skill",
+					Arguments: json.RawMessage(`{"name":"order-report"}`),
+				}, nil)
+				if err != nil || res.IsError {
+					t.Fatalf("load_skill(%s) failed: res=%+v err=%v", profileName, res, err)
+				}
+				return res.Content[0].(ai.TextContent).Text
+			}
+		}
+		t.Fatalf("load_skill tool missing on %s", profileName)
+		return ""
+	}
+
+	gotSB := execLoad("sb")
+	if gotSB != "Base directory in sandbox: /official/order-report\n\nRun scripts/gen.py" {
+		t.Fatalf("sandbox load_skill = %q", gotSB)
+	}
+	gotPlain := execLoad("plain")
+	if gotPlain != "Run scripts/gen.py" {
+		t.Fatalf("non-sandbox load_skill = %q, want raw content", gotPlain)
+	}
+}
+
+type noopWorkspaceProvider struct{}
+
+func (*noopWorkspaceProvider) Open(context.Context, WorkspaceOpenRequest) (Workspace, error) {
+	return nil, errors.New("not used")
 }

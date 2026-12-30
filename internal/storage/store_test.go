@@ -7,8 +7,9 @@ import (
 	"testing"
 )
 
-func TestPlatformSchemaSQLContainsAllSixTables(t *testing.T) {
+func TestPlatformSchemaSQLContainsAllSevenTables(t *testing.T) {
 	wantTables := []string{
+		"platform_sandbox_apps",
 		"platform_sandbox_accounts",
 		"platform_sessions",
 		"platform_runs",

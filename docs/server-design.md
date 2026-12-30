@@ -58,7 +58,7 @@ MAgent 现有 `pkg/*` 是面向 Go 进程内嵌入设计的 Agent SDK。当多�
 | **Nacos 3.2+** | 出站监听 / HTTP（只读） | Config 模块托管 `runtime.yaml`、提示词与 MCP 工具 Schema（实时热推）；Skill Registry 托管业务与公共技能包。中台对 Nacos 只读不写。 |
 | **MySQL** | 出站 TCP | 持久化底层会话历史树（`sessions` / `entries`）与 9 张中台治理表（业务档案、配置快照、沙箱账号、Run 状态、配额计量与审批审计）。 |
 | **对象存储 OSS** | 出站 HTTPS | 承载超长工具输出的上下文卸载存储（`OffloadStore`），以纯逻辑键隔离存储。 |
-| **ShellBerth 沙箱服务** | 出站 HTTP | 基于 Bubblewrap + gocryptfs 提供租户级隔离的脚本执行工作区，默认禁外网。 |
+| **ShellBerth 沙箱服务** | 出站 HTTP + S3 | 基于 Bubblewrap + gocryptfs 提供应用级鉴权与租户级隔离的脚本执行工作区；新版 ShellBerth 默认开启联网，生产部署须在网络/防火墙层按需收紧出口。 |
 | **业务无状态 MCP 服务** | 出站 Streamable HTTP | 业务方自建工具服务，接收中台注入的服务间鉴权头与用户身份头，无状态执行业务操作。 |
 | **大模型供应商网关** | 出站 HTTPS / SSE | 按业务线独立凭据与 `base_url` 执行流式推理与上下文压缩摘要。 |
 
@@ -216,9 +216,9 @@ profiles:
 
 ### 6.2 沙箱与业务域共享 Skill 安全模型
 
-- **租户级执行隔离**：对 `(app_id, user_id)` 做无歧义长度编码映射唯一 ShellBerth 账号，依托 Bubblewrap 命名空间与 gocryptfs 加密目录隔离不同用户，默认禁外网、零宿主凭据注入。
-- **业务域只读共享 Skill**：宿主机物理缓存按 Nacos 坐标与版本哈希全局去重；沙箱启动时仅将当前 `app_id` 授权的不可变 Skill 目录以 **`ReadOnly: true` 挂载至 `/workspace` 外部的 `/skills`**（平台公共 Skill 只读置于 `/official`）。同业务线用户免拷贝共享只读脚本，既无法篡改污染他人，也无法窥探其他业务线私有资产（若远端沙箱环境不支持动态只读挂载，兼容降级为每次 Run 前同步至 `/workspace/.skills/` 且限制单文件 `<= 1 MiB`）。
-- **路径穿越与大文件桥接**：`internal/sandbox` 在宿主侧对沙箱文件读写路径做规范化边界校验，拦截 `..` 穿越与软链接逃逸；每次沙箱打开前与结算后全量清空 `/workspace`。当沙箱内脚本需处理 OSS 中的超长卸载输出时，由内置 `stage_offload` 工具从宿主直读 OSS 并写入 `/workspace`（超过 `1 MiB` 自动切分分片写入并在沙箱内合并）。
+- **应用级鉴权与租户级执行隔离**：MAgent 的每条业务线（`server.yaml` 的 `apps[]`）对应 ShellBerth 中一个独立 `app_id`（启动或首次使用时持 `X-Sandbox-Admin-Key` 自动 `POST /v1/apps` 注册并将加密 `app_key` 落库至 `platform_sandbox_apps`，支持通过 `apps[].sandboxAppKey` 覆盖，遇 `409` fail-fast 不自动轮换）；业务终端用户经确定性哈希 `u_<29位hex>` 映射至该应用下的独立 ShellBerth 用户，每次打开沙箱现签 15 分钟短期 Bearer 令牌并在关闭时主动撤销。依托 Bubblewrap 命名空间与 gocryptfs 加密目录隔离不同业务与不同用户，零宿主凭据注入。**部署注意**：ShellBerth v3 默认启用共享网络（`share_net=true`），若生产场景要求禁外网或防内网探测，须在宿主机防火墙或 Compose 网络层统一限制出口。
+- **业务域只读共享 Skill 与路径解耦**：宿主机物理缓存按 Nacos 坐标与版本哈希全局去重；对于 ShellBerth，中台在业务加载或热更新存在 `sandbox: true` 的 Profile 时，将**平台公共 Skill + 业务私有 Skill**增量同步至独立 `sandbox.shellBerth.appsS3` 桶的 `<shellberth_app_id>/official/`（先上传新增/变更、再删过期文件并保留目录标记；冷启失败 fail-fast，热更新失败保留旧 Runtime 并记录 `skill_sync_error`，接受 rclone 15s 目录缓存延迟）。业务 `SKILL.md` 仅写相对路径，不写死 `/skills` 或 `/official`：运行时由 `load_skill` 动态注入 `Base directory in sandbox: <dir>/<skill>` 并在 `Exec` 注入 `$SKILLS_DIR`（本地沙箱为 `/skills`，ShellBerth 默认 `/official` 且可通过 `officialDir` 配置），彻底解耦业务资产与底层沙箱挂载名。
+- **路径穿越、清场与大文件桥接**：`internal/sandbox` 在宿主侧对沙箱文件读写路径做规范化边界校验，拦截 `..` 穿越与越界写 `/official`；每次沙箱打开前与结算后通过 `bash` 全量清空 `/workspace`（ShellBerth v3 已取消 Bash 令牌桶限流）。当写入或 `stage_offload` 导出超过 `1 MiB` 的文件时，`ShellBerthProvider` 自动按 `1 MiB` 分片上传并在会话内原子合并（上限 `16 MiB`，对齐 ShellBerth `RLIMIT_FSIZE`）。
 
 ### 6.3 四级限流与软上限配额治理
 

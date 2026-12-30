@@ -34,7 +34,7 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 		clean, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
 		for _, table := range []string{"platform_usage_logs", "platform_approval_logs", "platform_runs",
-			"platform_sessions", "platform_daily_usage", "platform_sandbox_accounts"} {
+			"platform_sessions", "platform_daily_usage", "platform_sandbox_accounts", "platform_sandbox_apps"} {
 			if _, err := s.DB().ExecContext(clean, "DELETE FROM "+table+" WHERE app_id = ?", id); err != nil {
 				t.Errorf("clean %s: %v", table, err)
 			}
@@ -44,8 +44,16 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 		}
 	})
 
+	sbApp, err := s.GetOrCreateSandboxApp(ctx, id, func(context.Context) (SandboxApp, error) {
+		return SandboxApp{SandboxAppID: id, AppKey: "test-only-app-key"}, nil
+	})
+	checkError(t, err, nil)
+	if sbApp.AppKey != "test-only-app-key" || sbApp.SandboxAppID != id {
+		t.Fatal("unexpected sandbox app")
+	}
+
 	acct, err := s.GetOrCreateSandboxAccount(ctx, id, "user", func(context.Context) (SandboxAccount, error) {
-		return SandboxAccount{AccountID: id, APIKey: "test-only-key"}, nil
+		return SandboxAccount{AccountID: id}, nil
 	})
 	checkError(t, err, nil)
 	for range 2 {
@@ -54,7 +62,7 @@ func TestMySQLPlatformStore_LiveMySQL(t *testing.T) {
 	stale, err := s.ListStaleSandboxAccounts(ctx, testTime.Add(time.Millisecond))
 	checkError(t, err, nil)
 	if !slices.ContainsFunc(stale, func(a SandboxAccount) bool {
-		return a.AccountID == id && a.UpdatedAt.Equal(testTime) && a.APIKey == acct.APIKey
+		return a.AccountID == id && a.UpdatedAt.Equal(testTime)
 	}) {
 		t.Fatal("missing stale sandbox account")
 	}

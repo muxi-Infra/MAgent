@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	accountColumns = "account_id, app_id, user_id, api_key_enc, updated_at"
-	ownerMatch     = appMatch + " AND user_id = ?"
+	sandboxAppColumns = "app_id, sandbox_app_id, app_key_enc, updated_at"
+	accountColumns    = "account_id, app_id, user_id, updated_at"
+	ownerMatch        = appMatch + " AND user_id = ?"
 )
 
 type sandboxLock struct {
@@ -17,23 +19,23 @@ type sandboxLock struct {
 	refs int // 持锁者和等待者，均由 sandboxMu 保护
 }
 
-func (s *MySQLPlatformStore) lockSandbox(ctx context.Context, key [2]string) (func(), error) {
-	s.sandboxMu.Lock()
-	lock := s.sandboxLocks[key]
+func acquireSandboxLock[K comparable](ctx context.Context, mu *sync.Mutex, locks map[K]*sandboxLock, key K) (func(), error) {
+	mu.Lock()
+	lock := locks[key]
 	if lock == nil {
 		lock = &sandboxLock{held: make(chan struct{}, 1)}
-		s.sandboxLocks[key] = lock
+		locks[key] = lock
 	}
 	lock.refs++
-	s.sandboxMu.Unlock()
+	mu.Unlock()
 
 	unref := func() {
-		s.sandboxMu.Lock()
+		mu.Lock()
 		lock.refs--
 		if lock.refs == 0 {
-			delete(s.sandboxLocks, key)
+			delete(locks, key)
 		}
-		s.sandboxMu.Unlock()
+		mu.Unlock()
 	}
 	select {
 	case <-ctx.Done():
@@ -47,17 +49,89 @@ func (s *MySQLPlatformStore) lockSandbox(ctx context.Context, key [2]string) (fu
 	}
 }
 
+func (s *MySQLPlatformStore) lockSandbox(ctx context.Context, key [2]string) (func(), error) {
+	return acquireSandboxLock(ctx, &s.sandboxMu, s.sandboxLocks, key)
+}
+
+func (s *MySQLPlatformStore) lockSandboxApp(ctx context.Context, appID string) (func(), error) {
+	return acquireSandboxLock(ctx, &s.sandboxMu, s.sandboxAppLocks, appID)
+}
+
+func (s *MySQLPlatformStore) scanSandboxApp(row scanner) (SandboxApp, error) {
+	var app SandboxApp
+	var encrypted string
+	if err := row.Scan(&app.AppID, &app.SandboxAppID, &encrypted, &app.UpdatedAt); err != nil {
+		return SandboxApp{}, dbError(err)
+	}
+	key, err := s.cipher.DecryptStringWithAAD(aadSandboxAppKey(app.AppID, app.SandboxAppID), encrypted)
+	if err != nil {
+		return SandboxApp{}, err
+	}
+	app.AppKey = key
+	return app, nil
+}
+
+// GetOrCreateSandboxApp 按业务 appID 获取或首次注册并加密持久化 ShellBerth 应用凭据。
+func (s *MySQLPlatformStore) GetOrCreateSandboxApp(ctx context.Context, appID string,
+	initFn func(context.Context) (SandboxApp, error)) (SandboxApp, error) {
+	if !validSafeIDs(64, appID) {
+		return SandboxApp{}, ErrInvalidInput
+	}
+	lookup := func() (SandboxApp, error) {
+		return s.scanSandboxApp(s.db.QueryRowContext(ctx, "SELECT "+sandboxAppColumns+
+			" FROM platform_sandbox_apps WHERE "+appMatch, appID))
+	}
+	app, err := lookup()
+	if !errors.Is(err, ErrNotFound) {
+		return app, err
+	}
+	unlock, err := s.lockSandboxApp(ctx, appID)
+	if err != nil {
+		return SandboxApp{}, err
+	}
+	defer unlock()
+	// 等待期间同一 Store 的前一个请求可能已完成应用注册。
+	app, err = lookup()
+	if !errors.Is(err, ErrNotFound) {
+		return app, err
+	}
+	if initFn == nil {
+		return SandboxApp{}, ErrInvalidInput
+	}
+	app, err = initFn(ctx)
+	if err != nil {
+		return SandboxApp{}, err
+	}
+	if !validSafeIDs(64, app.SandboxAppID) || strings.TrimSpace(app.AppKey) == "" {
+		return SandboxApp{}, ErrInvalidInput
+	}
+	app.AppID = appID
+	app.UpdatedAt = platformTime(app.UpdatedAt)
+	encrypted, err := s.cipher.EncryptStringWithAAD(aadSandboxAppKey(appID, app.SandboxAppID), app.AppKey)
+	if err != nil {
+		return SandboxApp{}, err
+	}
+	_, err = s.db.ExecContext(ctx, "INSERT INTO platform_sandbox_apps ("+sandboxAppColumns+") VALUES (?, ?, ?, ?)",
+		appID, app.SandboxAppID, encrypted, app.UpdatedAt)
+	if errors.Is(dbError(err), ErrAlreadyExists) {
+		// 只按业务归属重读并发胜者，禁止按冲突的 sandbox_app_id 读取其他业务线的凭据。
+		winner, lookupErr := lookup()
+		if errors.Is(lookupErr, ErrNotFound) {
+			return SandboxApp{}, ErrAlreadyExists
+		}
+		return winner, lookupErr
+	}
+	if err != nil {
+		return SandboxApp{}, err
+	}
+	return app, nil
+}
+
 func (s *MySQLPlatformStore) scanAccount(row scanner) (SandboxAccount, error) {
 	var account SandboxAccount
-	var encrypted string
-	if err := row.Scan(&account.AccountID, &account.AppID, &account.UserID, &encrypted, &account.UpdatedAt); err != nil {
+	if err := row.Scan(&account.AccountID, &account.AppID, &account.UserID, &account.UpdatedAt); err != nil {
 		return SandboxAccount{}, dbError(err)
 	}
-	key, err := s.cipher.DecryptStringWithAAD(aadSandboxAPIKey(account.AppID, account.UserID, account.AccountID), encrypted)
-	if err != nil {
-		return SandboxAccount{}, err
-	}
-	account.APIKey = key
 	return account, nil
 }
 
@@ -92,19 +166,15 @@ func (s *MySQLPlatformStore) GetOrCreateSandboxAccount(ctx context.Context, appI
 	if err != nil {
 		return SandboxAccount{}, err
 	}
-	if !validSafeIDs(128, account.AccountID) || strings.TrimSpace(account.APIKey) == "" {
+	if !validSafeIDs(128, account.AccountID) {
 		return SandboxAccount{}, ErrInvalidInput
 	}
 	account.AppID, account.UserID = appID, userID
 	account.UpdatedAt = platformTime(account.UpdatedAt)
-	encrypted, err := s.cipher.EncryptStringWithAAD(aadSandboxAPIKey(appID, userID, account.AccountID), account.APIKey)
-	if err != nil {
-		return SandboxAccount{}, err
-	}
-	_, err = s.db.ExecContext(ctx, "INSERT INTO platform_sandbox_accounts ("+accountColumns+") VALUES (?, ?, ?, ?, ?)",
-		account.AccountID, appID, userID, encrypted, account.UpdatedAt)
+	_, err = s.db.ExecContext(ctx, "INSERT INTO platform_sandbox_accounts ("+accountColumns+") VALUES (?, ?, ?, ?)",
+		account.AccountID, appID, userID, account.UpdatedAt)
 	if errors.Is(dbError(err), ErrAlreadyExists) {
-		// 只按归属重读并发胜者，禁止按冲突的 account_id 读取其他租户的凭据。
+		// 只按归属重读并发胜者，禁止按冲突的 account_id 读取其他租户记录。
 		winner, lookupErr := lookup()
 		if errors.Is(lookupErr, ErrNotFound) {
 			return SandboxAccount{}, ErrAlreadyExists

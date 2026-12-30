@@ -151,8 +151,8 @@ func TestCipherJSON(t *testing.T) {
 
 func TestCipherAADPreventsCrossTenantSubstitution(t *testing.T) {
 	c := testCipher(t)
-	aadA := aadSandboxAPIKey("app-a", "u1", "acct-1")
-	aadB := aadSandboxAPIKey("app-b", "u1", "acct-1")
+	aadA := aadSandboxAppKey("app-a", "sb-a")
+	aadB := aadSandboxAppKey("app-b", "sb-a")
 	ct, err := c.EncryptStringWithAAD(aadA, "sk-tenant-a")
 	checkError(t, err, nil)
 

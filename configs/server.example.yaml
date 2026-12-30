@@ -44,6 +44,17 @@ sandbox:
   shellBerth:
     baseUrl: "${SHELLBERTH_BASE_URL}"
     adminKey: "${SHELLBERTH_ADMIN_KEY}"
+    # 沙箱内只读 Skill 挂载目录（默认 /official；运行时由 load_skill 与 $SKILLS_DIR 动态注入，业务 SKILL.md 仅需写相对路径）。
+    officialDir: /official
+    # 用于同步各业务 /official 只读技能目录的独立 S3/MinIO 桶（ShellBerth APPS_REMOTE，切勿与 offload 混桶）。
+    # appsS3:
+    #   endpoint: "${SHELLBERTH_APPS_S3_ENDPOINT}"
+    #   bucket: "${SHELLBERTH_APPS_S3_BUCKET}"
+    #   region: "${SHELLBERTH_APPS_S3_REGION}"
+    #   accessKeyId: "${SHELLBERTH_APPS_S3_ACCESS_KEY_ID}"
+    #   accessKeySecret: "${SHELLBERTH_APPS_S3_ACCESS_KEY_SECRET}"
+    #   forcePathStyle: true
+    #   timeout: 30s
     timeout: 30s
     idleAccountDays: 30
   local:

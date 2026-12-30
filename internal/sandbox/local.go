@@ -87,6 +87,11 @@ func (p *LocalWorkspaceProvider) RootDir() string {
 	return p.rootDir
 }
 
+// SkillSandboxDir 返回本地沙箱内只读 Skill 挂载目录（固定为 /skills）。
+func (p *LocalWorkspaceProvider) SkillSandboxDir() string {
+	return virtualSkillsRoot
+}
+
 // pathMapping 描述沙箱内虚拟目录到宿主隔离目录的映射关系。
 type pathMapping struct {
 	virtualPath string

@@ -68,7 +68,7 @@ func TestMySQLSchemaAndPool(t *testing.T) {
 	noSecrets(t, err.Error(), "secret-pwd")
 	for i := 1; i <= 2; i++ {
 		checkError(t, EnsureSchema(ctx, db), nil)
-		if d.creates != 6*i || len(d.tables) != 6 {
+		if d.creates != 7*i || len(d.tables) != 7 {
 			t.Fatal("schema statement count", d.creates)
 		}
 	}
@@ -176,7 +176,7 @@ func TestMySQLIdentifierBounds(t *testing.T) {
 		})
 		checkError(t, err, ErrInvalidInput)
 		_, err = s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
-			return SandboxAccount{AccountID: bad, APIKey: "key"}, nil
+			return SandboxAccount{AccountID: bad}, nil
 		})
 		checkError(t, err, ErrInvalidInput)
 		checkError(t, s.TouchSandboxAccount(ctx, bad, testTime), ErrInvalidInput)
@@ -239,7 +239,7 @@ func TestIdempotentUpdatesChangedRowsOnly(t *testing.T) {
 	d.changedRowsOnly = true
 	ctx := t.Context()
 	_, err := s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
-		return SandboxAccount{AccountID: "acct", APIKey: "key", UpdatedAt: testTime}, nil
+		return SandboxAccount{AccountID: "acct", UpdatedAt: testTime}, nil
 	})
 	checkError(t, err, nil)
 	rec := SessionRecord{AppID: "a", UserID: "u", SessionID: "s", AgentID: "agent", CreatedAt: testTime}
@@ -258,7 +258,7 @@ func TestSandboxAccountSingleCreatorAndCanceledWaiter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := testStore(t)
 		ctx := t.Context()
-		want := SandboxAccount{AppID: "a", UserID: "u", AccountID: "acct", APIKey: "key", UpdatedAt: testTime}
+		want := SandboxAccount{AppID: "a", UserID: "u", AccountID: "acct", UpdatedAt: testTime}
 		var calls atomic.Int32
 		release := make(chan struct{})
 		initFn := func(context.Context) (SandboxAccount, error) {
@@ -320,7 +320,7 @@ func TestSandboxAccountIndependentOwners(t *testing.T) {
 				_, err := s.GetOrCreateSandboxAccount(t.Context(), key[0], key[1], func(context.Context) (SandboxAccount, error) {
 					entered <- struct{}{}
 					<-release
-					return SandboxAccount{AccountID: key[0] + key[1], APIKey: "key"}, nil
+					return SandboxAccount{AccountID: key[0] + key[1]}, nil
 				})
 				if err != nil {
 					t.Errorf("owner %v: %v", key, err)
@@ -344,7 +344,7 @@ func TestMySQLSandboxAccounts(t *testing.T) {
 	initErr := errors.New("provisioning failure")
 	_, err = s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) { return SandboxAccount{}, initErr })
 	checkError(t, err, initErr)
-	_, err = s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) { return SandboxAccount{AccountID: "x"}, nil })
+	_, err = s.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) { return SandboxAccount{}, nil })
 	checkError(t, err, ErrInvalidInput)
 	// 两个独立 Store 共享同一数据库，均读到空行后才允许 INSERT，保证触发 1062。
 	other, err := NewMySQLPlatformStore(s.DB(), s.cipher)
@@ -361,7 +361,7 @@ func TestMySQLSandboxAccounts(t *testing.T) {
 			acct, err := client.GetOrCreateSandboxAccount(ctx, "a", "u", func(context.Context) (SandboxAccount, error) {
 				ready.Done()
 				ready.Wait()
-				return SandboxAccount{AccountID: fmt.Sprintf("account-%d", i), APIKey: fmt.Sprintf("sandbox-secret-%d", i), UpdatedAt: testTime}, nil
+				return SandboxAccount{AccountID: fmt.Sprintf("account-%d", i), UpdatedAt: testTime}, nil
 			})
 			results <- outcome{acct, err}
 		}()
@@ -373,11 +373,6 @@ func TestMySQLSandboxAccounts(t *testing.T) {
 	if winner != two.account || winner.AppID != "a" || winner.UserID != "u" || d.duplicates != 1 {
 		t.Fatal("loser did not reload committed account")
 	}
-	enc := record(t, d, "platform_sandbox_accounts", winner.AccountID)["api_key_enc"].(string)
-	if !strings.HasPrefix(enc, "v1:") {
-		t.Fatal("unencrypted sandbox key")
-	}
-	noSecrets(t, enc, "sandbox-secret")
 	reused, err := s.GetOrCreateSandboxAccount(ctx, "a", "u", nil)
 	checkError(t, err, nil)
 	if reused != winner {
@@ -389,22 +384,80 @@ func TestMySQLSandboxAccounts(t *testing.T) {
 	for i := range 3 {
 		id := fmt.Sprintf("old%d", i)
 		_, err = s.GetOrCreateSandboxAccount(ctx, "a", id, func(context.Context) (SandboxAccount, error) {
-			return SandboxAccount{AccountID: id, APIKey: "secret-" + id}, nil
+			return SandboxAccount{AccountID: id}, nil
 		})
 		checkError(t, err, nil)
 		checkError(t, s.TouchSandboxAccount(ctx, id, cutoff.AddDate(0, 0, -i)), nil)
 	}
 	stale, err := s.ListStaleSandboxAccounts(ctx, cutoff)
 	checkError(t, err, nil)
-	if len(stale) != 2 || stale[0].APIKey != "secret-old2" || stale[1].AccountID != "old1" {
+	if len(stale) != 2 || stale[0].AccountID != "old2" || stale[1].AccountID != "old1" {
 		t.Fatal("incorrect stale cutoff or order")
 	}
 	checkError(t, s.DeleteSandboxAccount(ctx, "old1"), nil)
 	checkError(t, s.DeleteSandboxAccount(ctx, "old1"), ErrNotFound)
 	checkError(t, s.TouchSandboxAccount(ctx, "old1", testTime), ErrNotFound)
-	_, err = s.db.ExecContext(ctx, "UPDATE platform_sandbox_accounts SET api_key_enc = ? WHERE account_id = ?", "v1:bad", "old2")
+}
+
+func TestMySQLSandboxApps(t *testing.T) {
+	s, d := testStore(t)
+	ctx := t.Context()
+	_, err := s.GetOrCreateSandboxApp(ctx, "a", nil)
+	checkError(t, err, ErrInvalidInput)
+	initErr := errors.New("app provisioning failure")
+	_, err = s.GetOrCreateSandboxApp(ctx, "a", func(context.Context) (SandboxApp, error) { return SandboxApp{}, initErr })
+	checkError(t, err, initErr)
+	_, err = s.GetOrCreateSandboxApp(ctx, "a", func(context.Context) (SandboxApp, error) { return SandboxApp{SandboxAppID: "sb-a"}, nil })
+	checkError(t, err, ErrInvalidInput)
+
+	// 两个独立 Store 并发写同一 app_id，触发 1062 后落败方重读胜出记录。
+	other, err := NewMySQLPlatformStore(s.DB(), s.cipher)
 	checkError(t, err, nil)
-	_, err = s.ListStaleSandboxAccounts(ctx, cutoff)
+	var ready sync.WaitGroup
+	ready.Add(2)
+	type outcome struct {
+		app SandboxApp
+		err error
+	}
+	results := make(chan outcome, 2)
+	for i, client := range []*MySQLPlatformStore{s, other} {
+		go func() {
+			app, err := client.GetOrCreateSandboxApp(ctx, "a", func(context.Context) (SandboxApp, error) {
+				ready.Done()
+				ready.Wait()
+				return SandboxApp{
+					SandboxAppID: fmt.Sprintf("sb-app-%d", i),
+					AppKey:       fmt.Sprintf("app-secret-%d", i),
+					UpdatedAt:    testTime,
+				}, nil
+			})
+			results <- outcome{app, err}
+		}()
+	}
+	one, two := <-results, <-results
+	checkError(t, one.err, nil)
+	checkError(t, two.err, nil)
+	winner := one.app
+	if winner != two.app || winner.AppID != "a" || d.duplicates != 1 {
+		t.Fatal("loser did not reload committed sandbox app")
+	}
+	enc := record(t, d, "platform_sandbox_apps", "a")["app_key_enc"].(string)
+	if !strings.HasPrefix(enc, "v1:") {
+		t.Fatal("unencrypted sandbox app key")
+	}
+	noSecrets(t, enc, "app-secret")
+	reused, err := s.GetOrCreateSandboxApp(ctx, "a", nil)
+	checkError(t, err, nil)
+	if reused != winner {
+		t.Fatal("wrong sandbox app on reuse")
+	}
+	// 不同业务不能复用同一个 sandbox_app_id。
+	_, err = s.GetOrCreateSandboxApp(ctx, "b", func(context.Context) (SandboxApp, error) { return winner, nil })
+	checkError(t, err, ErrAlreadyExists)
+	// 损坏密文应返回 ErrInvalidCiphertext。
+	_, err = s.db.ExecContext(ctx, "UPDATE platform_sandbox_apps SET app_key_enc = ? WHERE app_id = ?", "v1:bad", "a")
+	checkError(t, err, nil)
+	_, err = s.GetOrCreateSandboxApp(ctx, "a", nil)
 	checkError(t, err, ErrInvalidCiphertext)
 }
 
@@ -851,31 +904,31 @@ func TestMySQLDeadlockRetryAndTenantAAD(t *testing.T) {
 	_, err = s.ListStaleSandboxAccounts(ctx, time.Time{})
 	checkError(t, err, ErrInvalidInput)
 
-	// 3. 沙箱账号加密跨租户替换密文必须被租户 AAD 拦截。
-	_, err = s.GetOrCreateSandboxAccount(ctx, "app-a", "u1", func(context.Context) (SandboxAccount, error) {
-		return SandboxAccount{AccountID: "acct-a", APIKey: "secret-a", UpdatedAt: testTime}, nil
+	// 3. 沙箱应用凭据跨业务替换密文必须被租户 AAD 拦截。
+	_, err = s.GetOrCreateSandboxApp(ctx, "app-a", func(context.Context) (SandboxApp, error) {
+		return SandboxApp{SandboxAppID: "app-a", AppKey: "secret-a", UpdatedAt: testTime}, nil
 	})
 	checkError(t, err, nil)
-	_, err = s.GetOrCreateSandboxAccount(ctx, "app-b", "u1", func(context.Context) (SandboxAccount, error) {
-		return SandboxAccount{AccountID: "acct-b", APIKey: "secret-b", UpdatedAt: testTime}, nil
+	_, err = s.GetOrCreateSandboxApp(ctx, "app-b", func(context.Context) (SandboxApp, error) {
+		return SandboxApp{SandboxAppID: "app-b", AppKey: "secret-b", UpdatedAt: testTime}, nil
 	})
 	checkError(t, err, nil)
 	db.mu.Lock()
 	var encA any
-	for _, row := range db.tables["platform_sandbox_accounts"].rows {
-		if row["account_id"] == "acct-a" {
-			encA = row["api_key_enc"]
+	for _, row := range db.tables["platform_sandbox_apps"].rows {
+		if row["app_id"] == "app-a" {
+			encA = row["app_key_enc"]
 		}
 	}
-	for _, row := range db.tables["platform_sandbox_accounts"].rows {
-		if row["account_id"] == "acct-b" {
-			row["api_key_enc"] = encA
+	for _, row := range db.tables["platform_sandbox_apps"].rows {
+		if row["app_id"] == "app-b" {
+			row["app_key_enc"] = encA
 		}
 	}
 	db.mu.Unlock()
-	_, err = s.GetOrCreateSandboxAccount(ctx, "app-b", "u1", func(context.Context) (SandboxAccount, error) {
+	_, err = s.GetOrCreateSandboxApp(ctx, "app-b", func(context.Context) (SandboxApp, error) {
 		t.Fatal("existing row should not re-provision")
-		return SandboxAccount{}, nil
+		return SandboxApp{}, nil
 	})
 	if !errors.Is(err, ErrInvalidCiphertext) {
 		t.Fatalf("cross-tenant ciphertext swap = %v, want ErrInvalidCiphertext", err)

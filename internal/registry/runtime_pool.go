@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -361,6 +362,18 @@ func (r *AppRegistry) triggerAsyncReload(appID string, kind watchKind) {
 	})
 }
 
+var errSandboxSkillSync = errors.New("registry: sandbox skill sync failed")
+
+// skillSandboxDirProvider 由支持只读技能目录的 WorkspaceProvider 可选实现（例如本地 /skills、ShellBerth /official）。
+type skillSandboxDirProvider interface {
+	SkillSandboxDir() string
+}
+
+// appSkillSyncer 由需要主动向远端同步只读技能目录的 WorkspaceProvider 可选实现（例如 ShellBerth S3 /official 同步）。
+type appSkillSyncer interface {
+	SyncAppSkills(ctx context.Context, appID string, sourceDirs []string) error
+}
+
 // reloadActiveConfig 执行锁外预编译与探针、锁内校验 epoch 并原子热切换，失败保留旧 Runtime。
 func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind watchKind, forceSkillRefresh bool) {
 	slot := r.getSlot(appID)
@@ -384,6 +397,9 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 	})
 	if err != nil {
 		slot.setSyncError(kind, err.Error())
+		if errors.Is(err, errSandboxSkillSync) && kind != watchKindSkill {
+			slot.setSyncError(watchKindSkill, err.Error())
+		}
 		return
 	}
 

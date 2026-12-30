@@ -122,6 +122,7 @@ type Config struct {
 	AppID             string
 	WorkspaceProvider WorkspaceProvider
 	WorkspaceMounts   []WorkspaceMount
+	SkillSandboxDir   string // 沙箱内只读技能根目录（如 /skills 或 /official），为空时不向 load_skill 附加路径提示
 	LazyWorkspace     bool
 	PromptHandler     ApprovalPromptHandler
 	GetAPIKey         func(ctx context.Context, provider ai.ProviderID) (string, error)
@@ -223,6 +224,7 @@ func NewWithContext(ctx context.Context, cfg Config) (*Runtime, error) {
 
 	cfgCopy := cfg
 	cfgCopy.WorkspaceMounts = slices.Clone(cfg.WorkspaceMounts)
+	cfgCopy.SkillSandboxDir = strings.TrimRight(strings.TrimSpace(cfg.SkillSandboxDir), "/")
 	r := &Runtime{
 		models:   cfg.Models,
 		tools:    toolReg,
@@ -329,7 +331,11 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 		if r.skills == nil {
 			return nil, fmt.Errorf("%w: profile %q requires skills but Skills registry is nil", ErrInvalidConfig, profile.Name)
 		}
-		index, metas, lt, err := PrepareSkills(context.Background(), r.skills, profile.Skills)
+		skillBaseDir := ""
+		if profile.Sandbox {
+			skillBaseDir = r.cfg.SkillSandboxDir
+		}
+		index, metas, lt, err := prepareSkillsWithBaseDir(context.Background(), r.skills, profile.Skills, skillBaseDir)
 		if err != nil {
 			return nil, err
 		}

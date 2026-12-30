@@ -105,19 +105,18 @@ skillSources:
 
 mcpServers:
   order_api:
-    transport: http
-    url: "https://order-mcp.internal.example.com/mcp"
+    mcpName: mall-order-mcp        # 必填：Nacos 3.2+「AI 注册中心 → MCP 管理」中的服务名
+    namespace: prod                # 可选：缺省复用平台 nacos.namespace
+    version: "1.0.0"               # 可选：缺省拉取最新已发布版本
     optional: false
     connectTimeout: 5s
     toolTimeout: 15s
     forwardHeaders:
       - "X-User-Id"
       - "X-Trace-Id"
-    # 二选一：内联 tools 或指向 Nacos 独立 Schema 文件 schemaSource
-    schemaSource:
-      from: nacos
-      group: mall-group
-      dataId: order-api-tools.yaml
+    circuitBreaker:
+      failureThreshold: 5          # 可选：连续传输/5xx 失败阈值（默认 5）
+      cooldown: 30s                # 可选：熔断冷却恢复窗口（默认 30s）
 
 profiles:
   after-sales:
@@ -159,7 +158,7 @@ profiles:
 以下任意一项违规都会在启动期报错退出，或在 Nacos 热更新时拒绝切换并保留旧版本继续服务。
 
 - **模型越权**：`provider` 必须在平台 `providers` 中托管，且 `<provider>/<model>` 必须存在于有效模型目录并命中 `allowedModels`。
-- **Nacos Group 越权**：主配置、`systemPromptSource`、`schemaSource` 与 `skillSources` 的 `group` 必须全部在 `allowedNacosGroups` 内。
+- **Nacos Group / MCP 白名单越权**：主配置、`systemPromptSource` 与 `skillSources` 的 `group` 必须在 `allowedNacosGroups` 内；若平台配置了 `allowedMcpServers`，`mcpServers.<alias>.mcpName` 必须命中白名单。
 - **保留工具名冲突**：禁止任何自定义工具占用全局内置保留名（`load_skill`、`read_offload`、`grep_offload`）或沙箱保留名（`bash`、`read_file`、`write_file`、`stage_offload`）。
 - **工具名格式**：MCP 工具统一按 `<alias>__<tool_name>` 暴露（双下划线），在 `profiles.<id>.tools` 与 `approval.rules` 中须使用完整带前缀名称。
 - **数值钳制**：`maxTurns`、`maxToolCalls` 与 `toolTimeout` 不能超过平台全局 `limits` 硬上限（MCP 工具超时硬上限 60 秒）。
@@ -173,21 +172,17 @@ profiles:
 
 ### 4.1 协议与安全约束
 
-- **传输协议**：仅支持 `transport: http`（MCP StreamableHTTP），明确禁用 `stdio` 与旧版 `sse`。
-- **连接保活**：中台内置连接探测与 `watchLoop` 保活机制，推荐使用有状态 `StreamableHTTPHandler`（允许 `Mcp-Session-Id` 与 `GET /mcp` SSE 通道）以维持探活就绪态。
+- **统一注册与协议**：所有业务 MCP 统一托管在 Nacos 3.2+「AI 注册中心 → MCP 管理」，支持 `mcp-streamable`（Streamable HTTP）与 `mcp-sse`（SSE）两种协议，明确禁用 `stdio` 与非原生 MCP 的 `http`。
+- **多实例路由与自动熔断**：当 Nacos MCP 管理返回多个 `backendEndpoints` 时自动轮询调度；仅对传输层故障（超时、连接拒绝、断流、5xx）计数触发节点级熔断（默认连续失败 `5` 次进入 `open`，`30s` 冷却后进入 `half_open` 探活恢复），业务级 `4xx` 不会误杀熔断。
+- **动态端点 SSRF 边界**：从 Nacos MCP Registry 发现的私有内网地址与域名自动放行（免配 `ssrf.allowedCidrs` 白名单），但依然硬禁云元数据网段（`169.254.0.0/16`、`100.100.100.200/32`）与中台自身基础设施 IP。
 - **服务间鉴权**：凭据仅配在平台侧 `apps[].mcpConfigs.<alias>`，由中台自动注入 `Authorization: Bearer <token>` 与自定义 `headers`。
 - **业务上下文透传**：`forwardHeaders` 仅允许声明 `X-User-Id` 与 `X-Trace-Id`（严禁配置 `Authorization` 或其他未允许头）。业务 MCP 必须依据 `X-User-Id` 校验当前终端用户是否有权操作目标资源，不能仅凭中台服务间 Token 放行全部数据。
 - **响应体上限**：单次 MCP 工具调用返回体硬上限为 `5 MiB`，超限将被截断并转为工具错误返回给模型。
 - **容灾语义**：`optional: false` 的必填 MCP 探针失败会阻断冷启动或令依赖它的 Agent 不可用（返回 `503 mcp_unavailable`）；非核心辅助 MCP 应标记 `optional: true`。
 
-### 4.2 静态工具 Schema 声明（必选）
+### 4.2 在 Nacos MCP 管理中发布工具与端点
 
-MAgent 要求每个 `mcpServers.<alias>` 必须静态声明工具定义，不依赖启动期动态 `tools/list`，以防止外部服务端篡改工具描述注入提示词或新增未审批高危工具。支持二选一写法。
-
-1. 在主配置内联 `tools:` 列表（工具数量少时使用）。
-2. 在 Nacos 单独维护 `order-api-tools.yaml` 并通过 `schemaSource` 引用（支持 Schema 独立热更新）。
-
-独立的 `order-api-tools.yaml` 格式如下。
+MAgent 直接从 Nacos 3.2+「MCP 管理」拉取 `protocol`、`backendEndpoints` + `exportPath` 与 `toolSpec.tools`（无需在 `runtime.yaml` 手写 `url` 或维护独立的 `schemaSource` 文件），并按 `nacos.mcpTTL`（默认 `1m`）在后台自动感知更新；如需立即生效，可调用管理员接口 `POST /admin/v1/mcp/refresh`。
 
 ```yaml
 tools:

@@ -767,11 +767,13 @@ type ToolInfo struct {
 	Source      string // ToolSourceBuiltin / ToolSourceLocal / "<mcp_server>"
 }
 
-// MCPServerStatus 描述单台 MCP 服务器的连通与就绪状态。
+// MCPServerStatus 描述单台 MCP 服务器的连通、就绪与熔断健康状态。
 type MCPServerStatus struct {
-	Name      string
-	Ready     bool
-	ToolCount int
+	Name                string
+	Ready               bool
+	ToolCount           int
+	CircuitState        string
+	ConsecutiveFailures int
 }
 
 // RuntimeStatus 描述 Runtime 当前的只读运行状态快照。
@@ -891,19 +893,35 @@ func (r *Runtime) ToolInfos(profileName string) ([]ToolInfo, bool) {
 	return infos, true
 }
 
-// Status 返回当前 Runtime 的关闭状态与各 MCP 服务器连通状态快照。
+type healthReportingToolSource interface {
+	ServerHealth(server string) mcp.ServerHealth
+}
+
+// Status 返回当前 Runtime 的关闭状态与各 MCP 服务器连通与熔断状态快照。
 func (r *Runtime) Status() RuntimeStatus {
 	r.mu.RLock()
 	closed := r.closed
 	r.mu.RUnlock()
 
 	status := RuntimeStatus{Closed: closed}
+	dyn := r.tools.dynamicSource()
+	healthReporter, _ := dyn.(healthReportingToolSource)
 	r.forEachMCPServer(func(name string, ready bool, srvTools []agent.Tool) {
-		status.MCPServers = append(status.MCPServers, MCPServerStatus{
-			Name:      name,
-			Ready:     ready,
-			ToolCount: len(srvTools),
-		})
+		entry := MCPServerStatus{
+			Name:         name,
+			Ready:        ready,
+			ToolCount:    len(srvTools),
+			CircuitState: string(mcp.CircuitClosed),
+		}
+		if healthReporter != nil {
+			h := healthReporter.ServerHealth(name)
+			entry.Ready = h.Ready
+			if h.CircuitState != "" {
+				entry.CircuitState = string(h.CircuitState)
+			}
+			entry.ConsecutiveFailures = h.ConsecutiveFailures
+		}
+		status.MCPServers = append(status.MCPServers, entry)
 	})
 	return status
 }

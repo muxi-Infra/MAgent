@@ -91,6 +91,7 @@ type MCPCredential struct {
 type AppPolicy struct {
 	AllowedModels         []string `json:"allowed_models"`
 	AllowedNacosGroups    []string `json:"allowed_nacos_groups"`
+	AllowedMCPServers     []string `json:"allowed_mcp_servers,omitempty"`
 	MaxQPS                int      `json:"max_qps"`
 	MaxConcurrentRuns     int      `json:"max_concurrent_runs"`
 	MaxUserConcurrentRuns int      `json:"max_user_concurrent_runs"`

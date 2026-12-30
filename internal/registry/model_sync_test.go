@@ -471,16 +471,8 @@ func TestSyncModelsPreservesMCPReadiness(t *testing.T) {
 	mcpSrv := newFakeMCPServer(t, "query")
 	appFile := writeDeclaredAppFile(t, `mcpServers:
   order_api:
-    transport: http
-    url: "`+mcpSrv.URL()+`"
+    mcpName: sync-order-mcp
     optional: false
-    tools:
-      - name: query
-        description: "查询订单"
-        inputSchema:
-          type: object
-          properties:
-            order_id: {type: string}
 profiles:
   ops:
     provider: mu-xi
@@ -503,6 +495,11 @@ profiles:
 			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
 		}}
 	})
+	rig.mcpClient.Put("prod", "sync-order-mcp", "", "mcp-streamable", []string{mcpSrv.URL()}, []MCPToolSchema{{
+		Name:        "query",
+		Description: "查询订单",
+		InputSchema: yamlJSONRaw(`{"type":"object","properties":{"order_id":{"type":"string"}}}`),
+	}})
 	if err := rig.reg.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

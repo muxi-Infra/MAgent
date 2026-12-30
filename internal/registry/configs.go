@@ -78,22 +78,23 @@ type skillSourceSpec struct {
 	Skills    []string `yaml:"skills,omitempty"`
 }
 
-type mcpToolSchemaSpec struct {
+// MCPToolSchema 描述单个 MCP 工具的静态声明，供 Nacos MCP Registry 与测试夹具共用。
+type MCPToolSchema struct {
 	Name        string      `yaml:"name"`
 	Description string      `yaml:"description,omitempty"`
 	InputSchema yamlJSONRaw `yaml:"inputSchema,omitempty"`
 }
 
 type mcpServerSpec struct {
-	Transport      string               `yaml:"transport"`
-	URL            string               `yaml:"url"`
-	Optional       bool                 `yaml:"optional,omitempty"`
-	ConnectTimeout time.Duration        `yaml:"connectTimeout,omitempty"`
-	ToolTimeout    time.Duration        `yaml:"toolTimeout,omitempty"`
-	ForwardHeaders []string             `yaml:"forwardHeaders,omitempty"`
-	Tools          []mcpToolSchemaSpec  `yaml:"tools,omitempty"`
-	SchemaSource   *nacosRefSpec        `yaml:"schemaSource,omitempty"`
-	Reconnect      *mcp.ReconnectPolicy `yaml:"reconnect,omitempty"`
+	MCPName        string                    `yaml:"mcpName"`
+	Namespace      string                    `yaml:"namespace,omitempty"`
+	Version        string                    `yaml:"version,omitempty"`
+	Optional       bool                      `yaml:"optional,omitempty"`
+	ConnectTimeout time.Duration             `yaml:"connectTimeout,omitempty"`
+	ToolTimeout    time.Duration             `yaml:"toolTimeout,omitempty"`
+	ForwardHeaders []string                  `yaml:"forwardHeaders,omitempty"`
+	Reconnect      *mcp.ReconnectPolicy      `yaml:"reconnect,omitempty"`
+	CircuitBreaker *mcp.CircuitBreakerPolicy `yaml:"circuitBreaker,omitempty"`
 }
 
 type compactionPolicySpec struct {
@@ -214,6 +215,7 @@ func buildDeclaredAppAndConfig(appCfg config.DeclaredAppConfig) (storage.App, st
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:         slices.Clone(appCfg.AllowedModels),
 			AllowedNacosGroups:    groups,
+			AllowedMCPServers:     slices.Clone(appCfg.AllowedMCPServers),
 			MaxQPS:                appCfg.MaxQPS,
 			MaxConcurrentRuns:     maxConc,
 			MaxUserConcurrentRuns: maxUserConc,
@@ -263,11 +265,11 @@ func requireAppID(appID string) (string, error) {
 	return appID, nil
 }
 
-func (r *AppRegistry) validateEndpointURL(raw string) error {
-	if r.deps.EndpointValidator == nil {
+func (r *AppRegistry) validateMCPEndpointURL(raw string) error {
+	if r.mcpValidator == nil {
 		return nil
 	}
-	if err := r.deps.EndpointValidator.ValidateURL(raw); err != nil {
+	if err := r.mcpValidator.ValidateURL(raw); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidEndpointURL, err)
 	}
 	return nil
@@ -349,28 +351,6 @@ func decodeRuntimeDocument(raw string) (runtimeDocument, error) {
 	return decodeStrictYAML[runtimeDocument](raw, "runtime YAML", true)
 }
 
-func decodeMCPToolsYAML(raw string) ([]mcpToolSchemaSpec, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, fmt.Errorf("%w: empty mcp schemaSource content", ErrConfigValidation)
-	}
-	// 兼容对象包装（tools: [...]）与顶层数组（- name: ...）两种常见 Nacos Schema 写法。
-	var node yaml.Node
-	if err := yaml.Unmarshal([]byte(trimmed), &node); err != nil {
-		return nil, fmt.Errorf("%w: invalid mcp schemaSource YAML: %v", ErrConfigValidation, err)
-	}
-	if len(node.Content) == 0 {
-		return nil, fmt.Errorf("%w: empty mcp schemaSource YAML", ErrConfigValidation)
-	}
-	if node.Content[0].Kind == yaml.SequenceNode {
-		return decodeStrictYAML[[]mcpToolSchemaSpec](trimmed, "mcp schemaSource tools list", false)
-	}
-	wrapper, err := decodeStrictYAML[struct {
-		Tools []mcpToolSchemaSpec `yaml:"tools"`
-	}](trimmed, "mcp schemaSource document", false)
-	return wrapper.Tools, err
-}
-
 func (r *AppRegistry) fetchNacosConfig(ctx context.Context, app storage.App, ref nacosRefSpec, field string) (string, listenKey, error) {
 	key, err := ref.resolveKey(r, app, field)
 	if err != nil {
@@ -436,23 +416,24 @@ func (r *AppRegistry) compileMCPServers(
 	ctx context.Context,
 	app storage.App,
 	specs map[string]mcpServerSpec,
-) (map[string]mcp.ServerConfig, map[string]bool, map[string]mcpServerSpec, []string, []watchedConfig, error) {
+) (map[string]mcp.ServerConfig, map[string]bool, map[string]mcpServerSpec, []string, []mcpRef, error) {
 	names := sortedKeys(specs)
 	configs := make(map[string]mcp.ServerConfig, len(names))
 	optional := make(map[string]bool, len(names))
 	resolved := make(map[string]mcpServerSpec, len(names))
-	var watchKeys []watchedConfig
+	refs := make([]mcpRef, 0, len(names))
 
 	for _, alias := range names {
 		spec := specs[alias]
-		if mcp.TransportType(strings.TrimSpace(spec.Transport)) != mcp.TransportHTTP {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.transport must be \"http\" (got %q)", ErrConfigValidation, alias, spec.Transport)
+		mcpName := strings.TrimSpace(spec.MCPName)
+		if mcpName == "" {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.mcpName is required", ErrConfigValidation, alias)
 		}
-		if strings.TrimSpace(spec.URL) == "" {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.url is required", ErrConfigValidation, alias)
+		if !matchAllowedMCPServer(app.AllowedMCPServers, mcpName) {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s mcpName %q is not in allowed_mcp_servers", ErrForbidden, alias, mcpName)
 		}
-		if err := r.validateEndpointURL(spec.URL); err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.url rejected", err, alias)
+		if r.deps.MCPClient == nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s requires nacos mcp registry client", ErrConfigValidation, alias)
 		}
 		headerProvider, err := parseForwardHeaders(alias, spec.ForwardHeaders)
 		if err != nil {
@@ -461,28 +442,37 @@ func (r *AppRegistry) compileMCPServers(
 		if spec.ToolTimeout < 0 || spec.ConnectTimeout < 0 {
 			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s timeouts must be non-negative", ErrConfigValidation, alias)
 		}
-		if (len(spec.Tools) > 0) == (spec.SchemaSource != nil) {
-			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s must specify exactly one of tools or schemaSource", ErrConfigValidation, alias)
+		if spec.CircuitBreaker != nil && (spec.CircuitBreaker.FailureThreshold < 0 || spec.CircuitBreaker.Cooldown < 0) {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s circuitBreaker values must be non-negative", ErrConfigValidation, alias)
 		}
 
-		toolSpecs := spec.Tools
-		if spec.SchemaSource != nil {
-			rawSchema, key, err := r.fetchNacosConfig(ctx, app, *spec.SchemaSource, fmt.Sprintf("mcpServers.%s.schemaSource", alias))
-			if err != nil {
-				return nil, nil, nil, nil, nil, err
-			}
-			watchKeys = append(watchKeys, watchedConfig{key: key, kind: watchKindSchema})
-			toolSpecs, err = decodeMCPToolsYAML(rawSchema)
-			if err != nil {
-				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s: %v", ErrConfigValidation, alias, err)
-			}
-			if len(toolSpecs) == 0 {
-				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s.schemaSource defines no tools", ErrConfigValidation, alias)
+		ns := r.resolveNamespace(spec.Namespace)
+		ver := strings.TrimSpace(spec.Version)
+		detail, err := r.deps.MCPClient.GetMCPServer(ctx, ns, mcpName, ver)
+		if err != nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s fetch nacos mcp %q: %v", ErrConfigValidation, alias, mcpName, err)
+		}
+		if detail.Digest != "" && !detail.Enabled {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s nacos mcp %q is disabled", ErrConfigValidation, alias, mcpName)
+		}
+		transport, err := resolveMCPTransport(detail.Protocol)
+		if err != nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s: %v", ErrConfigValidation, alias, err)
+		}
+		if len(detail.Endpoints) == 0 {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s nacos mcp %q has no backendEndpoints", ErrConfigValidation, alias, mcpName)
+		}
+		for _, ep := range detail.Endpoints {
+			if err := r.validateMCPEndpointURL(ep); err != nil {
+				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s endpoint %q rejected", err, alias, ep)
 			}
 		}
+		if len(detail.Tools) == 0 {
+			return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s nacos mcp %q defines no tools", ErrConfigValidation, alias, mcpName)
+		}
 
-		staticTools := make([]mcp.StaticToolSchema, 0, len(toolSpecs))
-		for _, ts := range toolSpecs {
+		staticTools := make([]mcp.StaticToolSchema, 0, len(detail.Tools))
+		for _, ts := range detail.Tools {
 			if strings.TrimSpace(ts.Name) == "" {
 				return nil, nil, nil, nil, nil, fmt.Errorf("%w: mcpServers.%s contains tool with empty name", ErrConfigValidation, alias)
 			}
@@ -496,26 +486,48 @@ func (r *AppRegistry) compileMCPServers(
 			})
 		}
 
+		cbPolicy := &mcp.CircuitBreakerPolicy{
+			FailureThreshold: r.deps.Config.Limits.MCPCircuitFailureThreshold,
+			Cooldown:         r.deps.Config.Limits.MCPCircuitCooldown,
+		}
+		if spec.CircuitBreaker != nil {
+			cbPolicy.Disabled = spec.CircuitBreaker.Disabled
+			if spec.CircuitBreaker.FailureThreshold > 0 {
+				cbPolicy.FailureThreshold = spec.CircuitBreaker.FailureThreshold
+			}
+			if spec.CircuitBreaker.Cooldown > 0 {
+				cbPolicy.Cooldown = spec.CircuitBreaker.Cooldown
+			}
+		}
+
 		cred := app.MCPConfigs[alias]
 		configs[alias] = mcp.ServerConfig{
-			Transport:        mcp.TransportHTTP,
+			Transport:        transport,
 			Optional:         spec.Optional,
-			URL:              spec.URL,
+			URL:              detail.Endpoints[0],
+			Endpoints:        slices.Clone(detail.Endpoints),
 			Headers:          maps.Clone(cred.Headers),
 			BearerToken:      cred.BearerToken,
 			HeaderProvider:   headerProvider,
-			HTTPClient:       r.deps.HTTPClient,
+			HTTPClient:       r.mcpHTTP,
 			StaticTools:      staticTools,
 			ConnectTimeout:   spec.ConnectTimeout,
 			ToolTimeout:      clampDuration(spec.ToolTimeout, r.deps.Config.Limits.MCPToolTimeout, r.deps.Config.Limits.MaxMCPToolTimeout),
 			MaxResponseBytes: r.deps.Config.Limits.MaxMCPResponseBytes,
 			Reconnect:        spec.Reconnect,
+			CircuitBreaker:   cbPolicy,
 		}
 		optional[alias] = spec.Optional
-		spec.Tools, spec.SchemaSource = toolSpecs, nil
 		resolved[alias] = spec
+		refs = append(refs, mcpRef{
+			Alias:     alias,
+			Namespace: ns,
+			MCPName:   mcpName,
+			Version:   ver,
+			Digest:    detail.Digest,
+		})
 	}
-	return configs, optional, resolved, names, watchKeys, nil
+	return configs, optional, resolved, names, refs, nil
 }
 
 func (r *AppRegistry) compileProfiles(
@@ -634,7 +646,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	if err != nil {
 		return nil, err
 	}
-	mcpConfigs, mcpOptional, _, mcpNames, mcpWatch, err := r.compileMCPServers(ctx, app, doc.MCPServers)
+	mcpConfigs, mcpOptional, _, mcpNames, mcpRefs, err := r.compileMCPServers(ctx, app, doc.MCPServers)
 	if err != nil {
 		return nil, err
 	}
@@ -642,7 +654,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	if err != nil {
 		return nil, err
 	}
-	watchKeys = append(append(watchKeys, mcpWatch...), profileWatch...)
+	watchKeys = append(watchKeys, profileWatch...)
 
 	skillRes, err := r.prepareAppSkills(ctx, app.AppID, opts.viewID, doc.SkillSources, requiredSkills, opts)
 	if err != nil {
@@ -744,6 +756,7 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	entry.skillViewDir = skillRes.viewDir
 	entry.skillCacheDirs = skillRes.cacheDirs
 	entry.skillRefs = skillRes.refs
+	entry.mcpRefs = mcpRefs
 
 	agentNames, toolNames := collectRuntimeSummary(rt)
 	return &builtRuntime{

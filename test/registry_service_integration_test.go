@@ -187,22 +187,29 @@ func TestRegistryServiceHotReloadAndLeaseDrainIntegration(t *testing.T) {
 
 	platStore := newIntegPlatformStore()
 	nacosCfg := newIntegConfigClient()
+	nacosMCP := &integMCPRegistryClient{
+		detail: registry.MCPServerDetail{
+			Name:      "mall-order-mcp",
+			Namespace: "prod",
+			Version:   "1.0.0",
+			Protocol:  "mcp-streamable",
+			Enabled:   true,
+			Endpoints: []string{mcpHTTP.URL},
+			Tools: []registry.MCPToolSchema{{
+				Name:        "query",
+				Description: "查询订单",
+				InputSchema: []byte(`{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]}`),
+			}},
+			Digest: "v1",
+		},
+	}
 	nacosCfg.Set("prod", "mall-cn", "prompt.md", "SYSTEM_PROMPT_V1")
-	nacosCfg.Set("prod", "mall-cn", "runtime.yaml", fmt.Sprintf(`mcpServers:
+	nacosCfg.Set("prod", "mall-cn", "runtime.yaml", `mcpServers:
   order_api:
-    transport: http
-    url: %s
+    mcpName: mall-order-mcp
+    namespace: prod
     optional: false
     forwardHeaders: ["X-User-Id", "X-Trace-Id"]
-    tools:
-      - name: query
-        description: 查询订单
-        inputSchema:
-          type: object
-          properties:
-            order_id:
-              type: string
-          required: [order_id]
 profiles:
   cs:
     provider: deepseek
@@ -213,7 +220,7 @@ profiles:
       namespace: prod
       group: mall-cn
       dataId: prompt.md
-`, mcpHTTP.URL))
+`)
 	sessFactory := memory.NewFactory()
 	platStore.factory = sessFactory
 
@@ -221,6 +228,7 @@ profiles:
 		Config:       cfg,
 		Store:        platStore,
 		ConfigClient: nacosCfg,
+		MCPClient:    nacosMCP,
 	})
 	svc := service.NewSessionService(service.ServiceDependencies{
 		RootCtx:        ctx,
@@ -481,6 +489,17 @@ func (s *integPlatformStore) AddDailyUsage(context.Context, string, string, int6
 func (s *integPlatformStore) AppendUsageLog(context.Context, storage.UsageLog) error { return nil }
 func (s *integPlatformStore) AppendApprovalLog(context.Context, storage.ApprovalLog) error {
 	return nil
+}
+
+type integMCPRegistryClient struct {
+	detail registry.MCPServerDetail
+}
+
+func (c *integMCPRegistryClient) GetMCPServer(_ context.Context, _, mcpName, _ string) (registry.MCPServerDetail, error) {
+	if c.detail.Name == mcpName {
+		return c.detail, nil
+	}
+	return registry.MCPServerDetail{}, fmt.Errorf("%w: %s", registry.ErrNotFound, mcpName)
 }
 
 func drainStreamFrames(t *testing.T, stream *service.RunStream, timeout time.Duration) {

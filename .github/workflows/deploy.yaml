@@ -13,6 +13,7 @@ on:
       - 'go.sum'
       - 'Dockerfile'
       - '.dockerignore'
+      - 'deploy/docker-compose.prod.yaml'
       - '.github/workflows/deploy.yaml'
   workflow_dispatch:
 
@@ -99,14 +100,17 @@ jobs:
           registry_b64="$(printf '%s' "$REGISTRY" | base64 -w 0)"
           registry_user_b64="$(printf '%s' "$REGISTRY_USER" | base64 -w 0)"
           registry_password_b64="$(printf '%s' "$REGISTRY_PASSWORD" | base64 -w 0)"
+          compose_b64="$(base64 -w 0 deploy/docker-compose.prod.yaml)"
 
           {
             printf "VERSION='%s'\n" "$VERSION"
             printf "REGISTRY_B64='%s'\n" "$registry_b64"
             printf "REGISTRY_USER_B64='%s'\n" "$registry_user_b64"
             printf "REGISTRY_PASSWORD_B64='%s'\n" "$registry_password_b64"
+            printf "COMPOSE_B64='%s'\n" "$compose_b64"
             cat << 'REMOTE_SCRIPT'
           set -euo pipefail
+          mkdir -p ~/magent/data
           cd ~/magent
 
           REGISTRY="$(printf '%s' "$REGISTRY_B64" | base64 -d)"
@@ -116,6 +120,10 @@ jobs:
           (
             flock -x 200
             touch .env
+
+            # 每次部署自动同步仓库中的生产编排模板，避免改动后遗漏手动上传。
+            printf '%s' "$COMPOSE_B64" | base64 -d > docker-compose.yaml.tmp
+            mv docker-compose.yaml.tmp docker-compose.yaml
 
             echo "$REGISTRY_PASSWORD" | docker login \
               --username="$REGISTRY_USER" \

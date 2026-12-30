@@ -82,24 +82,19 @@ ssh-keyscan -H <SERVER_ADDR> > .github/known_hosts
 
 ## 4. 服务器首次初始化
 
-登录目标服务器，执行一次初始化：
+`docker-compose.yaml` 与 `~/magent/data` 目录会在每次 CI/CD 部署时自动从仓库的 [deploy/docker-compose.prod.yaml](../deploy/docker-compose.prod.yaml) 同步，因此服务器首次初始化**只需准备好 `~/magent/.env`**：
 
 ```bash
-mkdir -p ~/magent/data
+mkdir -p ~/magent
 ```
 
-将仓库中的两个模板文件拷贝到服务器 `~/magent/`：
-
-- [deploy/docker-compose.prod.yaml](../deploy/docker-compose.prod.yaml) → `~/magent/docker-compose.yaml`
-- [deploy/.env.example](../deploy/.env.example) → `~/magent/.env`
-
-编辑 `~/magent/.env`，填好 `ALIYUN_REGISTRY`、`ALIYUN_NAMESPACE`、`MAGENT_PORT` 与 `MAGENT_NACOS_DSN`（以及按需保留的敏感环境变量），确保 `~/magent/.env` 权限收紧：
+将仓库中的 [deploy/.env.example](../deploy/.env.example) 拷贝到服务器 `~/magent/.env`，填好 `ALIYUN_REGISTRY`、`ALIYUN_NAMESPACE`、`MAGENT_PORT` 与 `MAGENT_NACOS_DSN`（以及按需保留的敏感环境变量），并收紧权限：
 
 ```bash
 chmod 600 ~/magent/.env
 ```
 
-此后每次代码合并至 `main`（或在 GitHub Actions 页面手动运行 `Build and Deploy`），都会自动构建镜像、更新 `MAGENT_VERSION` 并完成滚动重启与 `/readyz` 探活。
+此后每次代码合并至 `main`（或在 GitHub Actions 页面手动运行 `Build and Deploy`），都会自动构建镜像、同步 `docker-compose.yaml`、更新 `MAGENT_VERSION` 并完成滚动重启与 `/readyz` 探活。
 
 ---
 

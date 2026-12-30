@@ -41,12 +41,14 @@ type cachedSkillToken struct {
 // Nacos3xSkillClient 基于 net/http 对接 Nacos 3.2+ Skill Registry Open API，
 // 支持按节点缓存登录鉴权令牌与 401/403 自动刷新、多节点故障转移、版本查询与防 zip-slip 安全解压下载。
 type Nacos3xSkillClient struct {
-	baseURLs   []string
-	defaultNS  string
-	username   string
-	password   string
-	httpClient *http.Client
-	nowFn      func() time.Time
+	baseURLs      []string
+	defaultNS     string
+	username      string
+	password      string
+	identityKey   string
+	identityValue string
+	httpClient    *http.Client
+	nowFn         func() time.Time
 
 	tokenMu sync.Mutex
 	tokens  map[string]cachedSkillToken
@@ -64,13 +66,15 @@ func NewNacos3xSkillClient(cfg config.NacosConfig, httpClient *http.Client) (*Na
 		httpClient = &http.Client{Timeout: defaultSkillHTTPTimeout}
 	}
 	return &Nacos3xSkillClient{
-		baseURLs:   baseURLs,
-		defaultNS:  strings.TrimSpace(cfg.Namespace),
-		username:   strings.TrimSpace(cfg.Username),
-		password:   cfg.Password,
-		httpClient: httpClient,
-		nowFn:      time.Now,
-		tokens:     make(map[string]cachedSkillToken, len(baseURLs)),
+		baseURLs:      baseURLs,
+		defaultNS:     strings.TrimSpace(cfg.Namespace),
+		username:      strings.TrimSpace(cfg.Username),
+		password:      cfg.Password,
+		identityKey:   strings.TrimSpace(cfg.IdentityKey),
+		identityValue: cfg.IdentityValue,
+		httpClient:    httpClient,
+		nowFn:         time.Now,
+		tokens:        make(map[string]cachedSkillToken, len(baseURLs)),
 	}, nil
 }
 
@@ -235,6 +239,9 @@ func (c *Nacos3xSkillClient) doSingleBaseGET(ctx context.Context, baseURL, apiPa
 		}
 		if token != "" {
 			req.Header.Set("accessToken", token)
+		}
+		if c.identityKey != "" && c.identityValue != "" {
+			req.Header.Set(c.identityKey, c.identityValue)
 		}
 
 		body, hdr, status, err := c.doHTTP(req, baseURL+apiPath, "nacos skill http request", maxSkillDownloadBytes)

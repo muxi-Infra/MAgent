@@ -107,6 +107,44 @@ func (c OSSConfig) UsePathStyle() bool {
 	return *c.ForcePathStyle
 }
 
+// HasAny 返回对象存储配置是否设置了任意必填凭据或端点字段。
+func (c OSSConfig) HasAny() bool {
+	return strings.TrimSpace(c.Endpoint) != "" ||
+		strings.TrimSpace(c.Bucket) != "" ||
+		strings.TrimSpace(c.AccessKeyID) != "" ||
+		strings.TrimSpace(c.AccessKeySecret) != ""
+}
+
+func (c OSSConfig) validate(prefix string) error {
+	if c.Timeout <= 0 {
+		return fmt.Errorf("config: %s.timeout must be positive", prefix)
+	}
+	if c.Endpoint != "" && !validHTTPURL(c.Endpoint) {
+		return fmt.Errorf("config: invalid %s.endpoint", prefix)
+	}
+	if c.Region != "" && (strings.IndexFunc(c.Region, unicode.IsSpace) >= 0 || strings.IndexFunc(c.Region, unicode.IsControl) >= 0) {
+		return fmt.Errorf("config: invalid %s.region", prefix)
+	}
+	if !paired(c.AccessKeyID, c.AccessKeySecret) {
+		return fmt.Errorf("config: %s.accessKeyId and accessKeySecret must be configured together", prefix)
+	}
+	return nil
+}
+
+func (c OSSConfig) validateRequired(prefix string) error {
+	if !c.HasAny() {
+		return nil
+	}
+	if strings.TrimSpace(c.Endpoint) == "" || strings.TrimSpace(c.Bucket) == "" ||
+		strings.TrimSpace(c.AccessKeyID) == "" || strings.TrimSpace(c.AccessKeySecret) == "" {
+		return fmt.Errorf("config: %s requires endpoint, bucket, accessKeyId and accessKeySecret when enabled", prefix)
+	}
+	if !validHTTPURL(c.Endpoint) {
+		return fmt.Errorf("config: invalid %s.endpoint", prefix)
+	}
+	return nil
+}
+
 // EffectiveRegion 返回最终用于 SigV4 签名的 Region（未配置或环境变量展开为空时回退默认 us-east-1）。
 func (c OSSConfig) EffectiveRegion() string {
 	if strings.TrimSpace(c.Region) == "" {
@@ -142,10 +180,7 @@ func (c ShellBerthConfig) EffectiveOfficialDir() string {
 
 // HasAppsS3 返回是否配置了用于同步 /official 只读技能目录的独立 S3 桶。
 func (c ShellBerthConfig) HasAppsS3() bool {
-	return strings.TrimSpace(c.AppsS3.Endpoint) != "" ||
-		strings.TrimSpace(c.AppsS3.Bucket) != "" ||
-		strings.TrimSpace(c.AppsS3.AccessKeyID) != "" ||
-		strings.TrimSpace(c.AppsS3.AccessKeySecret) != ""
+	return c.AppsS3.HasAny()
 }
 
 // LocalSandboxConfig 描述本地开发与测试使用的隔离目录沙箱配置。
@@ -427,8 +462,8 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: invalid sandbox.provider (must be \"\", %q or %q)", SandboxProviderShellBerth, SandboxProviderLocal)
 	}
-	if c.Sandbox.ShellBerth.Timeout <= 0 || c.Sandbox.ShellBerth.IdleAccountDays <= 0 || c.Sandbox.Local.Timeout <= 0 || c.Nacos.SkillTTL <= 0 || c.OSS.Timeout <= 0 || c.Sandbox.ShellBerth.AppsS3.Timeout <= 0 {
-		return fmt.Errorf("config: oss.timeout, sandbox.shellBerth.timeout, sandbox.shellBerth.appsS3.timeout, sandbox.shellBerth.idleAccountDays, sandbox.local.timeout and nacos.skillTTL must be positive")
+	if c.Sandbox.ShellBerth.Timeout <= 0 || c.Sandbox.ShellBerth.IdleAccountDays <= 0 || c.Sandbox.Local.Timeout <= 0 || c.Nacos.SkillTTL <= 0 {
+		return fmt.Errorf("config: sandbox.shellBerth.timeout, sandbox.shellBerth.idleAccountDays, sandbox.local.timeout and nacos.skillTTL must be positive")
 	}
 	if c.Sandbox.ShellBerth.BaseURL != "" && !validHTTPURL(c.Sandbox.ShellBerth.BaseURL) {
 		return fmt.Errorf("config: invalid sandbox.shellBerth.baseUrl")
@@ -436,26 +471,14 @@ func (c *Config) Validate() error {
 	if c.Sandbox.ShellBerth.OfficialDir != "" && !validSandboxReadOnlyDir(c.Sandbox.ShellBerth.OfficialDir) {
 		return fmt.Errorf("config: invalid sandbox.shellBerth.officialDir")
 	}
-	if c.Sandbox.ShellBerth.AppsS3.Endpoint != "" && !validHTTPURL(c.Sandbox.ShellBerth.AppsS3.Endpoint) {
-		return fmt.Errorf("config: invalid sandbox.shellBerth.appsS3.endpoint")
+	if err := c.OSS.validate("oss"); err != nil {
+		return err
 	}
-	if c.Sandbox.ShellBerth.AppsS3.Region != "" && (strings.IndexFunc(c.Sandbox.ShellBerth.AppsS3.Region, unicode.IsSpace) >= 0 || strings.IndexFunc(c.Sandbox.ShellBerth.AppsS3.Region, unicode.IsControl) >= 0) {
-		return fmt.Errorf("config: invalid sandbox.shellBerth.appsS3.region")
-	}
-	if !paired(c.Sandbox.ShellBerth.AppsS3.AccessKeyID, c.Sandbox.ShellBerth.AppsS3.AccessKeySecret) {
-		return fmt.Errorf("config: sandbox.shellBerth.appsS3.accessKeyId and accessKeySecret must be configured together")
+	if err := c.Sandbox.ShellBerth.AppsS3.validate("sandbox.shellBerth.appsS3"); err != nil {
+		return err
 	}
 	if c.Sandbox.Local.RootDir != "" && (strings.TrimSpace(c.Sandbox.Local.RootDir) == "" || strings.ContainsRune(c.Sandbox.Local.RootDir, 0)) {
 		return fmt.Errorf("config: invalid sandbox.local.rootDir")
-	}
-	if c.OSS.Endpoint != "" && !validHTTPURL(c.OSS.Endpoint) {
-		return fmt.Errorf("config: invalid oss.endpoint")
-	}
-	if c.OSS.Region != "" && (strings.IndexFunc(c.OSS.Region, unicode.IsSpace) >= 0 || strings.IndexFunc(c.OSS.Region, unicode.IsControl) >= 0) {
-		return fmt.Errorf("config: invalid oss.region")
-	}
-	if !paired(c.OSS.AccessKeyID, c.OSS.AccessKeySecret) {
-		return fmt.Errorf("config: oss.accessKeyId and oss.accessKeySecret must be configured together")
 	}
 	if !paired(c.Nacos.Username, c.Nacos.Password) {
 		return fmt.Errorf("config: nacos.username and nacos.password must be configured together")
@@ -516,6 +539,7 @@ func (c *Config) Validate() error {
 func validateDeclaredApps(apps []DeclaredAppConfig) error {
 	seenIDs := make(map[string]struct{}, len(apps))
 	seenTokens := make(map[string]struct{}, len(apps))
+	seenSandboxIDs := make(map[string]string, len(apps))
 	for i, app := range apps {
 		id := strings.TrimSpace(app.AppID)
 		if id == "" || strings.TrimSpace(app.Name) == "" || strings.TrimSpace(app.Token) == "" {
@@ -556,14 +580,20 @@ func validateDeclaredApps(apps []DeclaredAppConfig) error {
 		if strings.TrimSpace(app.SandboxAppID) != "" && !ValidShellBerthAppID(strings.TrimSpace(app.SandboxAppID)) {
 			return fmt.Errorf("config: apps.%s.sandboxAppId must match ^[a-z][a-z0-9_-]{0,30}$", id)
 		}
-		if strings.TrimSpace(app.SandboxAppKey) != "" {
-			if strings.TrimSpace(app.SandboxAppKey) != app.SandboxAppKey || !utf8.ValidString(app.SandboxAppKey) || strings.IndexFunc(app.SandboxAppKey, unicode.IsControl) >= 0 {
+		if app.SandboxAppKey != "" {
+			if strings.TrimSpace(app.SandboxAppKey) == "" || strings.TrimSpace(app.SandboxAppKey) != app.SandboxAppKey ||
+				!utf8.ValidString(app.SandboxAppKey) || strings.IndexFunc(app.SandboxAppKey, unicode.IsControl) >= 0 {
 				return fmt.Errorf("config: apps.%s.sandboxAppKey is invalid", id)
 			}
 			if !ValidShellBerthAppID(app.EffectiveSandboxAppID()) {
 				return fmt.Errorf("config: apps.%s effective sandboxAppId must match ^[a-z][a-z0-9_-]{0,30}$", id)
 			}
 		}
+		effSBID := app.EffectiveSandboxAppID()
+		if prevApp, dup := seenSandboxIDs[effSBID]; dup {
+			return fmt.Errorf("config: duplicate effective sandboxAppId %q across apps %q and %q", effSBID, prevApp, id)
+		}
+		seenSandboxIDs[effSBID] = id
 		switch strings.TrimSpace(app.Config.Mode) {
 		case "file":
 			if strings.TrimSpace(app.Config.File) == "" {
@@ -793,16 +823,8 @@ func (c *Config) ValidateForServe() error {
 	if err != nil || strings.TrimSpace(parsedDSN.DBName) == "" {
 		return fmt.Errorf("config: invalid mysql.dsn format (database name is required)")
 	}
-	ossAny := strings.TrimSpace(c.OSS.Endpoint) != "" || strings.TrimSpace(c.OSS.Bucket) != "" ||
-		strings.TrimSpace(c.OSS.AccessKeyID) != "" || strings.TrimSpace(c.OSS.AccessKeySecret) != ""
-	if ossAny {
-		if strings.TrimSpace(c.OSS.Endpoint) == "" || strings.TrimSpace(c.OSS.Bucket) == "" ||
-			strings.TrimSpace(c.OSS.AccessKeyID) == "" || strings.TrimSpace(c.OSS.AccessKeySecret) == "" {
-			return fmt.Errorf("config: oss requires endpoint, bucket, accessKeyId and accessKeySecret when enabled")
-		}
-		if !validHTTPURL(c.OSS.Endpoint) {
-			return fmt.Errorf("config: invalid oss.endpoint")
-		}
+	if err := c.OSS.validateRequired("oss"); err != nil {
+		return err
 	}
 	hasShellBerth := strings.TrimSpace(c.Sandbox.ShellBerth.BaseURL) != "" ||
 		strings.TrimSpace(c.Sandbox.ShellBerth.AdminKey) != "" ||
@@ -826,15 +848,8 @@ func (c *Config) ValidateForServe() error {
 		if strings.TrimSpace(c.Sandbox.ShellBerth.AdminKey) == "" && !allAppsHaveSandboxKey {
 			return fmt.Errorf("config: sandbox.shellBerth requires adminKey (or sandboxAppKey on every declared app) when sandbox.provider is %q", SandboxProviderShellBerth)
 		}
-		if c.Sandbox.ShellBerth.HasAppsS3() {
-			s3cfg := c.Sandbox.ShellBerth.AppsS3
-			if strings.TrimSpace(s3cfg.Endpoint) == "" || strings.TrimSpace(s3cfg.Bucket) == "" ||
-				strings.TrimSpace(s3cfg.AccessKeyID) == "" || strings.TrimSpace(s3cfg.AccessKeySecret) == "" {
-				return fmt.Errorf("config: sandbox.shellBerth.appsS3 requires endpoint, bucket, accessKeyId and accessKeySecret when enabled")
-			}
-			if !validHTTPURL(s3cfg.Endpoint) {
-				return fmt.Errorf("config: invalid sandbox.shellBerth.appsS3.endpoint")
-			}
+		if err := c.Sandbox.ShellBerth.AppsS3.validateRequired("sandbox.shellBerth.appsS3"); err != nil {
+			return err
 		}
 	case SandboxProviderLocal:
 		if hasShellBerth {

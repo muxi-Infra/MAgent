@@ -207,12 +207,10 @@ func buildDeclaredAppAndConfig(appCfg config.DeclaredAppConfig) (storage.App, st
 		}
 	}
 	app := storage.App{
-		AppID:         appID,
-		Name:          name,
-		TokenHash:     auth.HashAppToken(appCfg.Token),
-		MCPConfigs:    mcpCreds,
-		SandboxAppID:  strings.TrimSpace(appCfg.SandboxAppID),
-		SandboxAppKey: appCfg.SandboxAppKey,
+		AppID:      appID,
+		Name:       name,
+		TokenHash:  auth.HashAppToken(appCfg.Token),
+		MCPConfigs: mcpCreds,
 		AppPolicy: storage.AppPolicy{
 			AllowedModels:         slices.Clone(appCfg.AllowedModels),
 			AllowedNacosGroups:    groups,
@@ -681,21 +679,16 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 	if sp, ok := r.deps.WorkspaceProvider.(skillSandboxDirProvider); ok {
 		skillSandboxDir = sp.SkillSandboxDir()
 	}
+	var sandboxSyncDirs []string
 	if hasSandboxProfile {
-		if syncer, ok := r.deps.WorkspaceProvider.(appSkillSyncer); ok {
-			syncDirs := make([]string, 0, len(r.deps.PublicSkillMounts)+1)
-			for _, m := range r.deps.PublicSkillMounts {
-				if dir := strings.TrimSpace(m.HostPath); dir != "" {
-					syncDirs = append(syncDirs, dir)
-				}
+		sandboxSyncDirs = make([]string, 0, len(r.deps.PublicSkillMounts)+1)
+		for _, m := range r.deps.PublicSkillMounts {
+			if dir := strings.TrimSpace(m.HostPath); dir != "" {
+				sandboxSyncDirs = append(sandboxSyncDirs, dir)
 			}
-			if skillRes.viewDir != "" {
-				syncDirs = append(syncDirs, skillRes.viewDir)
-			}
-			if err := syncer.SyncAppSkills(ctx, app.AppID, syncDirs); err != nil {
-				cleanup(nil)
-				return nil, fmt.Errorf("%w: sync app skills to sandbox: %v", errSandboxSkillSync, err)
-			}
+		}
+		if skillRes.viewDir != "" {
+			sandboxSyncDirs = append(sandboxSyncDirs, skillRes.viewDir)
 		}
 	}
 	var offloadStore session.OffloadStore
@@ -754,10 +747,12 @@ func (r *AppRegistry) buildRuntimeForConfig(ctx context.Context, app storage.App
 
 	agentNames, toolNames := collectRuntimeSummary(rt)
 	return &builtRuntime{
-		entry:     entry,
-		watchKeys: watchKeys,
-		agents:    agentNames,
-		tools:     toolNames,
+		entry:             entry,
+		watchKeys:         watchKeys,
+		agents:            agentNames,
+		tools:             toolNames,
+		syncSandboxSkills: hasSandboxProfile,
+		sandboxSyncDirs:   sandboxSyncDirs,
 	}, nil
 }
 

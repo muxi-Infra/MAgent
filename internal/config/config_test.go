@@ -631,6 +631,37 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 	if err := badAlias.Validate(); err == nil {
 		t.Fatal("invalid sandboxAppId should fail Validate")
 	}
+	// 空白/控制字符 sandboxAppKey 必须被拒绝；重复 EffectiveSandboxAppID 必须被拦截防止跨业务串权。
+	wsKey := fullSB
+	wsKey.Apps = []DeclaredAppConfig{{
+		AppID:         "mall",
+		Name:          "Mall",
+		Token:         "tok-mall",
+		SandboxAppKey: "  \n",
+		Config:        DeclaredAppSourceConfig{Mode: "file", File: "mall.yaml"},
+	}}
+	if err := wsKey.Validate(); err == nil {
+		t.Fatal("whitespace-only sandboxAppKey should fail Validate")
+	}
+	dupSBID := fullSB
+	dupSBID.Apps = []DeclaredAppConfig{
+		{
+			AppID:  "mall",
+			Name:   "Mall",
+			Token:  "tok-mall",
+			Config: DeclaredAppSourceConfig{Mode: "file", File: "mall.yaml"},
+		},
+		{
+			AppID:        "mall-2",
+			Name:         "Mall 2",
+			Token:        "tok-mall-2",
+			SandboxAppID: "mall",
+			Config:       DeclaredAppSourceConfig{Mode: "file", File: "mall2.yaml"},
+		},
+	}
+	if err := dupSBID.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate effective sandboxAppId") {
+		t.Fatalf("duplicate effective sandboxAppId should fail Validate, got %v", err)
+	}
 
 	localCfg := cfg
 	localCfg.Sandbox.Provider = SandboxProviderLocal

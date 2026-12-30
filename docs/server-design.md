@@ -160,7 +160,8 @@ profiles:
 
 | 表名 | 核心职责 | 关键字段与索引约束摘要 |
 |-|-|-|
-| `platform_sandbox_accounts` | ShellBerth 租户账号与加密密钥 | `account_id` (PK)、`app_id`、`user_id`、`api_key_enc` (`v1:` 加密)、`updated_at`；唯一键 `(app_id, user_id)`，按 `updated_at` 回收 30 天沉睡账号 |
+| `platform_sandbox_apps` | 业务线到 ShellBerth 应用的隔离映射与加密 `app_key` | `app_id` (PK)、`sandbox_app_id`（唯一键）、`app_key_enc` (`v1:` AES-GCM+AAD 加密)、`updated_at` |
+| `platform_sandbox_accounts` | 业务终端用户到 ShellBerth 用户的稳定映射（`u_<29位hex>`） | `account_id` (PK，`<sandbox_app_id>:<sb_user_id>`)、`app_id`、`user_id`、`updated_at`；唯一键 `(app_id, user_id)`（待 ShellBerth 开放删户接口后接入沉睡账号回收） |
 | `platform_sessions` | 会话多租户归属权与列表索引 | `session_id` (PK)、`app_id`、`user_id`、`agent_id`、`title`、`status` (`active`/`archived`)、`updated_at`；索引 `(app_id, user_id, updated_at DESC)` |
 | `platform_runs` | Run 生命周期与重启僵尸状态收敛 | `run_id` (PK)、`app_id`、`user_id`、`session_id`、`agent_id`、`ephemeral`、`instance_id`（Phase 3 预留）、`status` (`running`/`settled`/`aborted`/`error`)、`stop_reason`、汇总 Token、`started_at`、`settled_at` |
 | `platform_daily_usage` | 业务按日 Token 消耗原子累加器 | `(app_id, stat_date)` 联合主键（固定平台时区切日）、`tokens_used`、`updated_at` |
@@ -217,7 +218,7 @@ profiles:
 ### 6.2 沙箱与业务域共享 Skill 安全模型
 
 - **应用级鉴权与租户级执行隔离**：MAgent 的每条业务线（`server.yaml` 的 `apps[]`）对应 ShellBerth 中一个独立 `app_id`（启动或首次使用时持 `X-Sandbox-Admin-Key` 自动 `POST /v1/apps` 注册并将加密 `app_key` 落库至 `platform_sandbox_apps`，支持通过 `apps[].sandboxAppKey` 覆盖，遇 `409` fail-fast 不自动轮换）；业务终端用户经确定性哈希 `u_<29位hex>` 映射至该应用下的独立 ShellBerth 用户，每次打开沙箱现签 15 分钟短期 Bearer 令牌并在关闭时主动撤销。依托 Bubblewrap 命名空间与 gocryptfs 加密目录隔离不同业务与不同用户，零宿主凭据注入。**部署注意**：ShellBerth v3 默认启用共享网络（`share_net=true`），若生产场景要求禁外网或防内网探测，须在宿主机防火墙或 Compose 网络层统一限制出口。
-- **业务域只读共享 Skill 与路径解耦**：宿主机物理缓存按 Nacos 坐标与版本哈希全局去重；对于 ShellBerth，中台在业务加载或热更新存在 `sandbox: true` 的 Profile 时，将**平台公共 Skill + 业务私有 Skill**增量同步至独立 `sandbox.shellBerth.appsS3` 桶的 `<shellberth_app_id>/official/`（先上传新增/变更、再删过期文件并保留目录标记；冷启失败 fail-fast，热更新失败保留旧 Runtime 并记录 `skill_sync_error`，接受 rclone 15s 目录缓存延迟）。业务 `SKILL.md` 仅写相对路径，不写死 `/skills` 或 `/official`：运行时由 `load_skill` 动态注入 `Base directory in sandbox: <dir>/<skill>` 并在 `Exec` 注入 `$SKILLS_DIR`（本地沙箱为 `/skills`，ShellBerth 默认 `/official` 且可通过 `officialDir` 配置），彻底解耦业务资产与底层沙箱挂载名。
+- **业务域只读共享 Skill 与路径解耦**：宿主机物理缓存按 Nacos 坐标与版本哈希全局去重；对于 ShellBerth，中台在业务加载或热更新通过编译与 MCP 探针校验后，在 per-app 串行锁内将**平台公共 Skill + 业务私有 Skill**覆盖同步至独立 `sandbox.shellBerth.appsS3` 桶的 `<shellberth_app_id>/official/`（先上传全部目标文件、再删过期文件并保留 `official/` 目录标记；冷启失败 fail-fast，热更新失败保留旧 Runtime 并记录 `skill_sync_error`，接受 rclone 15s 目录缓存延迟）。业务 `SKILL.md` 仅写相对路径，不写死 `/skills` 或 `/official`：运行时由 `load_skill` 动态注入 `Base directory in sandbox: <dir>/<skill>` 并在 `Exec` 注入 `$SKILLS_DIR`（本地沙箱为 `/skills`，ShellBerth 默认 `/official` 且可通过 `officialDir` 配置），彻底解耦业务资产与底层沙箱挂载名。
 - **路径穿越、清场与大文件桥接**：`internal/sandbox` 在宿主侧对沙箱文件读写路径做规范化边界校验，拦截 `..` 穿越与越界写 `/official`；每次沙箱打开前与结算后通过 `bash` 全量清空 `/workspace`（ShellBerth v3 已取消 Bash 令牌桶限流）。当写入或 `stage_offload` 导出超过 `1 MiB` 的文件时，`ShellBerthProvider` 自动按 `1 MiB` 分片上传并在会话内原子合并（上限 `16 MiB`，对齐 ShellBerth `RLIMIT_FSIZE`）。
 
 ### 6.3 四级限流与软上限配额治理
@@ -248,7 +249,7 @@ profiles:
 |-|-|-|
 | **Nacos 静态 Schema 与 MCP 代码漂移** | 业务方修改了 MCP 接口入参但未同步更新 Nacos `schemaSource`，导致模型按旧 Schema 生成参数调用报错 | 要求业务 CI/CD 发布流水线绑定同步推送 Schema；运行时调用失败由传输层捕获并封装为结构化工具错误交由模型感知，不中断进程。Phase 2 对接 Nacos MCP Registry 自动注册治理。 |
 | **单实例发版中断长耗时在途审批** | 中台单实例滚动重启时，超过 `svc.Drain` 宽限期仍未完成推理或正处于审批挂起的少量 Run 会被强制中止 | 停机前提前摘除 `/readyz` 流量并留足自然收尾窗口，启动时全量收敛遗留 `running` 状态，客户端通过历史与状态快照感知中止并重发。 |
-| **ShellBerth 共享宿主内核边界** | Bubblewrap 属于操作系统命名空间级沙箱，与宿主机共享 Linux 内核，不适用于面向公网开放任意不可信恶意代码对抗 | Phase 1 严格限制在受控业务场景，叠加禁外网、零宿主凭据、cgroups 限额与 `<= 30s` 单命令超时；后续若开放高对抗公网代码执行，可沿 `WorkspaceProvider` 接口无缝切换至微虚拟机（gVisor / Firecracker / E2B）。 |
+| **ShellBerth 共享宿主内核边界** | Bubblewrap 属于操作系统命名空间级沙箱，与宿主机共享 Linux 内核，不适用于面向公网开放任意不可信恶意代码对抗；且 ShellBerth v3 默认启用共享网络（`share_net=true`） | Phase 1 严格限制在受控业务场景，叠加零宿主凭据、cgroups 限额与 `<= 30s` 单命令超时，并在生产宿主机防火墙/网络层按需收紧沙箱出口；后续若开放高对抗公网代码执行，可沿 `WorkspaceProvider` 接口无缝切换至微虚拟机（gVisor / Firecracker / E2B）。 |
 | **日配额软上限并发单轮超调** | 日配额临近耗尽瞬间并发放行的多个 Run 会各自跑完当前流式轮次，实际日耗略微超出设定阈值 | 通过 `max_concurrent_runs` 与单用户并发上限严格约束最大并发扇出度，将理论最大超调严格收敛在可控常数范围内。 |
 
 ### 8.2 分期演进路线

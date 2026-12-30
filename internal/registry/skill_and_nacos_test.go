@@ -413,4 +413,33 @@ profiles:
 	if err != nil || !strings.Contains(status.SkillSyncError, "s3 timeout") {
 		t.Fatalf("expected SkillSyncError to contain s3 timeout, got status=%+v err=%v", status, err)
 	}
+
+	// 4. S3 恢复后，即便 Nacos 技能版本未再次变化，TTL 巡检遇到未决 SkillSyncError 也必须重试并最终清零错误。
+	syncWS.failErr = nil
+	rig.now = rig.now.Add(10 * time.Minute)
+	rig.reg.maybeTriggerSkillTTL("mall")
+	rig.reg.bgWG.Wait()
+
+	statusAfterRetry, err := rig.reg.RuntimeStatus(t.Context(), "mall")
+	if err != nil || statusAfterRetry.SkillSyncError != "" {
+		t.Fatalf("expected SkillSyncError cleared after TTL retry, got status=%+v err=%v", statusAfterRetry, err)
+	}
+
+	// 5. 构建阶段失败（如必选模型缺失）不得提前调用 SyncAppSkills 污染线上 S3。
+	beforeBadCalls := syncWS.calls
+	rig.cfgClient.Set("prod", "g1", "app.yaml", `
+skillSources:
+  - from: nacos
+    group: g1
+profiles:
+  helper:
+    provider: deepseek
+    model: nonexistent-model
+    sandbox: true
+    skills: [order-skill]
+`)
+	rig.reg.reloadActiveConfig(t.Context(), "mall", watchKindMain, false)
+	if syncWS.calls != beforeBadCalls {
+		t.Fatalf("failed runtime build must not invoke SyncAppSkills, calls before=%d after=%d", beforeBadCalls, syncWS.calls)
+	}
 }

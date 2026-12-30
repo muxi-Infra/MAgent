@@ -241,6 +241,15 @@ profiles:
 	if active := sb.activeTokenCount(); active != 0 {
 		t.Fatalf("expected 0 active ShellBerth tokens after session close, got %d", active)
 	}
+	// 确认 mall 与 campus-qa 的物理工作区目录在 Close 后均已清场（无大文件残留）。
+	for _, app := range []string{"mall", "campus-qa"} {
+		for _, userID := range sb.appUsers(app) {
+			entries, err := os.ReadDir(sb.workspaceDir(app, userID))
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("expected empty workspace for %s/%s after Close, got %d entries err=%v", app, userID, len(entries), err)
+			}
+		}
+	}
 }
 
 type scriptedToolOutcome struct {
@@ -427,6 +436,16 @@ func (c *integShellBerthCluster) activeTokenCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.tokens)
+}
+
+func (c *integShellBerthCluster) appUsers(appID string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for u := range c.users[appID] {
+		out = append(out, u)
+	}
+	return out
 }
 
 func (c *integShellBerthCluster) workspaceDir(appID, userID string) string {

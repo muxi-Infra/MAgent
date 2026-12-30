@@ -107,12 +107,10 @@ type TokenUsage struct {
 
 // App 描述运行期业务线领域实体（由 server.yaml 声明式配置加载）。
 type App struct {
-	AppID         string
-	Name          string
-	TokenHash     string
-	MCPConfigs    map[string]MCPCredential
-	SandboxAppID  string
-	SandboxAppKey string
+	AppID      string
+	Name       string
+	TokenHash  string
+	MCPConfigs map[string]MCPCredential
 	AppPolicy
 	Status AppStatus
 }

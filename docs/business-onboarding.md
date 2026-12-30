@@ -24,7 +24,7 @@
 3. Nacos 归属组 `allowedNacosGroups`（如 `["mall-group"]`，主配置、提示词、MCP Schema 与 Skill 源均受此限制）。
 4. 下游 HTTP MCP 端点域名、鉴权方式（Bearer Token 或静态请求头）以及是否需要透传 `X-User-Id` / `X-Trace-Id`。
 5. 配额与限流预期（`maxQps`、`maxConcurrentRuns`、`maxUserConcurrentRuns`、`dailyTokenLimit`）。
-6. 是否需要开启沙箱（`sandbox: true`）以及是否存在需要人工审批的高危写工具。
+6. 是否需要开启沙箱（`sandbox: true`）以及是否存在需要人工审批的高危写工具（开启 ShellBerth 沙箱时，`appId` 或可选 `sandboxAppId` 须符合 `^[a-z][a-z0-9_-]{0,30}$` 且跨业务唯一；如需复用外部预建 ShellBerth 应用可提供 `sandboxAppKey`）。
 
 ## 2. 第一步 平台侧登记业务线
 
@@ -53,6 +53,9 @@ apps:
         bearerToken: "${MALL_MCP_TOKEN}"
         headers:
           X-Caller: "magent-platform"
+    # 可选：ShellBerth 应用标识别名与预置密钥（默认自动用 adminKey 按 appId 注册并加密落库）
+    # sandboxAppId: mall
+    # sandboxAppKey: "${SHELLBERTH_APP_KEY_MALL}"
     config:
       mode: nacos
       group: mall-group

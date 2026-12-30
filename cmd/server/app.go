@@ -498,7 +498,7 @@ func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps
 		)
 		return wsProvider, nil, nil
 	case config.SandboxProviderShellBerth:
-		sandboxClient := &http.Client{Timeout: cfg.Sandbox.ShellBerth.Timeout}
+		// 传 nil 交由 NewShellBerthProvider 构造带余量的独立内网 HTTP 客户端（高于 30s 命令上限），避免截断 ShellBerth 结构化超时响应。
 		overrides := make(map[string]sandbox.AppOverride)
 		for _, app := range cfg.Apps {
 			sbID := strings.TrimSpace(app.SandboxAppID)
@@ -513,7 +513,7 @@ func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps
 		wsProvider, err := sandbox.NewShellBerthProvider(
 			cfg.Sandbox.ShellBerth,
 			st,
-			sandboxClient,
+			nil,
 			sandbox.WithAppOverrides(overrides),
 			sandbox.WithLogger(logger),
 		)

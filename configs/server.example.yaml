@@ -118,6 +118,8 @@ defaultModel: "" # 例如 gpt-4o-mini；留空启动 fail-fast
 #     name: 电商客服
 #     token: "${APP_TOKEN_MALL}"
 #     allowedModels: ["mu-xi/deepseek-chat"]
+#     # sandboxAppId: mall                  # 可选：ShellBerth 应用标识覆盖（须符合 ^[a-z][a-z0-9_-]{0,30}$）
+#     # sandboxAppKey: "${SB_KEY_MALL}"     # 可选：复用外部已建 ShellBerth 应用密钥（缺省由 adminKey 自动注册落库）
 #     mcpConfigs:
 #       order_api:
 #         bearerToken: "${MALL_MCP_TOKEN}"

@@ -725,6 +725,20 @@ func TestShellBerthEnsureAppAutoCreateOverrideAnd409FailFast(t *testing.T) {
 	if _, err := p.EnsureApp(ctx, "BadUpperApp"); err == nil {
 		t.Fatal("expected invalid app_id rejection")
 	}
+
+	// 5. 已落库的 sandbox_app_id 与配置修改后的 sandboxAppId 不一致时必须报错，不能静默忽略。
+	pMismatch, err := NewShellBerthProvider(config.ShellBerthConfig{
+		BaseURL:  srv.URL,
+		AdminKey: "admin-secret",
+	}, store, srv.Client(), WithAppOverrides(map[string]AppOverride{
+		"mall": {SandboxAppID: "mall-v2"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pMismatch.EnsureApp(ctx, "mall"); err == nil || !strings.Contains(err.Error(), "does not match configured") {
+		t.Fatalf("expected persisted sandbox_app_id mismatch error, got %v", err)
+	}
 }
 
 func TestShellBerthOpenExecReadWriteCleanAndClose(t *testing.T) {
@@ -874,7 +888,7 @@ func TestShellBerthTokenAutoRefresh(t *testing.T) {
 		t.Fatalf("issueHits after Open = %d, want 1", gw.issueHits.Load())
 	}
 
-	// 推进时钟至距离过期不足 2 分钟，触发自动续签并撤销旧令牌。
+	// 推进时钟至距离过期不足 2 分钟，触发自动续签；旧令牌延迟到 Close() 统一撤销，避免并发在途调用收到 401。
 	mu.Lock()
 	now = now.Add(14 * time.Minute)
 	mu.Unlock()
@@ -883,8 +897,25 @@ func TestShellBerthTokenAutoRefresh(t *testing.T) {
 	if err != nil || res.Stdout != "ok" {
 		t.Fatalf("Exec after token refresh failed: %+v err=%v", res, err)
 	}
-	if gw.issueHits.Load() != 2 || gw.revokeHits.Load() != 1 {
-		t.Fatalf("expected auto refresh (issue=2, revoke=1), got issue=%d revoke=%d", gw.issueHits.Load(), gw.revokeHits.Load())
+	if gw.issueHits.Load() != 2 || gw.revokeHits.Load() != 0 {
+		t.Fatalf("expected deferred revoke on refresh (issue=2, revoke=0), got issue=%d revoke=%d", gw.issueHits.Load(), gw.revokeHits.Load())
+	}
+
+	// Close 遇到清场失败时仍须返回错误并同时撤销新旧两枚令牌。
+	gw.mu.Lock()
+	gw.failNextClean = true
+	gw.mu.Unlock()
+	if err := ws.Close(); err == nil {
+		t.Fatal("expected Close to return error when clean fails")
+	}
+	if gw.revokeHits.Load() != 2 {
+		t.Fatalf("Close must revoke both active and retired tokens even when clean fails, got %d revokes", gw.revokeHits.Load())
+	}
+	gw.mu.Lock()
+	remainingTokens := len(gw.tokens)
+	gw.mu.Unlock()
+	if remainingTokens != 0 {
+		t.Fatalf("expected 0 active tokens after Close, got %d", remainingTokens)
 	}
 }
 
@@ -939,11 +970,15 @@ func TestShellBerthSyncAppSkillsIncrementalAndMarkerProtected(t *testing.T) {
 	s3.objects["mall/official/legacy/old.txt"] = []byte("old")
 
 	p, err := NewShellBerthProvider(config.ShellBerthConfig{
-		BaseURL:  srv.URL,
-		AdminKey: "admin-secret",
+		BaseURL:     srv.URL,
+		AdminKey:    "admin-secret",
+		OfficialDir: "/custom-skills", // 自定义容器内挂载目录，S3 键前缀仍应固定为 <app_id>/official/
 	}, store, srv.Client(), WithAppsS3Client(s3, ""))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if p.SkillSandboxDir() != "/custom-skills" {
+		t.Fatalf("SkillSandboxDir = %q, want /custom-skills", p.SkillSandboxDir())
 	}
 
 	pubDir := t.TempDir()

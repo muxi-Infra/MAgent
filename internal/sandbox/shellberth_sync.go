@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 )
 
-// SyncAppSkills 将业务线的公共与私有 Skill 目录增量同步至 ShellBerth 应用 S3 桶的 <sandbox_app_id>/official/ 前缀。
+// SyncAppSkills 将业务线的公共与私有 Skill 目录覆盖同步至 ShellBerth 应用 S3 桶的 <sandbox_app_id>/official/ 前缀。
 // 同步顺序：先上传全部目标文件，确认无误后再删除过期对象，并始终保留根目录标记防止空目录被删空。
 func (p *ShellBerthProvider) SyncAppSkills(ctx context.Context, appID string, sourceDirs []string) error {
 	if err := ctx.Err(); err != nil {
@@ -81,16 +80,14 @@ func (p *ShellBerthProvider) SyncAppSkills(ctx context.Context, appID string, so
 	return nil
 }
 
+// officialS3Prefix 始终对齐 ShellBerth 应用桶的 <sandbox_app_id>/official/ 布局，
+// 与容器内挂载路径 officialDir（可按需自定义）相互解耦。
 func (p *ShellBerthProvider) officialS3Prefix(sandboxAppID string) string {
-	dirName := strings.Trim(path.Clean(p.officialDir), "/")
-	if dirName == "" || dirName == "." {
-		dirName = "official"
-	}
 	parts := make([]string, 0, 3)
 	if p.s3Prefix != "" {
 		parts = append(parts, p.s3Prefix)
 	}
-	parts = append(parts, sandboxAppID, dirName)
+	parts = append(parts, sandboxAppID, "official")
 	return strings.Join(parts, "/") + "/"
 }
 

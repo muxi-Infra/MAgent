@@ -43,16 +43,14 @@ const (
 	shellBerthMaxTimeoutSecs  = 30       // ShellBerth 单次 bash 执行超时上限 30s
 	shellBerthCleanTimeout    = 10       // 工作区清场命令超时（秒）
 	shellBerthCloseTimeout    = 15 * time.Second
-	shellBerthRefreshMargin   = 2 * time.Minute // 令牌剩余不足 2 分钟时主动续签
+	shellBerthRevokeTimeout   = 5 * time.Second
+	shellBerthHTTPHeadroom    = 15 * time.Second // HTTP 客户端超时须高于单次 30s 命令超时，避免截断 ShellBerth 返回的结构化超时响应
+	shellBerthRefreshMargin   = 2 * time.Minute  // 令牌剩余不足 2 分钟时主动续签
 	shellBerthDefaultTokenTTL = 15 * time.Minute
 	shellBerthMaxRespBytes    = 4 << 20 // 限制网关响应体读取上限，防止异常响应撑爆内存
 )
 
-var (
-	ErrNotImplemented = errors.New("sandbox: not implemented")
-
-	errShellBerthWorkspaceClosed = errors.New("sandbox: shellberth workspace closed")
-)
+var errShellBerthWorkspaceClosed = errors.New("sandbox: shellberth workspace closed")
 
 // AccountStore 声明 sandbox 所需的最小沙箱应用与用户映射持久化方法（由 storage.PlatformStore 满足）。
 type AccountStore interface {
@@ -140,7 +138,8 @@ func NewShellBerthProvider(cfg config.ShellBerthConfig, accounts AccountStore, h
 		timeout = 30 * time.Second
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: timeout}
+		// 默认 HTTP 超时在命令超时基础上额外预留会话启停与传输余量，防止截断 ShellBerth 自身 30s 超时回包。
+		httpClient = &http.Client{Timeout: max(timeout+shellBerthHTTPHeadroom, 45*time.Second)}
 	}
 
 	p := &ShellBerthProvider{
@@ -204,7 +203,7 @@ func (p *ShellBerthProvider) EnsureApp(ctx context.Context, appID string) (stora
 		return storage.SandboxApp{}, errors.New("sandbox: account store is required when sandboxAppKey is not configured")
 	}
 
-	return p.accounts.GetOrCreateSandboxApp(ctx, appID, func(initCtx context.Context) (storage.SandboxApp, error) {
+	sbApp, err := p.accounts.GetOrCreateSandboxApp(ctx, appID, func(initCtx context.Context) (storage.SandboxApp, error) {
 		if p.adminKey == "" {
 			return storage.SandboxApp{}, fmt.Errorf("sandbox: missing shellberth adminKey and apps.%s.sandboxAppKey", appID)
 		}
@@ -219,6 +218,13 @@ func (p *ShellBerthProvider) EnsureApp(ctx context.Context, appID string) (stora
 			UpdatedAt:    p.nowFn().UTC(),
 		}, nil
 	})
+	if err != nil {
+		return storage.SandboxApp{}, err
+	}
+	if sbApp.SandboxAppID != sandboxAppID {
+		return storage.SandboxApp{}, fmt.Errorf("sandbox: persisted shellberth app_id %q for app %q does not match configured %q", sbApp.SandboxAppID, appID, sandboxAppID)
+	}
+	return sbApp, nil
 }
 
 // Open 按 (app_id, user_id) 映射隔离用户、签发短期 Bearer 令牌并前置清场后返回工作区实例。
@@ -459,9 +465,10 @@ type shellBerthWorkspace struct {
 	mu     sync.RWMutex
 	closed bool
 
-	tokenMu   sync.Mutex
-	token     string
-	expiresAt time.Time
+	tokenMu       sync.Mutex
+	token         string
+	expiresAt     time.Time
+	retiredTokens []string // 轮换出的旧令牌延迟到 Close() 统一吊销，避免并发在途工具调用收到 401
 }
 
 func (w *shellBerthWorkspace) activeToken(ctx context.Context) (string, error) {
@@ -477,13 +484,11 @@ func (w *shellBerthWorkspace) activeToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if oldToken != "" {
+		w.retiredTokens = append(w.retiredTokens, oldToken)
+	}
 	w.token = tok
 	w.expiresAt = exp
-	if oldToken != "" {
-		revokeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = w.provider.revokeToken(revokeCtx, oldToken)
-		cancel()
-	}
 	return tok, nil
 }
 
@@ -700,7 +705,7 @@ func (w *shellBerthWorkspace) cleanLocked(ctx context.Context) error {
 	return nil
 }
 
-// Close 幂等关闭工作区：先清空 /workspace，再主动撤销本次短期 Bearer 令牌。
+// Close 幂等关闭工作区：先清空 /workspace，再在独立超时预算内主动撤销当前及历史轮换出的全部短期 Bearer 令牌。
 func (w *shellBerthWorkspace) Close() error {
 	w.mu.Lock()
 	if w.closed {
@@ -710,18 +715,30 @@ func (w *shellBerthWorkspace) Close() error {
 	w.closed = true
 	w.mu.Unlock()
 
-	closeCtx, cancel := context.WithTimeout(context.Background(), shellBerthCloseTimeout)
-	defer cancel()
-
-	cleanErr := w.cleanLocked(closeCtx)
+	cleanCtx, cancelClean := context.WithTimeout(context.Background(), shellBerthCloseTimeout)
+	cleanErr := w.cleanLocked(cleanCtx)
+	cancelClean()
 
 	w.tokenMu.Lock()
-	tok := w.token
-	w.token = ""
+	tokensToRevoke := make([]string, 0, len(w.retiredTokens)+1)
+	if w.token != "" {
+		tokensToRevoke = append(tokensToRevoke, w.token)
+		w.token = ""
+	}
+	tokensToRevoke = append(tokensToRevoke, w.retiredTokens...)
+	w.retiredTokens = nil
 	w.tokenMu.Unlock()
 
-	revokeErr := w.provider.revokeToken(closeCtx, tok)
-	return errors.Join(cleanErr, revokeErr)
+	// 吊销令牌使用独立超时上下文，确保即使清场耗时用尽 cleanCtx 也不会漏掉令牌撤销。
+	revokeCtx, cancelRevoke := context.WithTimeout(context.Background(), shellBerthRevokeTimeout)
+	defer cancelRevoke()
+	var revokeErrs []error
+	for _, tok := range tokensToRevoke {
+		if err := w.provider.revokeToken(revokeCtx, tok); err != nil {
+			revokeErrs = append(revokeErrs, err)
+		}
+	}
+	return errors.Join(append([]error{cleanErr}, revokeErrs...)...)
 }
 
 func resolveShellBerthTimeoutSeconds(requested, fallback time.Duration) int {

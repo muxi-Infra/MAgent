@@ -4,7 +4,7 @@
 
 services:
   magent-server:
-    image: ${ALIYUN_REGISTRY}/${ALIYUN_NAMESPACE}/magent-server:${MAGENT_VERSION}
+    image: ${ALIYUN_REGISTRY}/${ALIYUN_NAMESPACE}/magent:${MAGENT_VERSION}
     container_name: magent-server
     restart: unless-stopped
     # 仅绑定本机回环端口，由宿主机 Nginx / Caddy 负责 HTTPS 与 SSE 反向代理；

@@ -10,7 +10,7 @@ push main (代码变更) / 手动 workflow_dispatch
   ▼
 GitHub Actions (build)
   ├─ 编译 linux/amd64 静态二进制并打包 Dockerfile
-  └─ 推送镜像 ${ALIYUN_REGISTRY}/${ALIYUN_NAMESPACE}/magent-server:<7位SHA>
+  └─ 推送镜像 ${ALIYUN_REGISTRY}/${ALIYUN_NAMESPACE}/magent:<7位SHA>
   │
   ▼
 GitHub Actions (deploy)

@@ -139,6 +139,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	admin := r.Group("/admin/v1", auth.AdminMiddleware(deps.AdminToken))
 	{
 		admin.POST("/models/sync", s.handleSyncModels)
+		admin.POST("/mcp/refresh", s.handleRefreshMCP)
 	}
 
 	appReadOnly := r.Group("/v1", auth.AppMiddleware(deps.AppLookup, false))

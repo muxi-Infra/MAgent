@@ -2,7 +2,6 @@ package registry
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -35,17 +34,15 @@ func TestNacosHotReloadBadConfigPreservesOldAndLeaseDrains(t *testing.T) {
 	})
 
 	rig.cfgClient.Set("prod", "shared-group", "prompt.md", "prompt v1")
-	rig.cfgClient.Set("prod", "shared-group", "tools.yaml", "tools:\n  - name: query\n    description: v1\n")
-	mainYAML := fmt.Sprintf(`mcpServers:
+	rig.mcpClient.Put("prod", "mall-order-mcp", "", "mcp-streamable", []string{mcpSrv.URL()}, []MCPToolSchema{{
+		Name:        "query",
+		Description: "v1",
+	}})
+	mainYAML := `mcpServers:
   order_api:
-    transport: http
-    url: %s
+    mcpName: mall-order-mcp
+    namespace: prod
     optional: false
-    schemaSource:
-      from: nacos
-      namespace: prod
-      group: shared-group
-      dataId: tools.yaml
 profiles:
   cs:
     provider: deepseek
@@ -56,7 +53,7 @@ profiles:
       namespace: prod
       group: shared-group
       dataId: prompt.md
-`, mcpSrv.URL())
+`
 	rig.cfgClient.Set("prod", "shared-group", "runtime-a.yaml", mainYAML)
 	rig.cfgClient.Set("prod", "shared-group", "runtime-b.yaml", mainYAML)
 
@@ -64,10 +61,10 @@ profiles:
 		t.Fatalf("Start: %v", err)
 	}
 
-	// 验证 listenHub 引用计数复用：共享的 prompt.md / tools.yaml 只向底层 ConfigClient 注册了一次监听。
-	// 总计 4 个独立 key：runtime-a.yaml、runtime-b.yaml、prompt.md、tools.yaml。
-	if got := rig.cfgClient.activeListenerCount(); got != 4 {
-		t.Fatalf("activeListenerCount = %d, want 4", got)
+	// 验证 listenHub 引用计数复用：共享的 prompt.md 只向底层 ConfigClient 注册了一次监听。
+	// 总计 3 个独立 key：runtime-a.yaml、runtime-b.yaml、prompt.md（MCP 经由 Nacos MCP Registry 管理）。
+	if got := rig.cfgClient.activeListenerCount(); got != 3 {
+		t.Fatalf("activeListenerCount = %d, want 3", got)
 	}
 
 	// 借出 appA 当前 Runtime 租约，模拟在途 Run 正在执行。
@@ -98,15 +95,17 @@ profiles:
 		t.Fatal("old Runtime must close immediately after last lease is released")
 	}
 
-	// 推送损坏的 tools.yaml -> 必须保留旧 Runtime 并记录 SchemaSyncError。
+	// Nacos MCP Registry 变更为非法协议后触发 TTL 刷新 -> 必须保留旧 Runtime 并记录 SchemaSyncError。
 	rtBeforeBad, _ := rig.reg.GetRuntime("appA")
-	rig.cfgClient.Push("prod", "shared-group", "tools.yaml", "tools: [invalid")
+	rig.mcpClient.Put("prod", "mall-order-mcp", "", "stdio", []string{mcpSrv.URL()}, []MCPToolSchema{{Name: "query"}})
+	rig.advance(2 * time.Minute)
+	rig.reg.maybeTriggerMCPTTL("appA")
 	waitUntil(t, 3*time.Second, func() bool {
 		st, _ := rig.reg.RuntimeStatus(ctx, "appA")
 		return st.SchemaSyncError != ""
 	}, "schema sync error recorded")
 	rtAfterBad, _ := rig.reg.GetRuntime("appA")
 	if rtAfterBad != rtBeforeBad {
-		t.Fatal("bad schema push must not overwrite active Runtime")
+		t.Fatal("bad mcp registry update must not overwrite active Runtime")
 	}
 }

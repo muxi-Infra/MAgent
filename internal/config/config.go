@@ -37,6 +37,9 @@ const (
 	defaultUserMaxConcurrentRuns  = 3
 	defaultUserMaxSandboxRuns     = 1
 	defaultSkillTTL               = 5 * time.Minute
+	defaultMCPTTL                 = 1 * time.Minute
+	defaultMCPCircuitThreshold    = 5
+	defaultMCPCircuitCooldown     = 30 * time.Second
 	defaultModelsFile             = "configs/models.yaml"
 	defaultOSSRegion              = "us-east-1"
 	defaultOSSTimeout             = 30 * time.Second
@@ -77,14 +80,17 @@ type MySQLConfig struct {
 
 // NacosConfig 描述 Nacos 配置与 Skill 仓库客户端配置。
 type NacosConfig struct {
-	ServerAddr string        `yaml:"serverAddr"`
-	Namespace  string        `yaml:"namespace"`
-	Username   string        `yaml:"username"`
-	Password   string        `yaml:"password" json:"-"`
-	AccessKey  string        `yaml:"accessKey" json:"-"`
-	SecretKey  string        `yaml:"secretKey" json:"-"`
-	CacheDir   string        `yaml:"cacheDir"`
-	SkillTTL   time.Duration `yaml:"skillTTL"`
+	ServerAddr    string        `yaml:"serverAddr"`
+	Namespace     string        `yaml:"namespace"`
+	Username      string        `yaml:"username"`
+	Password      string        `yaml:"password" json:"-"`
+	AccessKey     string        `yaml:"accessKey" json:"-"`
+	SecretKey     string        `yaml:"secretKey" json:"-"`
+	IdentityKey   string        `yaml:"identityKey" json:"-"`
+	IdentityValue string        `yaml:"identityValue" json:"-"`
+	CacheDir      string        `yaml:"cacheDir"`
+	SkillTTL      time.Duration `yaml:"skillTTL"`
+	MCPTTL        time.Duration `yaml:"mcpTTL"`
 }
 
 // OSSConfig 描述对象存储 OffloadStore 连接配置（支持 S3 兼容协议，如七牛云 Kodo、MinIO、阿里云 OSS、AWS S3）。
@@ -205,16 +211,18 @@ type SSRFConfig struct {
 
 // LimitsConfig 描述全局运行期并发、超时与缓冲硬限配置。
 type LimitsConfig struct {
-	MaxTurns                  int           `yaml:"maxTurns"`
-	MaxToolCalls              int           `yaml:"maxToolCalls"`
-	ApprovalTimeout           time.Duration `yaml:"approvalTimeout"`
-	SSEHeartbeatInterval      time.Duration `yaml:"sseHeartbeatInterval"`
-	MCPToolTimeout            time.Duration `yaml:"mcpToolTimeout"`
-	MaxMCPToolTimeout         time.Duration `yaml:"maxMcpToolTimeout"`
-	MaxMCPResponseBytes       int64         `yaml:"maxMcpResponseBytes"`
-	RunEventBufferSize        int           `yaml:"runEventBufferSize"`
-	DefaultUserConcurrentRuns int           `yaml:"defaultUserConcurrentRuns"`
-	UserSandboxConcurrentRuns int           `yaml:"userSandboxConcurrentRuns"`
+	MaxTurns                   int           `yaml:"maxTurns"`
+	MaxToolCalls               int           `yaml:"maxToolCalls"`
+	ApprovalTimeout            time.Duration `yaml:"approvalTimeout"`
+	SSEHeartbeatInterval       time.Duration `yaml:"sseHeartbeatInterval"`
+	MCPToolTimeout             time.Duration `yaml:"mcpToolTimeout"`
+	MaxMCPToolTimeout          time.Duration `yaml:"maxMcpToolTimeout"`
+	MaxMCPResponseBytes        int64         `yaml:"maxMcpResponseBytes"`
+	MCPCircuitFailureThreshold int           `yaml:"mcpCircuitFailureThreshold"`
+	MCPCircuitCooldown         time.Duration `yaml:"mcpCircuitCooldown"`
+	RunEventBufferSize         int           `yaml:"runEventBufferSize"`
+	DefaultUserConcurrentRuns  int           `yaml:"defaultUserConcurrentRuns"`
+	UserSandboxConcurrentRuns  int           `yaml:"userSandboxConcurrentRuns"`
 }
 
 // TelemetryConfig 描述 OpenTelemetry 分布式追踪配置（兼容 CozeLoop / 通用 OTLP/HTTP 后端）。
@@ -305,6 +313,7 @@ type DeclaredAppConfig struct {
 	Token                 string                       `yaml:"token" json:"-"`
 	AllowedModels         []string                     `yaml:"allowedModels"`
 	AllowedNacosGroups    []string                     `yaml:"allowedNacosGroups"`
+	AllowedMCPServers     []string                     `yaml:"allowedMcpServers"`
 	MaxQPS                int                          `yaml:"maxQps"`
 	MaxConcurrentRuns     int                          `yaml:"maxConcurrentRuns"`
 	MaxUserConcurrentRuns int                          `yaml:"maxUserConcurrentRuns"`
@@ -364,6 +373,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Nacos.SkillTTL <= 0 {
 		c.Nacos.SkillTTL = defaultSkillTTL
 	}
+	if c.Nacos.MCPTTL <= 0 {
+		c.Nacos.MCPTTL = defaultMCPTTL
+	}
 	if strings.TrimSpace(c.OSS.Region) == "" {
 		c.OSS.Region = defaultOSSRegion
 	}
@@ -402,6 +414,12 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Limits.MaxMCPResponseBytes <= 0 {
 		c.Limits.MaxMCPResponseBytes = defaultMaxMCPResponseBytes
+	}
+	if c.Limits.MCPCircuitFailureThreshold <= 0 {
+		c.Limits.MCPCircuitFailureThreshold = defaultMCPCircuitThreshold
+	}
+	if c.Limits.MCPCircuitCooldown <= 0 {
+		c.Limits.MCPCircuitCooldown = defaultMCPCircuitCooldown
 	}
 	if c.Limits.RunEventBufferSize <= 0 {
 		c.Limits.RunEventBufferSize = defaultRunEventBufferSize
@@ -462,8 +480,8 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: invalid sandbox.provider (must be \"\", %q or %q)", SandboxProviderShellBerth, SandboxProviderLocal)
 	}
-	if c.Sandbox.ShellBerth.Timeout <= 0 || c.Sandbox.ShellBerth.IdleAccountDays <= 0 || c.Sandbox.Local.Timeout <= 0 || c.Nacos.SkillTTL <= 0 {
-		return fmt.Errorf("config: sandbox.shellBerth.timeout, sandbox.shellBerth.idleAccountDays, sandbox.local.timeout and nacos.skillTTL must be positive")
+	if c.Sandbox.ShellBerth.Timeout <= 0 || c.Sandbox.ShellBerth.IdleAccountDays <= 0 || c.Sandbox.Local.Timeout <= 0 || c.Nacos.SkillTTL <= 0 || c.Nacos.MCPTTL <= 0 {
+		return fmt.Errorf("config: sandbox.shellBerth.timeout, sandbox.shellBerth.idleAccountDays, sandbox.local.timeout, nacos.skillTTL and nacos.mcpTTL must be positive")
 	}
 	if c.Sandbox.ShellBerth.BaseURL != "" && !validHTTPURL(c.Sandbox.ShellBerth.BaseURL) {
 		return fmt.Errorf("config: invalid sandbox.shellBerth.baseUrl")
@@ -577,6 +595,11 @@ func validateDeclaredApps(apps []DeclaredAppConfig) error {
 				return fmt.Errorf("config: apps.%s.allowedNacosGroups contains empty entry", id)
 			}
 		}
+		for _, m := range app.AllowedMCPServers {
+			if strings.TrimSpace(m) == "" {
+				return fmt.Errorf("config: apps.%s.allowedMcpServers contains empty entry", id)
+			}
+		}
 		if strings.TrimSpace(app.SandboxAppID) != "" && !ValidShellBerthAppID(strings.TrimSpace(app.SandboxAppID)) {
 			return fmt.Errorf("config: apps.%s.sandboxAppId must match ^[a-z][a-z0-9_-]{0,30}$", id)
 		}
@@ -685,6 +708,8 @@ func (c *Config) expandStringFields() {
 		&c.Nacos.Password,
 		&c.Nacos.AccessKey,
 		&c.Nacos.SecretKey,
+		&c.Nacos.IdentityKey,
+		&c.Nacos.IdentityValue,
 		&c.Nacos.CacheDir,
 		&c.OSS.Endpoint,
 		&c.OSS.Bucket,

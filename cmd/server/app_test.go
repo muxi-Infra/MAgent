@@ -378,17 +378,17 @@ func TestResolveOffloadProductionWiring(t *testing.T) {
 func TestResolveNacosProductionWiring(t *testing.T) {
 	// 未配置 Nacos 时返回全空。
 	emptyCfg := validTestServeConfig(t)
-	cfgClient, skillClient, closeFn, err := resolveNacos(emptyCfg, serverDeps{})
-	if err != nil || cfgClient != nil || skillClient != nil || closeFn != nil {
-		t.Fatalf("resolveNacos(empty) = (%v, %v, closeNil=%v, %v), want all nil", cfgClient, skillClient, closeFn == nil, err)
+	cfgClient, skillClient, mcpClient, closeFn, err := resolveNacos(emptyCfg, serverDeps{})
+	if err != nil || cfgClient != nil || skillClient != nil || mcpClient != nil || closeFn != nil {
+		t.Fatalf("resolveNacos(empty) = (%v, %v, %v, closeNil=%v, %v), want all nil", cfgClient, skillClient, mcpClient, closeFn == nil, err)
 	}
 
-	// 配置 Nacos 时装配真实 *registry.NacosConfigClient 与 *registry.Nacos3xSkillClient，且关闭回调幂等生效。
+	// 配置 Nacos 时装配真实 *registry.NacosConfigClient、*registry.Nacos3xSkillClient 与 *registry.Nacos3xMCPClient，且关闭回调幂等生效。
 	cfg := validTestServeConfig(t)
 	cfg.Nacos.ServerAddr = "127.0.0.1:8848"
 	cfg.Nacos.CacheDir = t.TempDir()
 
-	cfgClient, skillClient, closeFn, err = resolveNacos(cfg, serverDeps{})
+	cfgClient, skillClient, mcpClient, closeFn, err = resolveNacos(cfg, serverDeps{})
 	if err != nil {
 		t.Fatalf("resolveNacos(configured) failed: %v", err)
 	}
@@ -399,6 +399,10 @@ func TestResolveNacosProductionWiring(t *testing.T) {
 	nacosSkill, ok := skillClient.(*registry.Nacos3xSkillClient)
 	if !ok || nacosSkill == nil {
 		t.Fatalf("expected *registry.Nacos3xSkillClient, got %T", skillClient)
+	}
+	nacosMCP, ok := mcpClient.(*registry.Nacos3xMCPClient)
+	if !ok || nacosMCP == nil {
+		t.Fatalf("expected *registry.Nacos3xMCPClient, got %T", mcpClient)
 	}
 	if closeFn == nil {
 		t.Fatal("expected non-nil close callback")
@@ -412,15 +416,15 @@ func TestResolveNacosProductionWiring(t *testing.T) {
 	}
 
 	// 显式注入自定义客户端时不返回生产关闭回调。
-	gotCfg, gotSkill, gotClose, err := resolveNacos(cfg, serverDeps{ConfigClient: nacosCfg, SkillClient: nacosSkill})
-	if err != nil || gotCfg != nacosCfg || gotSkill != nacosSkill || gotClose != nil {
-		t.Fatalf("resolveNacos(injected) = (%v, %v, closeNil=%v, %v)", gotCfg, gotSkill, gotClose == nil, err)
+	gotCfg, gotSkill, gotMCP, gotClose, err := resolveNacos(cfg, serverDeps{ConfigClient: nacosCfg, SkillClient: nacosSkill, MCPClient: nacosMCP})
+	if err != nil || gotCfg != nacosCfg || gotSkill != nacosSkill || gotMCP != nacosMCP || gotClose != nil {
+		t.Fatalf("resolveNacos(injected) = (%v, %v, %v, closeNil=%v, %v)", gotCfg, gotSkill, gotMCP, gotClose == nil, err)
 	}
 
 	// 非法 serverAddr 失败快退。
 	badCfg := validTestServeConfig(t)
 	badCfg.Nacos.ServerAddr = "127.0.0.1:65000"
-	if _, _, _, err := resolveNacos(badCfg, serverDeps{}); err == nil {
+	if _, _, _, _, err := resolveNacos(badCfg, serverDeps{}); err == nil {
 		t.Fatal("expected invalid nacos serverAddr error")
 	}
 }

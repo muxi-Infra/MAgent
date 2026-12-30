@@ -65,6 +65,7 @@ type serverDeps struct {
 	Offload           storage.OffloadService
 	ConfigClient      registry.ConfigClient
 	SkillClient       registry.SkillRegistryClient
+	MCPClient         registry.MCPRegistryClient
 	WorkspaceProvider runtime.WorkspaceProvider
 	SandboxCleaner    staleAccountCleaner
 	MigrateFn         func(ctx context.Context) error
@@ -137,7 +138,7 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 	if err != nil {
 		return err
 	}
-	cfgClient, skillClient, rawCloseNacos, err := resolveNacos(cfg, deps)
+	cfgClient, skillClient, mcpClient, rawCloseNacos, err := resolveNacos(cfg, deps)
 	if err != nil {
 		return err
 	}
@@ -172,7 +173,7 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 	runRootCtx, cancelRunRoot := context.WithCancel(context.Background())
 	defer cancelRunRoot()
 
-	ctrl, err := buildControlBundle(sigCtx, cfg, st, validator, protectedClient, wsProvider, offload, cfgClient, skillClient, deps)
+	ctrl, err := buildControlBundle(sigCtx, cfg, st, validator, protectedClient, wsProvider, offload, cfgClient, skillClient, mcpClient, deps)
 	if err != nil {
 		return err
 	}
@@ -297,6 +298,7 @@ func buildControlBundle(
 	offload storage.OffloadService,
 	cfgClient registry.ConfigClient,
 	skillClient registry.SkillRegistryClient,
+	mcpClient registry.MCPRegistryClient,
 	deps serverDeps,
 ) (*controlBundle, error) {
 	if deps.BuildControl != nil {
@@ -315,6 +317,7 @@ func buildControlBundle(
 		Offload:           offload,
 		ConfigClient:      cfgClient,
 		SkillClient:       skillClient,
+		MCPClient:         mcpClient,
 	})
 	return &controlBundle{
 		Control:         reg,
@@ -458,23 +461,28 @@ func resolveOffload(cfg config.Config, deps serverDeps) (storage.OffloadService,
 	return nil, nil
 }
 
-func resolveNacos(cfg config.Config, deps serverDeps) (registry.ConfigClient, registry.SkillRegistryClient, func(), error) {
-	if deps.ConfigClient != nil || deps.SkillClient != nil {
-		return deps.ConfigClient, deps.SkillClient, nil, nil
+func resolveNacos(cfg config.Config, deps serverDeps) (registry.ConfigClient, registry.SkillRegistryClient, registry.MCPRegistryClient, func(), error) {
+	if deps.ConfigClient != nil || deps.SkillClient != nil || deps.MCPClient != nil {
+		return deps.ConfigClient, deps.SkillClient, deps.MCPClient, nil, nil
 	}
 	if strings.TrimSpace(cfg.Nacos.ServerAddr) != "" {
 		cfgClient, err := registry.NewNacosConfigClient(cfg.Nacos)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("init nacos config client: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("init nacos config client: %w", err)
 		}
 		skillClient, err := registry.NewNacos3xSkillClient(cfg.Nacos, nil)
 		if err != nil {
 			cfgClient.Close()
-			return nil, nil, nil, fmt.Errorf("init nacos skill client: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("init nacos skill client: %w", err)
 		}
-		return cfgClient, skillClient, cfgClient.Close, nil
+		mcpClient, err := registry.NewNacos3xMCPClient(cfg.Nacos, nil)
+		if err != nil {
+			cfgClient.Close()
+			return nil, nil, nil, nil, fmt.Errorf("init nacos mcp client: %w", err)
+		}
+		return cfgClient, skillClient, mcpClient, cfgClient.Close, nil
 	}
-	return nil, nil, nil, nil
+	return nil, nil, nil, nil, nil
 }
 
 func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps, logger *slog.Logger) (runtime.WorkspaceProvider, staleAccountCleaner, error) {

@@ -73,14 +73,24 @@ type RegistryDependencies struct {
 	PlatformTools     []agent.Tool
 	ConfigClient      ConfigClient
 	SkillClient       SkillRegistryClient
+	MCPClient         MCPRegistryClient
+	MCPHTTPClient     *http.Client
 }
 
-// MCPServerStatus 描述单个业务 MCP 服务的实时探针状态。
+// MCPServerStatus 描述单个业务 MCP 服务的实时探针与熔断状态。
 type MCPServerStatus struct {
-	Name      string `json:"name"`
-	Optional  bool   `json:"optional"`
-	Ready     bool   `json:"ready"`
-	ToolCount int    `json:"tool_count"`
+	Name                string `json:"name"`
+	Optional            bool   `json:"optional"`
+	Ready               bool   `json:"ready"`
+	ToolCount           int    `json:"tool_count"`
+	CircuitState        string `json:"circuit_state"`
+	ConsecutiveFailures int    `json:"consecutive_failures"`
+}
+
+// MCPRefreshResult 描述 POST /admin/v1/mcp/refresh 的刷新结果摘要。
+type MCPRefreshResult struct {
+	RefreshedApps []string          `json:"refreshed_apps"`
+	Errors        map[string]string `json:"errors,omitempty"`
 }
 
 // RuntimeStatus 描述业务当前配置的运行与降级健康状态。
@@ -133,6 +143,8 @@ type AppRegistry struct {
 	ownsCacheDir bool
 	cacheDir     string
 	hub          *listenHub
+	mcpValidator *auth.EndpointValidator
+	mcpHTTP      *http.Client
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -160,12 +172,27 @@ func NewAppRegistry(deps RegistryDependencies) *AppRegistry {
 			cacheDir, ownsCacheDir = tmp, true
 		}
 	}
+	var (
+		mcpValidator *auth.EndpointValidator
+		mcpHTTP      = deps.MCPHTTPClient
+	)
+	if deps.EndpointValidator != nil {
+		mcpValidator = deps.EndpointValidator.WithTrustedPrivateNetwork()
+		if mcpHTTP == nil {
+			// timeout 传 0 避免切断 mcp-sse 长连接，单次调用超时由 pkg/runtime/mcp 的 ToolTimeout 控制。
+			mcpHTTP = mcpValidator.NewProtectedHTTPClient(0)
+		}
+	} else if mcpHTTP == nil {
+		mcpHTTP = deps.HTTPClient
+	}
 	return &AppRegistry{
 		deps:         deps,
 		skillCache:   newSkillCache(cacheDir, deps.SkillClient),
 		ownsCacheDir: ownsCacheDir,
 		cacheDir:     cacheDir,
 		hub:          newListenHub(deps.ConfigClient),
+		mcpValidator: mcpValidator,
+		mcpHTTP:      mcpHTTP,
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
 		syncedModels: make(map[string][]config.ModelDefinition),
@@ -313,13 +340,56 @@ func (r *AppRegistry) RuntimeStatus(_ context.Context, appID string) (RuntimeSta
 			status.Degraded = true
 		}
 		status.MCPServers = append(status.MCPServers, MCPServerStatus{
-			Name:      srv.Name,
-			Optional:  opt,
-			Ready:     srv.Ready,
-			ToolCount: srv.ToolCount,
+			Name:                srv.Name,
+			Optional:            opt,
+			Ready:               srv.Ready,
+			ToolCount:           srv.ToolCount,
+			CircuitState:        srv.CircuitState,
+			ConsecutiveFailures: srv.ConsecutiveFailures,
 		})
 	}
 	return status, nil
+}
+
+// RefreshMCPServers 立即从 Nacos MCP Registry 强制拉取并重建指定业务（或全部活跃业务）的 Runtime。
+func (r *AppRegistry) RefreshMCPServers(ctx context.Context, appID string) (MCPRefreshResult, error) {
+	if r.deps.MCPClient == nil {
+		return MCPRefreshResult{}, fmt.Errorf("%w: nacos mcp registry client is not configured", ErrNotReady)
+	}
+	var targets []string
+	if trimmed := strings.TrimSpace(appID); trimmed != "" {
+		if r.getSlot(trimmed) == nil {
+			return MCPRefreshResult{}, fmt.Errorf("%w: app %q", ErrNotFound, trimmed)
+		}
+		targets = []string{trimmed}
+	} else {
+		r.mu.RLock()
+		for id := range r.apps {
+			targets = append(targets, id)
+		}
+		r.mu.RUnlock()
+		slices.Sort(targets)
+	}
+
+	singleTarget := strings.TrimSpace(appID) != ""
+	res := MCPRefreshResult{
+		RefreshedApps: make([]string, 0, len(targets)),
+		Errors:        make(map[string]string),
+	}
+	for _, id := range targets {
+		if err := r.refreshAppMCPNow(ctx, id); err != nil {
+			if singleTarget {
+				return MCPRefreshResult{}, err
+			}
+			res.Errors[id] = err.Error()
+			continue
+		}
+		res.RefreshedApps = append(res.RefreshedApps, id)
+	}
+	if len(res.Errors) == 0 {
+		res.Errors = nil
+	}
+	return res, nil
 }
 
 // ListAgents 列出当前业务激活配置下可用 Agent Profile 摘要。
@@ -385,6 +455,7 @@ func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSumm
 		return nil, err
 	}
 	r.maybeTriggerSkillTTL(appID)
+	r.maybeTriggerMCPTTL(appID)
 
 	out := []SkillSummary{}
 	publicNames := make(map[string]struct{})
@@ -482,6 +553,7 @@ func (r *AppRegistry) CheckAgentReady(ctx context.Context, appID, agentID string
 		return fmt.Errorf("%w: app_id and agent_id are required", ErrInvalidArgument)
 	}
 	r.maybeTriggerSkillTTL(appID)
+	r.maybeTriggerMCPTTL(appID)
 
 	entry, release, err := r.acquireEntry(appID)
 	if err != nil {
@@ -533,6 +605,7 @@ func (r *AppRegistry) GetRuntime(appID string) (*runtime.Runtime, error) {
 		return nil, err
 	}
 	r.maybeTriggerSkillTTL(appID)
+	r.maybeTriggerMCPTTL(appID)
 
 	slot := r.getSlot(appID)
 	if slot == nil {
@@ -554,6 +627,7 @@ func (r *AppRegistry) AcquireRuntime(appID string) (*runtime.Runtime, func(), er
 		return nil, nil, err
 	}
 	r.maybeTriggerSkillTTL(appID)
+	r.maybeTriggerMCPTTL(appID)
 
 	entry, release, err := r.acquireEntry(appID)
 	if err != nil {

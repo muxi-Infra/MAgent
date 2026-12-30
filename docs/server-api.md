@@ -146,21 +146,34 @@ sequenceDiagram
 }
 ```
 
+### 3.2 手动刷新 Nacos MCP Registry
+
+- **方法与路径**：`POST /admin/v1/mcp/refresh`
+- **请求体（可选）**：`{"app_id": "mall"}`；省略或留空时刷新全部活跃业务线。
+- **说明**：立即从 Nacos 3.2+ MCP Registry 拉取最新端点与工具清单并原子重建目标业务线的 `Runtime`，无需等待 `nacos.mcpTTL` 周期。
+- **响应**（`200 OK`）：
+
+```json
+{
+	"refreshed_apps": ["mall"]
+}
+```
+
 ---
 
 ## 4. 运行状态接口（`/v1/runtime/status`）
 
 本组接口使用 `Authorization: Bearer <app_token>` 鉴权，豁免 `X-User-Id`。业务配置在 `server.yaml` 中支持 `mode: nacos`（复用平台 `nacos` 指针并支持热推）或 `mode: file`（读取本地 YAML 文件），启动及 Nacos 热更新编译均校验：
 
-1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`schemaSource`、`skillSources`）必须全部在 `allowedNacosGroups` 内。
-2. **MCP 协议与 Schema 校验**：仅允许 `transport: http`（禁用 `stdio`、`sse`），`url` 须通过 SSRF 白名单校验；每个 `mcpServers.<alias>` 必须内联声明 `tools` Schema 列表或绑定有效的 Nacos `schemaSource`；`forwardHeaders` 严禁包含 `Authorization`。
+1. **Nacos 越权校验**：`nacos_group`（含主配置、`systemPromptSource`、`skillSources`）必须全部在 `allowedNacosGroups` 内；若配置了 `allowedMcpServers`，`mcpServers.<alias>.mcpName` 必须命中白名单。
+2. **MCP Registry 协议与端点校验**：所有 `mcpServers.<alias>` 统一通过 `mcpName` 从 Nacos 3.2+ MCP Registry 拉取协议、端点与工具定义，支持 `mcp-streamable` 与 `mcp-sse`（禁用 `stdio` 与非原生 MCP 的 `http`）；动态端点自动放行私有内网/域名，仍硬禁云元数据与中台自身基础设施 IP；`forwardHeaders` 严禁包含 `Authorization`。
 3. **模型与工具冲突校验**：Profile 声明的 `<provider>/<model>` 须存在于平台有效模型目录、`allowedModels` 且 `provider` 必须在平台全局 `providers` 中托管；禁止自定义工具占用全局保留名与沙箱保留名。
 4. **启动与热更新探针**：启动或 Nacos 热更新时并行探测所有 MCP Server 连通性；任一 `optional: false` MCP 探针失败时，启动期 fail-fast 报错退出，运行期热更新保留旧 `Runtime` 继续服务。
 
 ### 4.1 查询当前运行时健康状态
 
 - **方法与路径**：`GET /v1/runtime/status`
-- **说明**：返回当前配置加载源、降级标记、各 MCP Server 实时就绪状态以及配置、提示词、MCP Schema 和 Skill 最近一次后台同步的错误信息。
+- **说明**：返回当前配置加载源、降级标记、各 MCP Server 实时就绪与熔断状态，以及配置、提示词、MCP 与 Skill 最近一次后台同步的错误信息。
 - **响应**（`200 OK`）：
 
 ```json
@@ -172,7 +185,9 @@ sequenceDiagram
 			"name": "order_api",
 			"optional": false,
 			"ready": true,
-			"tool_count": 2
+			"tool_count": 2,
+			"circuit_state": "closed",
+			"consecutive_failures": 0
 		}
 	],
 	"last_reload_error": "",

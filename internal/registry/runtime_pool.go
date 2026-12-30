@@ -46,6 +46,14 @@ type skillRef struct {
 	CacheDir    string `json:"-"`
 }
 
+type mcpRef struct {
+	Alias     string
+	Namespace string
+	MCPName   string
+	Version   string
+	Digest    string
+}
+
 // runtimeEntry 封装单个不可变 Runtime 代际及其引用计数租约状态。
 type runtimeEntry struct {
 	rt             *runtime.Runtime
@@ -56,6 +64,7 @@ type runtimeEntry struct {
 	skillViewDir   string
 	skillCacheDirs []string
 	skillRefs      []skillRef
+	mcpRefs        []mcpRef
 
 	leaseMu   sync.Mutex
 	refs      int
@@ -136,8 +145,10 @@ type appSlot struct {
 	syncErrors     [watchKindCount]string
 	watched        []listenKey
 	lastSkillCheck time.Time
+	lastMCPCheck   time.Time
 
 	skillChecking atomic.Bool
+	mcpChecking   atomic.Bool
 }
 
 func (s *appSlot) nextViewID() uint64 { return s.viewSeq.Add(1) }
@@ -427,61 +438,153 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 }
 
 func (r *AppRegistry) maybeTriggerSkillTTL(appID string) {
-	ttl := r.deps.Config.Nacos.SkillTTL
-	if r.deps.SkillClient == nil || ttl <= 0 {
+	if r.deps.SkillClient == nil {
 		return
 	}
+	triggerTTLCheck(
+		r, appID, r.deps.Config.Nacos.SkillTTL, watchKindSkill, true,
+		func(slot *appSlot) (*time.Time, *atomic.Bool) { return &slot.lastSkillCheck, &slot.skillChecking },
+		func(entry *runtimeEntry) []skillRef { return entry.skillRefs },
+		func(ctx context.Context, ref skillRef) (bool, error) {
+			ver, err := r.deps.SkillClient.ResolveVersion(ctx, ref.Namespace, ref.Group, ref.Name)
+			if err != nil {
+				return false, fmt.Errorf("resolve skill %q version: %v", ref.Name, err)
+			}
+			return ver != ref.VersionHash, nil
+		},
+	)
+}
 
+func (r *AppRegistry) maybeTriggerMCPTTL(appID string) {
+	if r.deps.MCPClient == nil {
+		return
+	}
+	triggerTTLCheck(
+		r, appID, r.deps.Config.Nacos.MCPTTL, watchKindSchema, false,
+		func(slot *appSlot) (*time.Time, *atomic.Bool) { return &slot.lastMCPCheck, &slot.mcpChecking },
+		func(entry *runtimeEntry) []mcpRef { return entry.mcpRefs },
+		func(ctx context.Context, ref mcpRef) (bool, error) {
+			detail, err := r.deps.MCPClient.GetMCPServer(ctx, ref.Namespace, ref.MCPName, ref.Version)
+			if err != nil {
+				return false, fmt.Errorf("resolve mcp %q (%s): %v", ref.Alias, ref.MCPName, err)
+			}
+			return detail.Digest != ref.Digest, nil
+		},
+	)
+}
+
+// triggerTTLCheck 统一调度 Skill 与 MCP Registry 的 stale-while-revalidate 后台 TTL 检查，避免重复样板。
+func triggerTTLCheck[T any](
+	r *AppRegistry,
+	appID string,
+	ttl time.Duration,
+	kind watchKind,
+	forceSkillRefresh bool,
+	slotMeta func(*appSlot) (*time.Time, *atomic.Bool),
+	extractRefs func(*runtimeEntry) []T,
+	checkOne func(context.Context, T) (changed bool, err error),
+) {
+	if ttl <= 0 {
+		return
+	}
 	var (
-		slot *appSlot
-		refs []skillRef
+		slot  *appSlot
+		refs  []T
+		last  *time.Time
+		guard *atomic.Bool
 	)
 	r.spawnBg(30*time.Second, func() bool {
 		slot = r.apps[appID]
 		if slot == nil {
 			return false
 		}
+		last, guard = slotMeta(slot)
 		slot.stateMu.RLock()
-		entry, lastCheck := slot.active, slot.lastSkillCheck
+		entry, lastCheck := slot.active, *last
 		slot.stateMu.RUnlock()
-		if entry == nil || len(entry.skillRefs) == 0 || (!lastCheck.IsZero() && r.now().UTC().Sub(lastCheck) < ttl) {
+		if entry == nil {
 			return false
 		}
-		if !slot.skillChecking.CompareAndSwap(false, true) {
+		rawRefs := extractRefs(entry)
+		if len(rawRefs) == 0 || (!lastCheck.IsZero() && r.now().UTC().Sub(lastCheck) < ttl) {
 			return false
 		}
-		refs = slices.Clone(entry.skillRefs)
+		if !guard.CompareAndSwap(false, true) {
+			return false
+		}
+		refs = slices.Clone(rawRefs)
 		return true
 	}, func(ctx context.Context) {
-		defer slot.skillChecking.Store(false)
+		defer guard.Store(false)
 
 		changed := false
 		for _, ref := range refs {
-			ver, err := r.deps.SkillClient.ResolveVersion(ctx, ref.Namespace, ref.Group, ref.Name)
+			diff, err := checkOne(ctx, ref)
 			if err != nil {
 				slot.stateMu.Lock()
-				slot.syncErrors[watchKindSkill] = fmt.Sprintf("resolve skill %q version: %v", ref.Name, err)
-				slot.lastSkillCheck = r.now().UTC()
+				slot.syncErrors[kind] = err.Error()
+				*last = r.now().UTC()
 				slot.stateMu.Unlock()
 				return
 			}
-			if ver != ref.VersionHash {
+			if diff {
 				changed = true
 			}
 		}
 
 		slot.stateMu.Lock()
-		slot.lastSkillCheck = r.now().UTC()
-		pendingSkillErr := slot.syncErrors[watchKindSkill] != ""
-		if !changed && !pendingSkillErr {
-			slot.syncErrors[watchKindSkill] = ""
+		*last = r.now().UTC()
+		pendingErr := slot.syncErrors[kind] != ""
+		if !changed && !pendingErr {
+			slot.syncErrors[kind] = ""
 		}
 		slot.stateMu.Unlock()
 
-		if changed || pendingSkillErr {
-			r.reloadActiveConfig(ctx, appID, watchKindSkill, true)
+		if changed || pendingErr {
+			r.reloadActiveConfig(ctx, appID, kind, forceSkillRefresh)
 		}
 	})
+}
+
+func (r *AppRegistry) refreshAppMCPNow(ctx context.Context, appID string) error {
+	slot := r.getSlot(appID)
+	if slot == nil {
+		return fmt.Errorf("%w: app %q", ErrNotFound, appID)
+	}
+	slot.stateMu.RLock()
+	app, cfgRecord, hasCfg := slot.app, slot.cfg, slot.hasCfg
+	slot.stateMu.RUnlock()
+	if !hasCfg || app.Status != storage.AppStatusActive {
+		return nil
+	}
+	startEpoch := slot.currentEpoch()
+
+	built, err := r.buildRuntimeForConfig(ctx, app, cfgRecord, buildOptions{
+		probeRequiredMCPs: true,
+		allowSkillFetch:   true,
+		viewID:            slot.nextViewID(),
+		configSource:      configSourceLive,
+	})
+	if err != nil {
+		slot.setSyncError(watchKindSchema, err.Error())
+		return err
+	}
+
+	slot.opMu.Lock()
+	_, commitErr := r.commitBuiltRuntimeLocked(ctx, slot, appID, built, commitOptions{
+		syncListeners: true,
+		expectedEpoch: &startEpoch,
+	})
+	slot.opMu.Unlock()
+	if commitErr != nil {
+		slot.setSyncError(watchKindSchema, commitErr.Error())
+		return commitErr
+	}
+	slot.stateMu.Lock()
+	slot.lastMCPCheck = r.now().UTC()
+	slot.syncErrors[watchKindSchema] = ""
+	slot.stateMu.Unlock()
+	return nil
 }
 
 // listenEntry 串行化单个 listenKey 对应的底层 ListenConfig/CancelListenConfig 生命周期，

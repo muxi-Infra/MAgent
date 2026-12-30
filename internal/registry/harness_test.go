@@ -232,6 +232,54 @@ func (c *fakeSkillClient) DownloadSkill(ctx context.Context, ns, group, skillNam
 	return nil
 }
 
+type fakeMCPClient struct {
+	mu      sync.RWMutex
+	servers map[string]MCPServerDetail
+	calls   int
+}
+
+func newFakeMCPClient() *fakeMCPClient {
+	return &fakeMCPClient{servers: make(map[string]MCPServerDetail)}
+}
+
+func (c *fakeMCPClient) key(ns, name, version string) string {
+	return ns + "|" + name + "|" + version
+}
+
+func (c *fakeMCPClient) Put(ns, name, version, protocol string, endpoints []string, tools []MCPToolSchema) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := MCPServerDetail{
+		Name:      name,
+		Namespace: ns,
+		Version:   version,
+		Protocol:  protocol,
+		Enabled:   true,
+		Endpoints: slices.Clone(endpoints),
+		Tools:     slices.Clone(tools),
+	}
+	d.Digest = computeMCPDetailDigest(d)
+	c.servers[c.key(ns, name, version)] = d
+}
+
+func (c *fakeMCPClient) GetMCPServer(_ context.Context, ns, mcpName, version string) (MCPServerDetail, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if d, ok := c.servers[c.key(ns, mcpName, version)]; ok {
+		return d, nil
+	}
+	if version == "" {
+		if d, ok := c.servers[c.key(ns, mcpName, "")]; ok {
+			return d, nil
+		}
+	}
+	return MCPServerDetail{}, fmt.Errorf("%w: mcp %s/%s", ErrNotFound, ns, mcpName)
+}
+
 type fakeMCPServer struct {
 	server    *httptest.Server
 	fail      atomic.Bool
@@ -367,6 +415,7 @@ type testRig struct {
 	store     *fakePlatformStore
 	cfgClient *fakeConfigClient
 	skClient  *fakeSkillClient
+	mcpClient *fakeMCPClient
 	ws        *fakeWorkspaceProvider
 	cacheDir  string
 	nowMu     sync.Mutex
@@ -404,6 +453,7 @@ func newTestRig(t *testing.T, extraOpts ...func(*RegistryDependencies)) *testRig
 		store:     newFakePlatformStore(),
 		cfgClient: newFakeConfigClient(),
 		skClient:  newFakeSkillClient(),
+		mcpClient: newFakeMCPClient(),
 		ws:        &fakeWorkspaceProvider{},
 		cacheDir:  cacheDir,
 		now:       time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC),
@@ -416,6 +466,7 @@ func newTestRig(t *testing.T, extraOpts ...func(*RegistryDependencies)) *testRig
 		Offload:           fakeOffloadService{},
 		ConfigClient:      rig.cfgClient,
 		SkillClient:       rig.skClient,
+		MCPClient:         rig.mcpClient,
 	}
 	for _, fn := range extraOpts {
 		if fn != nil {

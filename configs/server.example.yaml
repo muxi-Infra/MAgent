@@ -22,8 +22,12 @@ nacos:
   password: "${NACOS_PASSWORD}"
   accessKey: "${NACOS_ACCESS_KEY}"
   secretKey: "${NACOS_SECRET_KEY}"
+  # 可选：Nacos 3.2 关闭登录鉴权（NACOS_AUTH_ENABLE=false）时调用 /v3/admin/ai/mcp 所需的 serverIdentity 头
+  # identityKey: "${NACOS_IDENTITY_KEY}"
+  # identityValue: "${NACOS_IDENTITY_VALUE}"
   cacheDir: "./data/nacos"
   skillTTL: 5m
+  mcpTTL: 1m
 
 oss:
   # 支持 S3 兼容协议；七牛云 Kodo 示例：endpoint 填 https://s3.cn-east-1.qiniucs.com，
@@ -87,6 +91,8 @@ limits:
   mcpToolTimeout: 30s
   maxMcpToolTimeout: 60s
   maxMcpResponseBytes: 5242880
+  mcpCircuitFailureThreshold: 5
+  mcpCircuitCooldown: 30s
   runEventBufferSize: 256
   defaultUserConcurrentRuns: 3
   userSandboxConcurrentRuns: 1
@@ -118,6 +124,7 @@ defaultModel: "" # 例如 gpt-4o-mini；留空启动 fail-fast
 #     name: 电商客服
 #     token: "${APP_TOKEN_MALL}"
 #     allowedModels: ["mu-xi/deepseek-chat"]
+#     # allowedMcpServers: ["mall-*"]       # 可选：限制该业务可从 Nacos MCP Registry 引用的服务名（留空不限制）
 #     # sandboxAppId: mall                  # 可选：ShellBerth 应用标识覆盖（须符合 ^[a-z][a-z0-9_-]{0,30}$）
 #     # sandboxAppKey: "${SB_KEY_MALL}"     # 可选：复用外部已建 ShellBerth 应用密钥（缺省由 adminKey 自动注册落库）
 #     mcpConfigs:

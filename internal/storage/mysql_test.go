@@ -116,6 +116,30 @@ func TestEnsureSchemaRejectsLegacyTables(t *testing.T) {
 	}
 }
 
+func TestEnsureSchemaDropsLegacySandboxAccountAPIKeyColumn(t *testing.T) {
+	ctx := t.Context()
+	db, d := newTestDatabase()
+	t.Cleanup(func() { _ = db.Close() })
+	// 模拟旧版本 MAgent 建好的 platform_sandbox_accounts 表（含已废弃的 api_key_enc NOT NULL 列）。
+	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS platform_sandbox_accounts (
+		account_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+		app_id VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+		user_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
+		api_key_enc TEXT NOT NULL,
+		updated_at DATETIME(3) NOT NULL
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
+	checkError(t, err, nil)
+	if !d.tables["platform_sandbox_accounts"].columns["api_key_enc"] {
+		t.Fatal("expected legacy api_key_enc column before EnsureSchema")
+	}
+	checkError(t, EnsureSchema(ctx, db), nil)
+	if d.tables["platform_sandbox_accounts"].columns["api_key_enc"] {
+		t.Fatal("EnsureSchema should drop legacy platform_sandbox_accounts.api_key_enc column")
+	}
+	// 幂等再执行一次不得报错。
+	checkError(t, EnsureSchema(ctx, db), nil)
+}
+
 func TestEnsureSchemaChecksEveryTenantColumn(t *testing.T) {
 	s, d := testStore(t)
 	for name, table := range d.tables {

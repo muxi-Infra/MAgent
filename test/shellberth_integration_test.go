@@ -1,30 +1,20 @@
 package arch_test
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/muxi-Infra/MAgent/internal/config"
 	"github.com/muxi-Infra/MAgent/internal/registry"
 	"github.com/muxi-Infra/MAgent/internal/sandbox"
+	"github.com/muxi-Infra/MAgent/internal/sandbox/sandboxtest"
 	"github.com/muxi-Infra/MAgent/internal/storage"
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/runtime"
@@ -39,7 +29,7 @@ func TestShellBerthEndToEndIntegration(t *testing.T) {
 	ctx := t.Context()
 	const adminKey = "integ-shellberth-admin-key"
 
-	sb := newIntegShellBerthCluster(t, adminKey)
+	sb := sandboxtest.NewGateway(t, adminKey)
 	st := newShellBerthIntegStore()
 
 	pubSkillDir := t.TempDir()
@@ -118,7 +108,7 @@ profiles:
 	})
 	cfg.Sandbox.Provider = config.SandboxProviderShellBerth
 	cfg.Sandbox.ShellBerth = config.ShellBerthConfig{
-		BaseURL:     sb.srv.URL,
+		BaseURL:     sb.Server.URL,
 		AdminKey:    adminKey,
 		OfficialDir: "/official",
 		Timeout:     30 * time.Second,
@@ -145,8 +135,8 @@ profiles:
 	wsProvider, err := sandbox.NewShellBerthProvider(
 		cfg.Sandbox.ShellBerth,
 		st,
-		sb.srv.Client(),
-		sandbox.WithAppsS3Client(sb.s3, ""),
+		sb.Server.Client(),
+		sandbox.WithAppsS3Client(sb.S3, ""),
 	)
 	if err != nil {
 		t.Fatalf("NewShellBerthProvider: %v", err)
@@ -167,8 +157,8 @@ profiles:
 	if err := reg.Start(ctx); err != nil {
 		t.Fatalf("AppRegistry.Start: %v", err)
 	}
-	if sb.createAppHits.Load() != 2 {
-		t.Fatalf("expected 2 ShellBerth apps created, got %d", sb.createAppHits.Load())
+	if sb.CreateAppHits.Load() != 2 {
+		t.Fatalf("expected 2 ShellBerth apps created, got %d", sb.CreateAppHits.Load())
 	}
 
 	// 2. 在 mall 业务中经真实 Session + Agent 工具循环验证 load_skill、$SKILLS_DIR、跨业务隔离与 >1 MiB 分片写。
@@ -238,13 +228,13 @@ profiles:
 	if err := campusSess.Close(ctx); err != nil {
 		t.Fatalf("campusSess.Close: %v", err)
 	}
-	if active := sb.activeTokenCount(); active != 0 {
+	if active := sb.ActiveTokenCount(); active != 0 {
 		t.Fatalf("expected 0 active ShellBerth tokens after session close, got %d", active)
 	}
 	// 确认 mall 与 campus-qa 的物理工作区目录在 Close 后均已清场（无大文件残留）。
 	for _, app := range []string{"mall", "campus-qa"} {
-		for _, userID := range sb.appUsers(app) {
-			entries, err := os.ReadDir(sb.workspaceDir(app, userID))
+		for _, userID := range sb.AppUsers(app) {
+			entries, err := os.ReadDir(sb.WorkspaceDir(app, userID))
 			if err != nil || len(entries) != 0 {
 				t.Fatalf("expected empty workspace for %s/%s after Close, got %d entries err=%v", app, userID, len(entries), err)
 			}
@@ -388,495 +378,28 @@ func mustWriteFile(t *testing.T, p, content string) {
 	}
 }
 
-// --- 集成测试专用内存伪造：ShellBerth v3 Gateway + S3 共享挂载 + PlatformStore + Nacos ---
-
-type integShellBerthCluster struct {
-	t             *testing.T
-	adminKey      string
-	rootDir       string
-	s3            *integDirBackedS3
-	srv           *httptest.Server
-	createAppHits atomic.Int32
-
-	mu       sync.Mutex
-	apps     map[string]string
-	appByKey map[string]string
-	users    map[string]map[string]bool
-	tokens   map[string]integSBGrant
-	tokSeq   int
-}
-
-type integSBGrant struct {
-	appID  string
-	userID string
-	scopes map[string]bool
-}
-
-var integSBUserRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
-
-func newIntegShellBerthCluster(t *testing.T, adminKey string) *integShellBerthCluster {
-	t.Helper()
-	root := t.TempDir()
-	c := &integShellBerthCluster{
-		t:        t,
-		adminKey: adminKey,
-		rootDir:  root,
-		s3:       &integDirBackedS3{baseDir: filepath.Join(root, "s3-apps"), objects: make(map[string][]byte)},
-		apps:     make(map[string]string),
-		appByKey: make(map[string]string),
-		users:    make(map[string]map[string]bool),
-		tokens:   make(map[string]integSBGrant),
-	}
-	c.srv = httptest.NewServer(http.HandlerFunc(c.serveHTTP))
-	t.Cleanup(c.srv.Close)
-	return c
-}
-
-func (c *integShellBerthCluster) activeTokenCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.tokens)
-}
-
-func (c *integShellBerthCluster) appUsers(appID string) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []string
-	for u := range c.users[appID] {
-		out = append(out, u)
-	}
-	return out
-}
-
-func (c *integShellBerthCluster) workspaceDir(appID, userID string) string {
-	dir := filepath.Join(c.rootDir, "workspaces", appID, userID)
-	_ = os.MkdirAll(dir, 0o700)
-	return dir
-}
-
-func (c *integShellBerthCluster) officialDir(appID string) string {
-	dir := filepath.Join(c.s3.baseDir, appID, "official")
-	_ = os.MkdirAll(dir, 0o755)
-	return dir
-}
-
-func (c *integShellBerthCluster) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	switch {
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/apps":
-		c.createAppHits.Add(1)
-		if r.Header.Get("X-Sandbox-Admin-Key") != c.adminKey {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		var in struct {
-			AppID string `json:"app_id"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || !config.ValidShellBerthAppID(in.AppID) {
-			writeSBJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_app"})
-			return
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if _, exists := c.apps[in.AppID]; exists {
-			writeSBJSON(w, http.StatusConflict, map[string]string{"code": "app_exists"})
-			return
-		}
-		buf := make([]byte, 16)
-		_, _ = rand.Read(buf)
-		key := base64.RawURLEncoding.EncodeToString(buf)
-		c.apps[in.AppID] = key
-		c.appByKey[key] = in.AppID
-		c.users[in.AppID] = make(map[string]bool)
-		_ = c.officialDir(in.AppID)
-		c.s3.mu.Lock()
-		c.s3.objects[in.AppID+"/official/"] = nil
-		c.s3.mu.Unlock()
-		writeSBJSON(w, http.StatusCreated, map[string]string{"app_id": in.AppID, "app_key": key})
-
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/users":
-		appID, ok := c.authApp(r)
-		if !ok {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		var in struct {
-			UserID string `json:"user_id"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || !integSBUserRe.MatchString(in.UserID) {
-			writeSBJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_user"})
-			return
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.users[appID][in.UserID] {
-			writeSBJSON(w, http.StatusConflict, map[string]string{"code": "user_exists"})
-			return
-		}
-		c.users[appID][in.UserID] = true
-		_ = c.workspaceDir(appID, in.UserID)
-		writeSBJSON(w, http.StatusCreated, map[string]string{"app_id": appID, "user_id": in.UserID})
-
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/token":
-		appID, ok := c.authApp(r)
-		if !ok {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		var in struct {
-			UserID string   `json:"user_id"`
-			Scopes []string `json:"scopes"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || !integSBUserRe.MatchString(in.UserID) {
-			writeSBJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_user"})
-			return
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if !c.users[appID][in.UserID] {
-			writeSBJSON(w, http.StatusNotFound, map[string]string{"code": "user_not_found"})
-			return
-		}
-		scopes := make(map[string]bool, len(in.Scopes))
-		for _, s := range in.Scopes {
-			scopes[s] = true
-		}
-		c.tokSeq++
-		tok := fmt.Sprintf("sb-tok-%d", c.tokSeq)
-		c.tokens[tok] = integSBGrant{appID: appID, userID: in.UserID, scopes: scopes}
-		writeSBJSON(w, http.StatusOK, map[string]any{
-			"access_token": tok, "token_type": "Bearer", "expires_in": 900,
-			"app_id": appID, "user_id": in.UserID, "scopes": in.Scopes,
-		})
-
-	case r.Method == http.MethodDelete && r.URL.Path == "/v1/auth/token":
-		raw, _, ok := c.authBearer(r, "")
-		if !ok {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		c.mu.Lock()
-		delete(c.tokens, raw)
-		c.mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
-
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/tools/bash":
-		_, grant, ok := c.authBearer(r, "bash")
-		if !ok {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		var in struct {
-			Command        string `json:"command"`
-			TimeoutSeconds int    `json:"timeout_seconds"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeSBJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_json"})
-			return
-		}
-		wsDir := c.workspaceDir(grant.appID, grant.userID)
-		offDir := c.officialDir(grant.appID)
-		if strings.TrimSpace(in.Command) == "find /workspace -mindepth 1 -delete" {
-			entries, _ := os.ReadDir(wsDir)
-			for _, e := range entries {
-				_ = os.RemoveAll(filepath.Join(wsDir, e.Name()))
-			}
-			writeSBJSON(w, http.StatusOK, map[string]any{"output": "", "exit_code": 0, "truncated": false})
-			return
-		}
-		if strings.Contains(in.Command, ".magent-stage-") && strings.Contains(in.Command, "cat --") {
-			if err := integMergeChunks(wsDir, in.Command); err != nil {
-				writeSBJSON(w, http.StatusOK, map[string]any{"output": err.Error(), "exit_code": 1, "truncated": false})
-				return
-			}
-			writeSBJSON(w, http.StatusOK, map[string]any{"output": "", "exit_code": 0, "truncated": false})
-			return
-		}
-		rewritten := strings.ReplaceAll(strings.ReplaceAll(in.Command, "/workspace", wsDir), "/official", offDir)
-		cmd := exec.CommandContext(r.Context(), "/bin/bash", "--noprofile", "--norc", "-c", rewritten)
-		cmd.Dir = wsDir
-		out, err := cmd.CombinedOutput()
-		code := 0
-		if err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				code = ee.ExitCode()
-			} else {
-				writeSBJSON(w, http.StatusBadGateway, map[string]string{"code": "execution_failed"})
-				return
-			}
-		}
-		writeSBJSON(w, http.StatusOK, map[string]any{"output": string(out), "exit_code": code, "truncated": false})
-
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/tools/file/read":
-		_, grant, ok := c.authBearer(r, "file_read")
-		if !ok {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		var in struct {
-			Path     string `json:"path"`
-			Encoding string `json:"encoding"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		var hostPath string
-		switch {
-		case strings.HasPrefix(in.Path, "/workspace/"):
-			hostPath = filepath.Join(c.workspaceDir(grant.appID, grant.userID), filepath.FromSlash(strings.TrimPrefix(in.Path, "/workspace/")))
-		case strings.HasPrefix(in.Path, "/official/"):
-			hostPath = filepath.Join(c.officialDir(grant.appID), filepath.FromSlash(strings.TrimPrefix(in.Path, "/official/")))
-		default:
-			writeSBJSON(w, http.StatusForbidden, map[string]string{"code": "forbidden_path"})
-			return
-		}
-		raw, err := os.ReadFile(hostPath)
-		if err != nil {
-			writeSBJSON(w, http.StatusNotFound, map[string]string{"code": "file_not_found"})
-			return
-		}
-		content := string(raw)
-		if in.Encoding == "base64" {
-			content = base64.StdEncoding.EncodeToString(raw)
-		}
-		writeSBJSON(w, http.StatusOK, map[string]any{"path": in.Path, "encoding": in.Encoding, "content": content, "bytes": len(raw)})
-
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/tools/file/write":
-		_, grant, ok := c.authBearer(r, "file_write")
-		if !ok {
-			writeSBJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
-			return
-		}
-		var in struct {
-			Path     string `json:"path"`
-			Encoding string `json:"encoding"`
-			Content  string `json:"content"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		var data []byte
-		if in.Encoding == "base64" {
-			var err error
-			data, err = base64.StdEncoding.Strict().DecodeString(in.Content)
-			if err != nil {
-				writeSBJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_content"})
-				return
-			}
-		} else {
-			data = []byte(in.Content)
-		}
-		if len(data) > 1<<20 {
-			writeSBJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"code": "payload_too_large"})
-			return
-		}
-		hostPath := filepath.Join(c.workspaceDir(grant.appID, grant.userID), filepath.FromSlash(strings.TrimPrefix(in.Path, "/workspace/")))
-		_ = os.MkdirAll(filepath.Dir(hostPath), 0o700)
-		_ = os.WriteFile(hostPath, data, 0o600)
-		writeSBJSON(w, http.StatusOK, map[string]any{"path": in.Path, "bytes": len(data)})
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-func (c *integShellBerthCluster) authApp(r *http.Request) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	appID, ok := c.appByKey[r.Header.Get("X-Sandbox-App-Key")]
-	return appID, ok
-}
-
-func (c *integShellBerthCluster) authBearer(r *http.Request, scope string) (string, integSBGrant, bool) {
-	raw := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if raw == r.Header.Get("Authorization") || raw == "" {
-		return "", integSBGrant{}, false
-	}
-	c.mu.Lock()
-	grant, ok := c.tokens[raw]
-	c.mu.Unlock()
-	if !ok || (scope != "" && !grant.scopes[scope]) {
-		return "", integSBGrant{}, false
-	}
-	return raw, grant, true
-}
-
-func integMergeChunks(wsDir, script string) error {
-	var stageVirtual, targetVirtual string
-	var parts []string
-	for line := range strings.Lines(script) {
-		line = strings.TrimSpace(line)
-		if rest, ok := strings.CutPrefix(line, "stage="); ok {
-			stageVirtual = strings.Trim(rest, "'")
-		}
-		if rest, ok := strings.CutPrefix(line, "target="); ok {
-			targetVirtual = strings.Trim(rest, "'")
-		}
-		if rest, ok := strings.CutPrefix(line, "cat -- "); ok {
-			before, _, _ := strings.Cut(rest, " > ")
-			for field := range strings.FieldsSeq(before) {
-				parts = append(parts, strings.Trim(field, "'"))
-			}
-		}
-	}
-	toHost := func(v string) string {
-		return filepath.Join(wsDir, filepath.FromSlash(strings.TrimPrefix(v, "/workspace/")))
-	}
-	defer func() {
-		if stageVirtual != "" {
-			_ = os.RemoveAll(toHost(stageVirtual))
-		}
-	}()
-	var buf bytes.Buffer
-	for _, p := range parts {
-		raw, err := os.ReadFile(toHost(p))
-		if err != nil {
-			return err
-		}
-		buf.Write(raw)
-	}
-	dst := toHost(targetVirtual)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(dst, buf.Bytes(), 0o600)
-}
-
-func writeSBJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
-}
-
-// integDirBackedS3 将 PutObject/DeleteKeys 实时映射到模拟 rclone 挂载目录，使沙箱可直接读取同步后的 /official 文件。
-type integDirBackedS3 struct {
-	mu      sync.Mutex
-	baseDir string
-	objects map[string][]byte
-}
-
-func (s *integDirBackedS3) PutObject(_ context.Context, key string, body io.Reader, _ int64) error {
-	raw, err := io.ReadAll(body)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.objects[key] = raw
-	if !strings.HasSuffix(key, "/") {
-		full := filepath.Join(s.baseDir, filepath.FromSlash(key))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, raw, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *integDirBackedS3) GetObject(_ context.Context, key string) (io.ReadCloser, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	raw, ok := s.objects[key]
-	if !ok {
-		return nil, storage.ErrNotFound
-	}
-	return io.NopCloser(bytes.NewReader(raw)), nil
-}
-
-func (s *integDirBackedS3) ListKeysPage(_ context.Context, prefix, _ string, _ int) (storage.ListKeysResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var keys []string
-	for k := range s.objects {
-		if strings.HasPrefix(k, prefix) {
-			keys = append(keys, k)
-		}
-	}
-	slices.Sort(keys)
-	return storage.ListKeysResult{Keys: keys}, nil
-}
-
-func (s *integDirBackedS3) DeleteKeys(_ context.Context, keys []string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, k := range keys {
-		delete(s.objects, k)
-		if !strings.HasSuffix(k, "/") {
-			_ = os.Remove(filepath.Join(s.baseDir, filepath.FromSlash(k)))
-		}
-	}
-	return nil
-}
-
 type shellBerthIntegStore struct {
 	integPlatformStore
-	sbMu     sync.Mutex
-	sbApps   map[string]storage.SandboxApp
-	sbAccts  map[[2]string]storage.SandboxAccount
-	sbByAcct map[string][2]string
+	sb *sandboxtest.AccountStore
 }
 
 func newShellBerthIntegStore() *shellBerthIntegStore {
 	return &shellBerthIntegStore{
 		integPlatformStore: *newIntegPlatformStore(),
-		sbApps:             make(map[string]storage.SandboxApp),
-		sbAccts:            make(map[[2]string]storage.SandboxAccount),
-		sbByAcct:           make(map[string][2]string),
+		sb:                 sandboxtest.NewAccountStore(),
 	}
 }
 
 func (s *shellBerthIntegStore) GetOrCreateSandboxApp(ctx context.Context, appID string, initFn func(context.Context) (storage.SandboxApp, error)) (storage.SandboxApp, error) {
-	s.sbMu.Lock()
-	if app, ok := s.sbApps[appID]; ok {
-		s.sbMu.Unlock()
-		return app, nil
-	}
-	s.sbMu.Unlock()
-	created, err := initFn(ctx)
-	if err != nil {
-		return storage.SandboxApp{}, err
-	}
-	s.sbMu.Lock()
-	defer s.sbMu.Unlock()
-	if existing, ok := s.sbApps[appID]; ok {
-		return existing, nil
-	}
-	created.AppID = appID
-	s.sbApps[appID] = created
-	return created, nil
+	return s.sb.GetOrCreateSandboxApp(ctx, appID, initFn)
 }
 
 func (s *shellBerthIntegStore) GetOrCreateSandboxAccount(ctx context.Context, appID, userID string, initFn func(context.Context) (storage.SandboxAccount, error)) (storage.SandboxAccount, error) {
-	key := [2]string{appID, userID}
-	s.sbMu.Lock()
-	if acct, ok := s.sbAccts[key]; ok {
-		s.sbMu.Unlock()
-		return acct, nil
-	}
-	s.sbMu.Unlock()
-	created, err := initFn(ctx)
-	if err != nil {
-		return storage.SandboxAccount{}, err
-	}
-	s.sbMu.Lock()
-	defer s.sbMu.Unlock()
-	if existing, ok := s.sbAccts[key]; ok {
-		return existing, nil
-	}
-	created.AppID, created.UserID = appID, userID
-	s.sbAccts[key] = created
-	s.sbByAcct[created.AccountID] = key
-	return created, nil
+	return s.sb.GetOrCreateSandboxAccount(ctx, appID, userID, initFn)
 }
 
-func (s *shellBerthIntegStore) TouchSandboxAccount(_ context.Context, accountID string, at time.Time) error {
-	s.sbMu.Lock()
-	defer s.sbMu.Unlock()
-	key, ok := s.sbByAcct[accountID]
-	if !ok {
-		return storage.ErrNotFound
-	}
-	acct := s.sbAccts[key]
-	acct.UpdatedAt = at
-	s.sbAccts[key] = acct
-	return nil
+func (s *shellBerthIntegStore) TouchSandboxAccount(ctx context.Context, accountID string, at time.Time) error {
+	return s.sb.TouchSandboxAccount(ctx, accountID, at)
 }
 
 type sbIntegConfigClient struct {

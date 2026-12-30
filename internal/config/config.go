@@ -840,9 +840,11 @@ func (c *Config) ValidateForServe() error {
 		}
 		allAppsHaveSandboxKey := len(c.Apps) > 0
 		for _, app := range c.Apps {
+			if !ValidShellBerthAppID(app.EffectiveSandboxAppID()) {
+				return fmt.Errorf("config: apps.%s effective sandboxAppId must match ^[a-z][a-z0-9_-]{0,30}$ when sandbox.provider is %q", app.AppID, SandboxProviderShellBerth)
+			}
 			if strings.TrimSpace(app.SandboxAppKey) == "" {
 				allAppsHaveSandboxKey = false
-				break
 			}
 		}
 		if strings.TrimSpace(c.Sandbox.ShellBerth.AdminKey) == "" && !allAppsHaveSandboxKey {

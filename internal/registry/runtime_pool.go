@@ -409,9 +409,6 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 	})
 	if err != nil {
 		slot.setSyncError(kind, err.Error())
-		if errors.Is(err, errSandboxSkillSync) && kind != watchKindSkill {
-			slot.setSyncError(watchKindSkill, err.Error())
-		}
 		return
 	}
 

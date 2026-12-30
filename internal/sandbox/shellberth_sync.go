@@ -3,17 +3,21 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 // SyncAppSkills 将业务线的公共与私有 Skill 目录覆盖同步至 ShellBerth 应用 S3 桶的 <sandbox_app_id>/official/ 前缀。
-// 同步顺序：先上传全部目标文件，确认无误后再删除过期对象，并始终保留根目录标记防止空目录被删空。
+// 同步顺序：先计算本地集合内容指纹，与上次成功同步一致时直接跳过 S3 读写；
+// 否则先上传全部目标文件，确认无误后再删除过期对象，并始终保留根目录标记防止空目录被删空。
 func (p *ShellBerthProvider) SyncAppSkills(ctx context.Context, appID string, sourceDirs []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -34,6 +38,37 @@ func (p *ShellBerthProvider) SyncAppSkills(ctx context.Context, appID string, so
 		return errors.New("sandbox: sandbox.shellBerth.appsS3 must be configured to sync skills to /official")
 	}
 
+	sortedRel := make([]string, 0, len(desired))
+	for rel := range desired {
+		sortedRel = append(sortedRel, rel)
+	}
+	slices.Sort(sortedRel)
+
+	// 读取本地文件并计算确定性内容指纹，非 Skill 变更（如定时模型同步、改 Prompt）命中指纹后跳过无意义 S3 重传。
+	contents := make(map[string][]byte, len(sortedRel))
+	hasher := sha256.New()
+	for _, rel := range sortedRel {
+		raw, err := os.ReadFile(desired[rel])
+		if err != nil {
+			return fmt.Errorf("sandbox: read local skill file %q: %w", rel, err)
+		}
+		contents[rel] = raw
+		_, _ = hasher.Write([]byte(rel))
+		_, _ = hasher.Write([]byte{0})
+		_, _ = hasher.Write([]byte(strconv.Itoa(len(raw))))
+		_, _ = hasher.Write([]byte{0})
+		_, _ = hasher.Write(raw)
+		_, _ = hasher.Write([]byte{0})
+	}
+	digest := hex.EncodeToString(hasher.Sum(nil))
+
+	p.syncMu.Lock()
+	unchanged := p.lastSyncDigest != nil && p.lastSyncDigest[sbApp.SandboxAppID] == digest
+	p.syncMu.Unlock()
+	if unchanged {
+		return nil
+	}
+
 	prefix := p.officialS3Prefix(sbApp.SandboxAppID)
 	existing, err := p.listAllS3Keys(ctx, prefix)
 	if err != nil {
@@ -43,19 +78,11 @@ func (p *ShellBerthProvider) SyncAppSkills(ctx context.Context, appID string, so
 	// 先上传全部期望文件，确保任一上传失败时不会提前删掉在线可用旧文件。
 	desiredKeys := make(map[string]struct{}, len(desired)+1)
 	desiredKeys[prefix] = struct{}{}
-	sortedRel := make([]string, 0, len(desired))
-	for rel := range desired {
-		sortedRel = append(sortedRel, rel)
-	}
-	slices.Sort(sortedRel)
 
 	for _, rel := range sortedRel {
 		fullKey := prefix + rel
 		desiredKeys[fullKey] = struct{}{}
-		raw, err := os.ReadFile(desired[rel])
-		if err != nil {
-			return fmt.Errorf("sandbox: read local skill file %q: %w", rel, err)
-		}
+		raw := contents[rel]
 		if err := p.s3Client.PutObject(ctx, fullKey, bytes.NewReader(raw), int64(len(raw))); err != nil {
 			return fmt.Errorf("sandbox: upload official skill %q: %w", fullKey, err)
 		}
@@ -77,6 +104,13 @@ func (p *ShellBerthProvider) SyncAppSkills(ctx context.Context, appID string, so
 			return fmt.Errorf("sandbox: delete stale official skills for %q: %w", appID, err)
 		}
 	}
+
+	p.syncMu.Lock()
+	if p.lastSyncDigest == nil {
+		p.lastSyncDigest = make(map[string]string)
+	}
+	p.lastSyncDigest[sbApp.SandboxAppID] = digest
+	p.syncMu.Unlock()
 	return nil
 }
 

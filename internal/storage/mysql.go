@@ -34,7 +34,41 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 			}
 		}
 	}
+	if err := dropLegacySandboxAccountAPIKeyColumn(ctx, db); err != nil {
+		return err
+	}
 	return checkTenantCollations(ctx, db)
+}
+
+// dropLegacySandboxAccountAPIKeyColumn 幂等清理旧版 platform_sandbox_accounts 残留的 api_key_enc 列，
+// 防止老库升级后因 NOT NULL 无默认值触发 MySQL 1364。
+func dropLegacySandboxAccountAPIKeyColumn(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME
+		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+		AND (TABLE_NAME, COLUMN_NAME) IN ((?, ?))`, "platform_sandbox_accounts", "api_key_enc")
+	if err != nil {
+		return fmt.Errorf("storage: check legacy platform_sandbox_accounts.api_key_enc: %w", err)
+	}
+	hasLegacy := rows.Next()
+	closeErr := rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("storage: check legacy platform_sandbox_accounts.api_key_enc: %w", err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("storage: check legacy platform_sandbox_accounts.api_key_enc: %w", closeErr)
+	}
+	if !hasLegacy {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE platform_sandbox_accounts DROP COLUMN api_key_enc"); err != nil {
+		var me *mysqldriver.MySQLError
+		// 1091 表示并发启动的另一实例已先删掉该列，按幂等成功处理。
+		if errors.As(err, &me) && me.Number == 1091 {
+			return nil
+		}
+		return fmt.Errorf("storage: drop legacy platform_sandbox_accounts.api_key_enc: %w", err)
+	}
+	return nil
 }
 
 // IF NOT EXISTS 不会修正旧表。只检查参与租户隔离和凭据查找的列，不能用表默认值代替。

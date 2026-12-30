@@ -118,6 +118,9 @@ type ShellBerthProvider struct {
 	logger      *slog.Logger
 	nowFn       func() time.Time
 
+	syncMu         sync.Mutex
+	lastSyncDigest map[string]string // sandbox_app_id -> 最近一次成功同步至 S3 /official 的内容指纹
+
 	staleWarnOnce sync.Once
 }
 
@@ -261,6 +264,10 @@ func (p *ShellBerthProvider) Open(ctx context.Context, req runtime.WorkspaceOpen
 			return nil, err
 		}
 		accountID = acct.AccountID
+		expectedAccountID := sbApp.SandboxAppID + ":" + sbUserID
+		if accountID != expectedAccountID {
+			return nil, fmt.Errorf("sandbox: persisted sandbox account %q for app %q does not match configured sandbox_app_id %q", accountID, appID, sbApp.SandboxAppID)
+		}
 		if touchErr := p.accounts.TouchSandboxAccount(ctx, accountID, p.nowFn().UTC()); touchErr != nil && !errors.Is(touchErr, storage.ErrNotFound) {
 			p.logger.Warn("touch sandbox account failed", "app_id", appID, "account_id", accountID, "error", touchErr)
 		}
@@ -270,19 +277,17 @@ func (p *ShellBerthProvider) Open(ctx context.Context, req runtime.WorkspaceOpen
 		}
 	}
 
-	tok, expiresAt, err := p.issueToken(ctx, sbApp.AppKey, sbUserID)
+	tok, refreshAt, err := p.issueToken(ctx, sbApp.AppKey, sbUserID)
 	if err != nil {
 		return nil, err
 	}
 
 	ws := &shellBerthWorkspace{
 		provider:  p,
-		appID:     appID,
-		sbAppID:   sbApp.SandboxAppID,
 		appKey:    sbApp.AppKey,
 		sbUserID:  sbUserID,
 		token:     tok,
-		expiresAt: expiresAt,
+		refreshAt: refreshAt,
 	}
 
 	// 首次打开前必须全量清空 /workspace，防止跨会话残留脏文件；失败直接撤销令牌并阻断运行。
@@ -377,7 +382,9 @@ func (p *ShellBerthProvider) issueToken(ctx context.Context, appKey, sbUserID st
 	if resp.ExpiresIn > 0 {
 		ttl = time.Duration(resp.ExpiresIn) * time.Second
 	}
-	return resp.AccessToken, p.nowFn().Add(ttl), nil
+	// 短 TTL 环境下将续签提前量收敛至 ttl/2，避免每次工具调用都触发重复签发。
+	refreshMargin := min(shellBerthRefreshMargin, ttl/2)
+	return resp.AccessToken, p.nowFn().Add(ttl - refreshMargin), nil
 }
 
 func (p *ShellBerthProvider) revokeToken(ctx context.Context, token string) error {
@@ -457,8 +464,6 @@ func formatShellBerthHTTPError(action string, status int, apiErr shellBerthError
 
 type shellBerthWorkspace struct {
 	provider *ShellBerthProvider
-	appID    string
-	sbAppID  string
 	appKey   string
 	sbUserID string
 
@@ -467,7 +472,7 @@ type shellBerthWorkspace struct {
 
 	tokenMu       sync.Mutex
 	token         string
-	expiresAt     time.Time
+	refreshAt     time.Time
 	retiredTokens []string // 轮换出的旧令牌延迟到 Close() 统一吊销，避免并发在途工具调用收到 401
 }
 
@@ -476,11 +481,11 @@ func (w *shellBerthWorkspace) activeToken(ctx context.Context) (string, error) {
 	defer w.tokenMu.Unlock()
 
 	now := w.provider.nowFn()
-	if w.token != "" && now.Before(w.expiresAt.Add(-shellBerthRefreshMargin)) {
+	if w.token != "" && now.Before(w.refreshAt) {
 		return w.token, nil
 	}
 	oldToken := w.token
-	tok, exp, err := w.provider.issueToken(ctx, w.appKey, w.sbUserID)
+	tok, refreshAt, err := w.provider.issueToken(ctx, w.appKey, w.sbUserID)
 	if err != nil {
 		return "", err
 	}
@@ -488,7 +493,7 @@ func (w *shellBerthWorkspace) activeToken(ctx context.Context) (string, error) {
 		w.retiredTokens = append(w.retiredTokens, oldToken)
 	}
 	w.token = tok
-	w.expiresAt = exp
+	w.refreshAt = refreshAt
 	return tok, nil
 }
 

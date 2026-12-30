@@ -631,6 +631,17 @@ func TestValidateForServeAndThinkingLevelMap(t *testing.T) {
 	if err := badAlias.Validate(); err == nil {
 		t.Fatal("invalid sandboxAppId should fail Validate")
 	}
+	// 使用 adminKey 自动建应用时，未设 sandboxAppId/sandboxAppKey 的非法 appId 必须在 ValidateForServe 拦截。
+	badImplicitSBID := fullSB
+	badImplicitSBID.Apps = []DeclaredAppConfig{{
+		AppID:  "Mall_QA",
+		Name:   "Mall QA",
+		Token:  "tok-mall-qa",
+		Config: DeclaredAppSourceConfig{Mode: "file", File: "mall.yaml"},
+	}}
+	if err := badImplicitSBID.ValidateForServe(); err == nil {
+		t.Fatal("invalid implicit effective sandboxAppId should fail ValidateForServe when sandbox.provider is shellberth")
+	}
 	// 空白/控制字符 sandboxAppKey 必须被拒绝；重复 EffectiveSandboxAppID 必须被拦截防止跨业务串权。
 	wsKey := fullSB
 	wsKey.Apps = []DeclaredAppConfig{{

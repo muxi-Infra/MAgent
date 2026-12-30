@@ -250,6 +250,17 @@ func (c *testConn) ExecContext(ctx context.Context, q string, args []driver.Name
 	if strings.HasPrefix(q, "CREATE TABLE IF NOT EXISTS ") {
 		return testResult{}, c.db.create(q)
 	}
+	if strings.HasPrefix(q, "ALTER TABLE ") {
+		fields := strings.Fields(q)
+		if len(fields) == 6 && strings.EqualFold(fields[3], "DROP") && strings.EqualFold(fields[4], "COLUMN") {
+			if t := c.db.tables[fields[2]]; t != nil {
+				delete(t.columns, fields[5])
+				delete(t.collations, fields[5])
+				return testResult{affected: 1}, nil
+			}
+		}
+		return nil, fmt.Errorf("unsupported alter: %s", q)
+	}
 	q = sqlText(q)
 	if strings.Count(q, "?") != len(args) {
 		return nil, fmt.Errorf("wrong placeholder count: %s", q)

@@ -693,6 +693,18 @@ func validSandboxReadOnlyDir(raw string) bool {
 	return cleaned != "/" && cleaned != "/workspace" && !strings.HasPrefix(cleaned, "/workspace/")
 }
 
+var bracedEnvPattern = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// expandBracedEnv 仅展开显式 ${VAR} 环境变量占位符，保留密码与 DSN 中裸露的 $xxx 字面量。
+func expandBracedEnv(s string) string {
+	if !strings.Contains(s, "${") {
+		return s
+	}
+	return bracedEnvPattern.ReplaceAllStringFunc(s, func(match string) string {
+		return os.Getenv(match[2 : len(match)-1])
+	})
+}
+
 // expandStringFields 在 YAML 解析之后再展开环境变量，防止值内的 YAML 特殊字符破坏语法。
 func (c *Config) expandStringFields() {
 	fields := []*string{
@@ -736,35 +748,35 @@ func (c *Config) expandStringFields() {
 		&c.DefaultModel,
 	}
 	for version, key := range c.Server.MasterKeys {
-		c.Server.MasterKeys[version] = os.ExpandEnv(key)
+		c.Server.MasterKeys[version] = expandBracedEnv(key)
 	}
 	for k, v := range c.Telemetry.OTLPHeaders {
-		c.Telemetry.OTLPHeaders[k] = os.ExpandEnv(v)
+		c.Telemetry.OTLPHeaders[k] = expandBracedEnv(v)
 	}
 	for name, p := range c.Providers {
-		p.API = os.ExpandEnv(p.API)
-		p.BaseURL = os.ExpandEnv(p.BaseURL)
-		p.APIKey = os.ExpandEnv(p.APIKey)
+		p.API = expandBracedEnv(p.API)
+		p.BaseURL = expandBracedEnv(p.BaseURL)
+		p.APIKey = expandBracedEnv(p.APIKey)
 		c.Providers[name] = p
 	}
 	for i := range c.Apps {
-		c.Apps[i].Token = os.ExpandEnv(c.Apps[i].Token)
-		c.Apps[i].SandboxAppID = os.ExpandEnv(c.Apps[i].SandboxAppID)
-		c.Apps[i].SandboxAppKey = os.ExpandEnv(c.Apps[i].SandboxAppKey)
-		c.Apps[i].Config.File = os.ExpandEnv(c.Apps[i].Config.File)
-		c.Apps[i].Config.Group = os.ExpandEnv(c.Apps[i].Config.Group)
-		c.Apps[i].Config.DataID = os.ExpandEnv(c.Apps[i].Config.DataID)
+		c.Apps[i].Token = expandBracedEnv(c.Apps[i].Token)
+		c.Apps[i].SandboxAppID = expandBracedEnv(c.Apps[i].SandboxAppID)
+		c.Apps[i].SandboxAppKey = expandBracedEnv(c.Apps[i].SandboxAppKey)
+		c.Apps[i].Config.File = expandBracedEnv(c.Apps[i].Config.File)
+		c.Apps[i].Config.Group = expandBracedEnv(c.Apps[i].Config.Group)
+		c.Apps[i].Config.DataID = expandBracedEnv(c.Apps[i].Config.DataID)
 		for alias, mcp := range c.Apps[i].MCPConfigs {
-			mcp.BearerToken = os.ExpandEnv(mcp.BearerToken)
+			mcp.BearerToken = expandBracedEnv(mcp.BearerToken)
 			for k, v := range mcp.Headers {
-				mcp.Headers[k] = os.ExpandEnv(v)
+				mcp.Headers[k] = expandBracedEnv(v)
 			}
 			c.Apps[i].MCPConfigs[alias] = mcp
 		}
 	}
 	for _, f := range fields {
 		if *f != "" {
-			*f = os.ExpandEnv(*f)
+			*f = expandBracedEnv(*f)
 		}
 	}
 }

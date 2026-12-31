@@ -84,6 +84,31 @@ func TestLoadExpandsEnvAfterYAMLParseAndValidates(t *testing.T) {
 	}
 }
 
+func TestParsePreservesBareDollarInSecrets(t *testing.T) {
+	t.Setenv("TEST_EXPAND_HOST", "db.internal:3306")
+	t.Setenv("zL8", "SHOULD_NOT_EXPAND")
+	raw := []byte(`
+mysql:
+  dsn: "user:aB1!cD#2@eF$zL8@tcp(${TEST_EXPAND_HOST})/app?parseTime=true"
+nacos:
+  username: "nacos"
+  password: "pw$100$${notvar}"
+`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse 失败: %v", err)
+	}
+	wantDSN := "user:aB1!cD#2@eF$zL8@tcp(db.internal:3306)/app?parseTime=true"
+	if cfg.MySQL.DSN != wantDSN {
+		t.Fatalf("MySQL.DSN 被误展开: got %q, want %q", cfg.MySQL.DSN, wantDSN)
+	}
+	wantPass := "pw$100$"
+	// ${notvar} 是显式占位符（未设置时展开为空），裸 $100 与前置 $ 均须保留。
+	if cfg.Nacos.Password != wantPass {
+		t.Fatalf("Nacos.Password 展开异常: got %q, want %q", cfg.Nacos.Password, wantPass)
+	}
+}
+
 func configFile(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")

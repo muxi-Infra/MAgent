@@ -1,0 +1,126 @@
+# 业务线 Agent 运行配置模板（runtime.yaml）。
+#
+# 使用方式：
+#   - 生产环境：将本文件发布到 Nacos 授权 Group（如 mall-group / mall-agent.yaml），
+#     在平台 server.yaml 的 apps[] 中配置 config.mode: nacos 引用。
+#   - 本地联调：可直接复制本文件并修改，在 server.yaml 的 apps[] 中配置 config.mode: file 引用。
+#
+# 职责边界：
+#   - 业务凭据（MCP bearerToken / 静态 headers）、模型白名单（allowedModels）、
+#     Nacos Group 白名单（allowedNacosGroups）与限流配额由平台侧 server.yaml 维护。
+#   - 本文件保持纯声明式且启用严格字段校验（KnownFields），请勿添加未定义字段。
+#   - 详细接入步骤与约束见 docs/business-onboarding.md。
+
+# 可选：声明本业务使用的私有 Skill 来源（目前仅支持 Nacos 3.2+ AI Skill Registry）。
+skillSources:
+  - from: nacos
+    # namespace: ""        # 可选：缺省复用平台 server.yaml 的 nacos.namespace
+    group: mall-group      # 必填：须在平台 allowedNacosGroups 白名单内
+    skills:                # 可选：显式预加载的 Skill 名称（Profile 引用的 Skill 也会自动拉取）
+      - order-sop
+
+# 可选：声明本业务引用的 MCP 服务（端点、协议与工具 Schema 统一托管于 Nacos 3.2+「MCP 管理」）。
+# key 为业务侧别名（alias，不可包含 "__"），最终暴露给模型的工具名为 "<alias>__<tool>"（总长 <= 64）。
+mcpServers:
+  order_api:
+    mcpName: mall-order-mcp  # 必填：Nacos「AI 注册中心 → MCP 管理」中的服务名（受 allowedMcpServers 约束）
+    # namespace: ""          # 可选：缺省复用平台 nacos.namespace
+    # version: "1.0.0"       # 可选：缺省拉取最新已发布版本
+    optional: false          # 可选：默认 false；必填 MCP 不可用会阻断启动/热切或令依赖 Profile 返回 503
+    connectTimeout: 5s       # 可选：默认 15s
+    toolTimeout: 15s         # 可选：默认复用平台 limits.mcpToolTimeout（30s），硬上限 60s
+    # 可选：透传给下游 MCP 的业务上下文头，仅允许 X-User-Id 与 X-Trace-Id。
+    forwardHeaders:
+      - "X-User-Id"
+      - "X-Trace-Id"
+    # 可选：节点级熔断策略（仅统计传输层故障与 5xx，业务 4xx 不触发熔断）。
+    circuitBreaker:
+      disabled: false        # 可选：设为 true 关闭熔断
+      failureThreshold: 5    # 可选：连续失败阈值（默认 5）
+      cooldown: 30s          # 可选：熔断冷却恢复窗口（默认 30s）
+    # 可选：断线或 optional 服务启动失败后的退避重连策略。
+    # reconnect:
+    #   disabled: false      # 默认 false
+    #   initialDelay: 1s     # 默认 1s
+    #   maxDelay: 30s        # 默认 30s
+    #   maxRetries: 0        # 默认 0（不限次数）
+
+# 必填：至少定义一个 Agent Profile。key 即接口调用时传入的 agent_id。
+profiles:
+  # 示例 1：最小轻量问答助手（不启用沙箱、不挂 MCP/Skill、内联提示词）。
+  helper:
+    description: "轻量快速对话助手（免审批、适合纯问答与冒烟验证）"
+    provider: mu-xi          # 可选：缺省回退平台 defaultProvider；须为平台托管 provider
+    model: glm-5.3-flash     # 可选：缺省回退平台 defaultModel；<provider>/<model> 须在 allowedModels 内
+    sandbox: false
+    systemPrompt: "你是一个简洁高效的中文助理，直接准确地回答用户问题。"
+
+  # 示例 2：完整生产配置（集成 Skill、MCP 工具、沙箱、人工审批流与 Nacos 托管提示词）。
+  after-sales:
+    description: "电商售后订单查询与退款助手（含 Skill、MCP、沙箱与人工审批流）"
+    provider: mu-xi
+    model: glm-5.3-flash
+
+    # 模型推理与采样参数（全部可选，留空沿用模型默认规格）。
+    thinkingLevel: low       # 可选：off | minimal | low | medium | high | xhigh | max
+    temperature: 0.3         # 可选：采样温度
+    maxTokens: 4096          # 可选：单次回复最大输出 token
+    # cacheRetention: short  # 可选：none | short | long（提示词缓存保留策略）
+    # samplingParams:        # 可选：透传给模型的额外采样参数（JSON 兼容键值）
+    #   top_p: 0.9
+
+    # 运行护栏（全部可选，maxTurns / maxToolCalls 不能超过平台 limits 硬上限）。
+    maxTurns: 16             # 可选：单次 Run 最大轮次
+    maxToolCalls: 24         # 可选：单次 Run 最大工具调用总次数
+    # maxRepeatedToolCalls: 3 # 可选：连续重复相同工具调用熔断阈值（禁止设为 1；<=0 表示不限制）
+    toolTimeout: 15s         # 可选：单次工具调用超时（默认 60s）
+    # toolExecution: parallel # 可选：parallel（默认，批内并发）| sequential（串行）
+
+    # 会话沙箱开关（true 时自动注入 bash / read_file / write_file，配 OSS 时追加 stage_offload）。
+    sandbox: true
+
+    # 暴露给本 Profile 的工具白名单：
+    #   - MCP 工具须写完整 "<alias>__<tool>"，也支持 "<alias>__*" 通配或 ["*"] 全量暴露
+    #   - 平台内置元工具（load_skill / read_offload / grep_offload）与沙箱工具自动按需注入，无需手写
+    tools:
+      - order_api__get_order
+      - order_api__refund_order
+
+    # 绑定给本 Profile 的 Skill 名称列表（须可由 skillSources 或公共 Skill 目录解析）。
+    skills:
+      - order-sop
+
+    # 工具调用审批策略（可选；未配置时工具默认直接执行；配置后 default 留空按 fail-closed 的 ask 处理）。
+    # rules 支持精确工具名或 "<alias>__*" 前缀通配；动作取值：allow | ask | deny。
+    approval:
+      default: allow
+      rules:
+        order_api__get_order: allow
+        load_skill: allow
+        read_file: allow
+        read_offload: allow
+        grep_offload: allow
+        stage_offload: allow
+        order_api__refund_order: ask
+        bash: ask
+        write_file: ask
+
+    # 可选：长会话自动摘要压缩策略。
+    # compaction:
+    #   disabled: false            # 默认 false
+    #   reserveTokens: 16384       # 默认 16384（为回复与压缩预留的窗口）
+    #   keepRecentTokens: 20000    # 默认 20000（压缩后保留的最近对话预算）
+    #   customInstructions: ""     # 可选：附加给摘要模型的自定义指令
+
+    # 可选：传输层与单次 Run 重试策略。
+    # retry:
+    #   maxTransportRetries: 2     # 默认 2；设为 0 关闭传输重试
+    #   maxRunRetries: 1           # 默认 1；设为 0 关闭 Run 级重试
+
+    # 系统提示词：systemPrompt（内联）与 systemPromptSource（Nacos 指针）二选一，禁止同时填写。
+    # 生产环境推荐使用 systemPromptSource 独立维护 Markdown，支持热更新免重启生效。
+    systemPromptSource:
+      from: nacos
+      # namespace: ""        # 可选：缺省复用平台 nacos.namespace
+      group: mall-group      # 必填：须在平台 allowedNacosGroups 白名单内
+      dataId: after-sales-prompt.md

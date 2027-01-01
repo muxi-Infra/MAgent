@@ -443,3 +443,406 @@ profiles:
 		t.Fatalf("failed runtime build must not invoke SyncAppSkills, calls before=%d after=%d", beforeBadCalls, syncWS.calls)
 	}
 }
+
+func writeLocalSkillFixture(t *testing.T, rootDir, relDir, skillName, mdBody string, extraFiles map[string]string) string {
+	t.Helper()
+	skillDir := filepath.Join(rootDir, relDir, skillName)
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir local skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(mdBody), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	for rel, content := range extraFiles {
+		dst := filepath.Join(skillDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatalf("mkdir extra: %v", err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+			t.Fatalf("write extra %s: %v", rel, err)
+		}
+	}
+	return skillDir
+}
+
+func TestLocalSkillSourceLoadMixSandboxAndValidation(t *testing.T) {
+	ctx := context.Background()
+	localRoot := t.TempDir()
+	skillDir := writeLocalSkillFixture(
+		t,
+		localRoot,
+		"test-app",
+		"local-ops",
+		"---\nname: local-ops\ndescription: 本地运维技能\n---\n执行 scripts/run.py 完成排查\n",
+		map[string]string{"scripts/run.py": "print('local-ok')\n"},
+	)
+	srcMD := filepath.Join(skillDir, "SKILL.md")
+	srcInfoBefore, err := os.Stat(srcMD)
+	if err != nil {
+		t.Fatalf("stat src SKILL.md: %v", err)
+	}
+
+	// 1. 纯 from: local + SkillClient == nil + 沙箱 SyncAppSkills 同步附属脚本
+	appFile := writeDeclaredAppFile(t, `skillSources:
+  - from: local
+    dir: test-app
+    skills: ["local-ops"]
+profiles:
+  helper:
+    provider: deepseek
+    model: deepseek-chat
+    sandbox: true
+    skills: ["local-ops"]
+`)
+	syncWS := &fakeSyncingWorkspaceProvider{officialDir: "/official"}
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.SkillClient = nil
+		d.WorkspaceProvider = syncWS
+		d.Config.Skills.LocalRootDir = localRoot
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:         "local-app",
+			Name:          "Local App",
+			Token:         "tok-local",
+			AllowedModels: []string{"deepseek/deepseek-chat"},
+			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
+		}}
+	})
+	if err := rig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start with local skill failed: %v", err)
+	}
+
+	skills, err := rig.reg.ListSkills(ctx, "local-app")
+	if err != nil || len(skills) != 1 || skills[0].Name != "local-ops" {
+		t.Fatalf("unexpected ListSkills: %+v err=%v", skills, err)
+	}
+	if skills[0].Source != skillSourceLocal {
+		t.Fatalf("expected local skill source %q, got %q", skillSourceLocal, skills[0].Source)
+	}
+	localRT, releaseLocalRT, err := rig.reg.AcquireRuntime("local-app")
+	if err != nil {
+		t.Fatalf("AcquireRuntime local-app: %v", err)
+	}
+	loadedSkill, err := localRT.Skill(ctx, "local-ops")
+	releaseLocalRT()
+	if err != nil || !strings.Contains(loadedSkill.Content, "scripts/run.py") {
+		t.Fatalf("expected load_skill content with scripts/run.py, got %+v err=%v", loadedSkill, err)
+	}
+	if syncWS.calls != 1 || len(syncWS.lastDirs) != 1 {
+		t.Fatalf("expected SyncAppSkills called once with 1 sourceDir, got calls=%d dirs=%v", syncWS.calls, syncWS.lastDirs)
+	}
+	syncedScript, err := os.ReadFile(filepath.Join(syncWS.lastDirs[0], "local-ops", "scripts", "run.py"))
+	if err != nil || string(syncedScript) != "print('local-ok')\n" {
+		t.Fatalf("expected synced script content, got %q err=%v", string(syncedScript), err)
+	}
+
+	// 关闭 Registry 触发 viewDir 清理后，源目录文件与权限必须完好无损
+	rig.reg.CloseAll(ctx)
+	srcInfoAfter, err := os.Stat(srcMD)
+	if err != nil {
+		t.Fatalf("source SKILL.md should survive registry close: %v", err)
+	}
+	if srcInfoAfter.Mode().Perm() != srcInfoBefore.Mode().Perm() {
+		t.Fatalf("source SKILL.md perm mutated: before=%o after=%o", srcInfoBefore.Mode().Perm(), srcInfoAfter.Mode().Perm())
+	}
+
+	// 2. from: local 与 from: nacos 叠加混用（无重名合并生效）
+	mixFile := writeDeclaredAppFile(t, `skillSources:
+  - from: local
+    dir: test-app
+  - from: nacos
+    namespace: prod
+    group: team-a
+profiles:
+  helper:
+    provider: deepseek
+    model: deepseek-chat
+    skills: ["local-ops", "remote-sop"]
+`)
+	mixRig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.Skills.LocalRootDir = localRoot
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:              "mix-app",
+			Name:               "Mix App",
+			Token:              "tok-mix",
+			AllowedModels:      []string{"deepseek/deepseek-chat"},
+			AllowedNacosGroups: []string{"team-a"},
+			Config:             config.DeclaredAppSourceConfig{Mode: "file", File: mixFile},
+		}}
+	})
+	mixRig.skClient.Put("prod", "team-a", "remote-sop", "v1", map[string]string{
+		"SKILL.md": "---\nname: remote-sop\ndescription: 远端 SOP\n---\nremote body\n",
+	})
+	if err := mixRig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start with mixed local+nacos skills failed: %v", err)
+	}
+	mixSkills, err := mixRig.reg.ListSkills(ctx, "mix-app")
+	if err != nil || len(mixSkills) != 2 {
+		t.Fatalf("expected 2 merged skills, got %+v err=%v", mixSkills, err)
+	}
+	gotSources := map[string]string{}
+	for _, s := range mixSkills {
+		gotSources[s.Name] = s.Source
+	}
+	if gotSources["local-ops"] != skillSourceLocal || gotSources["remote-sop"] != skillSourceNacos {
+		t.Fatalf("unexpected mixed skill sources: %+v", gotSources)
+	}
+
+	// 3. 校验拦截：未配置 localRootDir、字段互斥、跨源重名（local+nacos / local+public）
+	badCases := []struct {
+		name         string
+		localRootDir string
+		publicSkills runtime.SkillRegistry
+		nacosSame    bool
+		yamlBody     string
+	}{
+		{
+			name:         "missing localRootDir",
+			localRootDir: "",
+			yamlBody: `skillSources:
+  - from: local
+    dir: test-app
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [local-ops]}`,
+		},
+		{
+			name:         "local with group rejected",
+			localRootDir: localRoot,
+			yamlBody: `skillSources:
+  - from: local
+    dir: test-app
+    group: team-a
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [local-ops]}`,
+		},
+		{
+			name:         "nacos with dir rejected",
+			localRootDir: localRoot,
+			yamlBody: `skillSources:
+  - from: nacos
+    group: team-a
+    dir: test-app
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [remote-sop]}`,
+		},
+		{
+			name:         "duplicate across local and nacos",
+			localRootDir: localRoot,
+			nacosSame:    true,
+			yamlBody: `skillSources:
+  - from: local
+    dir: test-app
+  - from: nacos
+    namespace: prod
+    group: team-a
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [local-ops]}`,
+		},
+		{
+			name:         "duplicate across local and public skill",
+			localRootDir: localRoot,
+			publicSkills: runtime.NewMemorySkillRegistry(runtime.Skill{
+				SkillMeta: runtime.SkillMeta{Name: "local-ops", Description: "public"},
+				Content:   "pub",
+			}),
+			yamlBody: `skillSources:
+  - from: local
+    dir: test-app
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [local-ops]}`,
+		},
+	}
+
+	// 多源并存时本地源若为符号链接或缺少 SKILL.md，必须立即 fail-fast，不得静默回退到 Nacos 同名技能。
+	corruptLocalRoot := t.TempDir()
+	outsideSkill := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(corruptLocalRoot, "app-bad", "no-md-skill"), 0o755); err != nil {
+		t.Fatalf("mkdir no-md-skill: %v", err)
+	}
+	if err := os.Symlink(outsideSkill, filepath.Join(corruptLocalRoot, "app-bad", "link-skill")); err != nil {
+		t.Fatalf("symlink link-skill: %v", err)
+	}
+	badCases = append(badCases,
+		struct {
+			name         string
+			localRootDir string
+			publicSkills runtime.SkillRegistry
+			nacosSame    bool
+			yamlBody     string
+		}{
+			name:         "multi-source local symlink must fail-fast instead of falling back to nacos",
+			localRootDir: corruptLocalRoot,
+			nacosSame:    true,
+			yamlBody: `skillSources:
+  - from: local
+    dir: app-bad
+  - from: nacos
+    namespace: prod
+    group: team-a
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [link-skill]}`,
+		},
+		struct {
+			name         string
+			localRootDir string
+			publicSkills runtime.SkillRegistry
+			nacosSame    bool
+			yamlBody     string
+		}{
+			name:         "multi-source local missing SKILL.md must fail-fast instead of falling back to nacos",
+			localRootDir: corruptLocalRoot,
+			nacosSame:    true,
+			yamlBody: `skillSources:
+  - from: local
+    dir: app-bad
+  - from: nacos
+    namespace: prod
+    group: team-a
+profiles:
+  helper: {provider: deepseek, model: deepseek-chat, skills: [no-md-skill]}`,
+		},
+	)
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := writeDeclaredAppFile(t, tc.yamlBody)
+			r := newTestRig(t, func(d *RegistryDependencies) {
+				d.Config.Skills.LocalRootDir = tc.localRootDir
+				d.PublicSkills = tc.publicSkills
+				d.Config.Apps = []config.DeclaredAppConfig{{
+					AppID:              "bad-app",
+					Name:               "Bad App",
+					Token:              "tok-bad",
+					AllowedModels:      []string{"deepseek/deepseek-chat"},
+					AllowedNacosGroups: []string{"team-a"},
+					Config:             config.DeclaredAppSourceConfig{Mode: "file", File: f},
+				}}
+			})
+			if tc.nacosSame {
+				for _, name := range []string{"local-ops", "link-skill", "no-md-skill"} {
+					r.skClient.Put("prod", "team-a", name, "v1", map[string]string{
+						"SKILL.md": "---\nname: " + name + "\ndescription: dup\n---\nbody\n",
+					})
+				}
+			}
+			err := r.reg.Start(ctx)
+			if err == nil || !errors.Is(err, ErrConfigValidation) {
+				t.Fatalf("expected ErrConfigValidation for %s, got: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestLocalSkillTTLRefreshManualReloadAndFaultIsolation(t *testing.T) {
+	ctx := context.Background()
+	localRoot := t.TempDir()
+	skillDir := writeLocalSkillFixture(
+		t,
+		localRoot,
+		"test-app",
+		"local-ops",
+		"---\nname: local-ops\ndescription: v1\n---\nbody v1\n",
+		map[string]string{"scripts/run.py": "print('v1')\n"},
+	)
+
+	appFile := writeDeclaredAppFile(t, `skillSources:
+  - from: local
+    dir: test-app
+profiles:
+  helper:
+    provider: deepseek
+    model: deepseek-chat
+    sandbox: true
+    skills: ["local-ops"]
+`)
+	syncWS := &fakeSyncingWorkspaceProvider{officialDir: "/official"}
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.SkillClient = nil
+		d.WorkspaceProvider = syncWS
+		d.Config.Skills.LocalRootDir = localRoot
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:         "local-ttl-app",
+			Name:          "Local TTL App",
+			Token:         "tok-local-ttl",
+			AllowedModels: []string{"deepseek/deepseek-chat"},
+			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: appFile},
+		}}
+	})
+	if err := rig.reg.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if syncWS.calls != 1 {
+		t.Fatalf("expected initial SyncAppSkills call=1, got %d", syncWS.calls)
+	}
+
+	// 1. 内容未变更时 TTL 到期巡检不触发重建或重复同步
+	rig.now = rig.now.Add(10 * time.Minute)
+	rig.reg.maybeTriggerSkillTTL("local-ttl-app")
+	rig.reg.bgWG.Wait()
+	if syncWS.calls != 1 {
+		t.Fatalf("unchanged local skill must not trigger rebuild/sync, calls=%d", syncWS.calls)
+	}
+
+	// 2. 修改 SKILL.md 与附属脚本后，TTL 到期自动重建 Runtime 并同步新内容至沙箱
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: local-ops\ndescription: v2\n---\nbody v2\n"), 0o644); err != nil {
+		t.Fatalf("update SKILL.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "scripts", "run.py"), []byte("print('v2')\n"), 0o644); err != nil {
+		t.Fatalf("update script: %v", err)
+	}
+	rig.now = rig.now.Add(10 * time.Minute)
+	rig.reg.maybeTriggerSkillTTL("local-ttl-app")
+	rig.reg.bgWG.Wait()
+
+	if syncWS.calls != 2 {
+		t.Fatalf("expected SyncAppSkills call=2 after TTL refresh, got %d", syncWS.calls)
+	}
+	skillsV2, err := rig.reg.ListSkills(ctx, "local-ttl-app")
+	if err != nil || len(skillsV2) != 1 || skillsV2[0].Description != "v2" {
+		t.Fatalf("expected description v2 after TTL refresh, got %+v err=%v", skillsV2, err)
+	}
+	syncedV2, err := os.ReadFile(filepath.Join(syncWS.lastDirs[0], "local-ops", "scripts", "run.py"))
+	if err != nil || string(syncedV2) != "print('v2')\n" {
+		t.Fatalf("expected synced script v2, got %q err=%v", string(syncedV2), err)
+	}
+
+	// 3. 写入非法 frontmatter 后 TTL 触发重载失败：保留旧 Runtime 并在 SkillSyncError 暴露错误
+	rtV2, releaseV2, err := rig.reg.AcquireRuntime("local-ttl-app")
+	if err != nil {
+		t.Fatalf("AcquireRuntime: %v", err)
+	}
+	releaseV2()
+
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: [broken\n---\n"), 0o644); err != nil {
+		t.Fatalf("corrupt SKILL.md: %v", err)
+	}
+	rig.now = rig.now.Add(10 * time.Minute)
+	rig.reg.maybeTriggerSkillTTL("local-ttl-app")
+	rig.reg.bgWG.Wait()
+
+	rtAfterBad, releaseBad, err := rig.reg.AcquireRuntime("local-ttl-app")
+	if err != nil {
+		t.Fatalf("AcquireRuntime after bad edit: %v", err)
+	}
+	releaseBad()
+	if rtAfterBad != rtV2 {
+		t.Fatal("failed local skill TTL reload must keep previous healthy runtime")
+	}
+	statusBad, err := rig.reg.RuntimeStatus(ctx, "local-ttl-app")
+	if err != nil || statusBad.SkillSyncError == "" {
+		t.Fatalf("expected non-empty SkillSyncError after corrupt SKILL.md, got status=%+v err=%v", statusBad, err)
+	}
+
+	// 4. 修复文件后无需等待 TTL，显式触发重载立即生效并清零 SkillSyncError
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: local-ops\ndescription: v3\n---\nbody v3\n"), 0o644); err != nil {
+		t.Fatalf("fix SKILL.md: %v", err)
+	}
+	rig.reg.reloadActiveConfig(ctx, "local-ttl-app", watchKindSkill, true)
+	skillsV3, err := rig.reg.ListSkills(ctx, "local-ttl-app")
+	if err != nil || len(skillsV3) != 1 || skillsV3[0].Description != "v3" {
+		t.Fatalf("expected description v3 after ReloadApp, got %+v err=%v", skillsV3, err)
+	}
+	statusOK, err := rig.reg.RuntimeStatus(ctx, "local-ttl-app")
+	if err != nil || statusOK.SkillSyncError != "" {
+		t.Fatalf("expected SkillSyncError cleared after ReloadApp, got status=%+v err=%v", statusOK, err)
+	}
+}

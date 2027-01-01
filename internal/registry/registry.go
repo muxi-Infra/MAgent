@@ -479,9 +479,19 @@ func (r *AppRegistry) ListSkills(ctx context.Context, appID string) ([]SkillSumm
 	}
 	defer release()
 
+	sourceByName := make(map[string]string, len(entry.skillRefs))
+	for _, ref := range entry.skillRefs {
+		if ref.Source != "" {
+			sourceByName[ref.Name] = ref.Source
+		}
+	}
 	for _, m := range entry.rt.Skills(ctx) {
 		if _, isPublic := publicNames[m.Name]; !isPublic {
-			out = append(out, SkillSummary{Name: m.Name, Description: m.Description, Scope: capabilityScopePrivate, Source: capabilitySourceNacos})
+			src := sourceByName[m.Name]
+			if src == "" {
+				src = capabilitySourceNacos
+			}
+			out = append(out, SkillSummary{Name: m.Name, Description: m.Description, Scope: capabilityScopePrivate, Source: src})
 		}
 	}
 	return out, nil

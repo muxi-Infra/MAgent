@@ -75,6 +75,7 @@ type skillSourceSpec struct {
 	From      string   `yaml:"from"`
 	Namespace string   `yaml:"namespace,omitempty"`
 	Group     string   `yaml:"group,omitempty"`
+	Dir       string   `yaml:"dir,omitempty"`
 	Skills    []string `yaml:"skills,omitempty"`
 }
 
@@ -402,11 +403,23 @@ func (r *AppRegistry) loadConfigDocument(ctx context.Context, app storage.App, c
 		return runtimeDocument{}, nil, fmt.Errorf("%w: at least one profile is required", ErrConfigValidation)
 	}
 	for i, ss := range doc.SkillSources {
-		if strings.TrimSpace(ss.From) != "nacos" {
-			return runtimeDocument{}, nil, fmt.Errorf("%w: skillSources[%d].from must be \"nacos\" (got %q)", ErrConfigValidation, i, ss.From)
-		}
-		if err := checkNacosGroupAllowed(app, ss.Group); err != nil {
-			return runtimeDocument{}, nil, err
+		switch strings.TrimSpace(ss.From) {
+		case skillSourceNacos:
+			if strings.TrimSpace(ss.Dir) != "" {
+				return runtimeDocument{}, nil, fmt.Errorf("%w: skillSources[%d].dir is only allowed when from is %q", ErrConfigValidation, i, skillSourceLocal)
+			}
+			if err := checkNacosGroupAllowed(app, ss.Group); err != nil {
+				return runtimeDocument{}, nil, err
+			}
+		case skillSourceLocal:
+			if strings.TrimSpace(ss.Namespace) != "" || strings.TrimSpace(ss.Group) != "" {
+				return runtimeDocument{}, nil, fmt.Errorf("%w: skillSources[%d].namespace/group is only allowed when from is %q", ErrConfigValidation, i, skillSourceNacos)
+			}
+			if _, err := resolveLocalSkillRoot(r.deps.Config.Skills.LocalRootDir, ss.Dir); err != nil {
+				return runtimeDocument{}, nil, fmt.Errorf("skillSources[%d]: %w", i, err)
+			}
+		default:
+			return runtimeDocument{}, nil, fmt.Errorf("%w: skillSources[%d].from must be %q or %q (got %q)", ErrConfigValidation, i, skillSourceNacos, skillSourceLocal, ss.From)
 		}
 	}
 	return doc, watchKeys, nil

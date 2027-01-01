@@ -29,6 +29,10 @@ nacos:
   skillTTL: 5m
   mcpTTL: 1m
 
+# 可选：允许业务 skillSources(from: local) 引用的本地 Skill 根目录（须为已存在的非符号链接目录；留空禁用）。
+# skills:
+#   localRootDir: "/app/skills"
+
 oss:
   # 支持 S3 兼容协议；七牛云 Kodo 示例：endpoint 填 https://s3.cn-east-1.qiniucs.com，
   # region 填对应区域如 cn-east-1。
@@ -137,7 +141,7 @@ defaultModel: "" # 例如 gpt-4o-mini；留空启动 fail-fast
 #   - appId: demo-local
 #     name: 本地调试业务
 #     token: "dev-demo-token"
-#     allowedModels: ["mu-xi/gpt-4o-mini"]
+#     allowedModels: ["mu-xi/glm-5.3-flash"]
 #     config:
 #       mode: file
-#       file: configs/apps/demo-local.yaml
+#       file: configs/app.example.yaml

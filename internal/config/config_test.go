@@ -874,3 +874,68 @@ func TestDeclaredAppsConfigEnvAndValidation(t *testing.T) {
 		t.Fatalf("expected nacos.serverAddr error in ValidateForServe, got: %v", err)
 	}
 }
+
+func TestSkillsLocalRootDirConfigAndValidation(t *testing.T) {
+	realDir := t.TempDir()
+	filePath := filepath.Join(realDir, "not-a-dir.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	symlinkDir := filepath.Join(t.TempDir(), "skills-link")
+	if err := os.Symlink(realDir, symlinkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// 1. Parse 支持 ${VAR} 展开
+	t.Setenv("TEST_SKILLS_ROOT", realDir)
+	loaded, err := Load(configFile(t, "skills:\n  localRootDir: \"${TEST_SKILLS_ROOT}\"\n"))
+	if err != nil {
+		t.Fatalf("Load skills.localRootDir failed: %v", err)
+	}
+	if loaded.Skills.LocalRootDir != realDir {
+		t.Fatalf("expected expanded localRootDir %q, got %q", realDir, loaded.Skills.LocalRootDir)
+	}
+
+	// 2. ValidateForServe 校验行为
+	makeServeCfg := func(localRoot string) Config {
+		cfg := Default()
+		cfg.Server.AdminToken = "adm"
+		cfg.Server.MasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		cfg.MySQL.DSN = "root:pass@tcp(127.0.0.1:3306)/magent?parseTime=true"
+		cfg.DefaultProvider = "gw"
+		cfg.DefaultModel = "m"
+		cfg.Providers = map[string]ProviderConfig{
+			"gw": {API: "openai-completions", BaseURL: "https://gw.test/v1", APIKey: "k", DefaultContextWindow: 100, DefaultMaxTokens: 10},
+		}
+		cfg.Skills.LocalRootDir = localRoot
+		return cfg
+	}
+
+	cases := []struct {
+		name    string
+		dir     string
+		wantErr string
+	}{
+		{name: "empty allowed", dir: ""},
+		{name: "existing dir allowed", dir: realDir},
+		{name: "non-existent dir rejected", dir: filepath.Join(realDir, "missing"), wantErr: "skills.localRootDir"},
+		{name: "regular file rejected", dir: filePath, wantErr: "skills.localRootDir"},
+		{name: "symlink dir rejected", dir: symlinkDir, wantErr: "skills.localRootDir"},
+		{name: "nul byte rejected", dir: "/tmp/bad\x00skills", wantErr: "skills.localRootDir"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := makeServeCfg(tc.dir)
+			err := cfg.ValidateForServe()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
+	}
+}

@@ -102,6 +102,10 @@ skillSources:
   - from: nacos
     group: mall-group
     skills: ["order-sop"]
+  # 可选：Nacos < 3.2 或自托管目录时使用本地只读目录源（需平台 server.yaml 配置 skills.localRootDir，可与 nacos 叠加但禁止重名）
+  # - from: local
+  #   dir: mall                 # 相对于 skills.localRootDir 的子目录路径，禁止绝对路径/".."/符号链接
+  #   skills: ["local-sop"]
 
 mcpServers:
   order_api:

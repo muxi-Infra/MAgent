@@ -231,7 +231,16 @@ func (c *skillCache) buildAppView(appID string, gen uint64, refs []skillRef) (vi
 			cleanup()
 			return "", nil, fmt.Errorf("%w: invalid skill name %q", ErrConfigValidation, ref.Name)
 		}
-		if err := linkOrCopyTreeReadOnly(ref.CacheDir, filepath.Join(viewDir, ref.Name)); err != nil {
+		dst := filepath.Join(viewDir, ref.Name)
+		if ref.Source == skillSourceLocal {
+			// 本地源必须纯拷贝且不纳入 cacheDirs 引用计数，防止视图 chmod 或 GC 破坏宿主机挂载源目录。
+			if err := copyTreeReadOnly(ref.LocalDir, dst); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("registry: assemble local skill view for %q: %w", ref.Name, err)
+			}
+			continue
+		}
+		if err := linkOrCopyTreeReadOnly(ref.CacheDir, dst); err != nil {
 			cleanup()
 			return "", nil, fmt.Errorf("registry: assemble skill view for %q: %w", ref.Name, err)
 		}
@@ -419,11 +428,24 @@ func (r *AppRegistry) prepareAppSkills(
 		_, isPublic := publicNames[skillName]
 		_, isExplicitPrivate := explicitInSource[skillName]
 		if isPublic && !isExplicitPrivate {
-			// 未在 skillSources 显式声明的公共 Skill 仍需校验是否与私有 Nacos 源重名。
-			if r.deps.SkillClient != nil {
-				for _, ss := range sources {
-					if ver, err := r.deps.SkillClient.ResolveVersion(ctx, r.resolveNamespace(ss.Namespace), strings.TrimSpace(ss.Group), skillName); err == nil && ver != "" {
-						return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q exists in both public and private nacos source", ErrConfigValidation, skillName)
+			// 未在 skillSources 显式声明的公共 Skill 仍需校验是否与私有 Nacos/Local 源重名。
+			for _, ss := range sources {
+				switch strings.TrimSpace(ss.From) {
+				case skillSourceLocal:
+					sourceDir, err := resolveLocalSkillRoot(r.deps.Config.Skills.LocalRootDir, ss.Dir)
+					if err != nil {
+						return preparedSkills{}, err
+					}
+					if _, err := resolveLocalSkillDir(sourceDir, skillName); err == nil {
+						return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q exists in both public and private local source", ErrConfigValidation, skillName)
+					} else if !errors.Is(err, ErrNotFound) {
+						return preparedSkills{}, err
+					}
+				default:
+					if r.deps.SkillClient != nil {
+						if ver, err := r.deps.SkillClient.ResolveVersion(ctx, r.resolveNamespace(ss.Namespace), strings.TrimSpace(ss.Group), skillName); err == nil && ver != "" {
+							return preparedSkills{}, fmt.Errorf("%w: duplicate skill %q exists in both public and private nacos source", ErrConfigValidation, skillName)
+						}
 					}
 				}
 			}
@@ -460,12 +482,42 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 		if len(ss.Skills) > 0 && !slices.Contains(ss.Skills, skillName) {
 			continue
 		}
+		if strings.TrimSpace(ss.From) == skillSourceLocal {
+			sourceDir, err := resolveLocalSkillRoot(r.deps.Config.Skills.LocalRootDir, ss.Dir)
+			if err != nil {
+				matchPins.releaseAll()
+				return skillRef{}, nil, err
+			}
+			skillDir, err := resolveLocalSkillDir(sourceDir, skillName)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				// 本地目录存在但为符号链接或缺少 SKILL.md 等非法结构时必须立即拦截，禁止回退到其他源。
+				matchPins.releaseAll()
+				return skillRef{}, nil, err
+			}
+			ver, err := hashLocalSkillDir(skillDir)
+			if err != nil {
+				matchPins.releaseAll()
+				return skillRef{}, nil, err
+			}
+			matched = append(matched, skillRef{
+				Source:      skillSourceLocal,
+				LocalDir:    skillDir,
+				Name:        skillName,
+				VersionHash: ver,
+			})
+			matchPins.add(func() {})
+			continue
+		}
+
 		ns, group := r.resolveNamespace(ss.Namespace), strings.TrimSpace(ss.Group)
 
 		// 非强制刷新时优先命中已知版本本地缓存并立即 pin，消除 TOCTOU 删除竞态。
 		if !opts.forceSkillRefresh {
 			if ver, dir, unpin, ok := r.skillCache.tryPinKnownVersion(ns, group, skillName); ok {
-				matched = append(matched, skillRef{Namespace: ns, Group: group, Name: skillName, VersionHash: ver, CacheDir: dir})
+				matched = append(matched, skillRef{Source: skillSourceNacos, Namespace: ns, Group: group, Name: skillName, VersionHash: ver, CacheDir: dir})
 				matchPins.add(unpin)
 				continue
 			}
@@ -491,7 +543,7 @@ func (r *AppRegistry) resolveAndFetchSkill(ctx context.Context, skillName string
 			matchPins.releaseAll()
 			return skillRef{}, nil, fmt.Errorf("%w: download skill %q: %v", ErrConfigValidation, skillName, err)
 		}
-		matched = append(matched, skillRef{Namespace: ns, Group: group, Name: skillName, VersionHash: ver, CacheDir: cacheDir})
+		matched = append(matched, skillRef{Source: skillSourceNacos, Namespace: ns, Group: group, Name: skillName, VersionHash: ver, CacheDir: cacheDir})
 		matchPins.add(unpin)
 	}
 

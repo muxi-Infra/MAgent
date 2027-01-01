@@ -18,3 +18,11 @@ services:
       - ./data:/app/data
     # MAgent 优雅停机默认 30s，给 Docker 留足宽限期等待在途 Run 落账与沙箱清场。
     stop_grace_period: 40s
+    networks:
+      - default
+      - shellberth_ingress
+
+networks:
+  shellberth_ingress:
+    external: true
+    name: ${SHELLBERTH_NETWORK:-shellberth_ingress}

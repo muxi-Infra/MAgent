@@ -51,3 +51,8 @@ postman/
 
 # Local Nacos runtime cache
 data/
+
+.vscode/
+
+# Local SDD workflow artifacts (cc-skills)
+.specs/

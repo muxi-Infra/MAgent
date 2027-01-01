@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,7 +46,7 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 func dropLegacySandboxAccountAPIKeyColumn(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME
 		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
-		AND (TABLE_NAME, COLUMN_NAME) IN ((?, ?))`, "platform_sandbox_accounts", "api_key_enc")
+		AND TABLE_NAME = ? AND COLUMN_NAME = ?`, "platform_sandbox_accounts", "api_key_enc")
 	if err != nil {
 		return fmt.Errorf("storage: check legacy platform_sandbox_accounts.api_key_enc: %w", err)
 	}
@@ -83,14 +84,15 @@ func checkTenantCollations(ctx context.Context, db *sql.DB) error {
 		{"platform_approval_logs", "app_id"}, {"platform_approval_logs", "user_id"},
 	}
 	args := make([]any, 0, 2*len(columns))
-	pairs := make([]string, len(columns))
+	conds := make([]string, len(columns))
 	for i, col := range columns {
-		pairs[i] = "(?, ?)"
+		conds[i] = "(TABLE_NAME = ? AND COLUMN_NAME = ?)"
 		args = append(args, col[0], col[1])
 	}
+	// MySQL 5.7 优化器对 information_schema.COLUMNS 的多元素元组 IN 存在返回空集的缺陷，使用显式 OR 谓词兼容 5.7/8.0。
 	rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME
 		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
-		AND (TABLE_NAME, COLUMN_NAME) IN (`+strings.Join(pairs, ", ")+")", args...)
+		AND (`+strings.Join(conds, " OR ")+")", args...)
 	if err != nil {
 		return fmt.Errorf("storage: check tenant collations: %w", err)
 	}
@@ -162,16 +164,29 @@ func NewMySQLPlatformStore(db *sql.DB, cipher *Cipher, opts ...MySQLOption) (*My
 	return s, nil
 }
 
-// OpenMySQLPlatformStore 创建、验证并默认持有新连接池。建表由部署方显式调用。
-func OpenMySQLPlatformStore(ctx context.Context, dsn string, cipher *Cipher, opts ...MySQLOption) (*MySQLPlatformStore, error) {
-	if strings.TrimSpace(dsn) == "" || cipher == nil {
-		return nil, ErrInvalidInput
-	}
+const defaultMySQLDialTimeout = 10 * time.Second
+
+func parseMySQLPlatformDSN(dsn string) (*mysqldriver.Config, error) {
 	cfg, err := mysqldriver.ParseDSN(dsn)
 	if err != nil || strings.TrimSpace(cfg.DBName) == "" {
 		return nil, fmt.Errorf("%w: invalid MySQL DSN", ErrInvalidInput)
 	}
 	cfg.ParseTime, cfg.ClientFoundRows, cfg.Loc = true, true, time.UTC
+	if cfg.Timeout == 0 {
+		cfg.Timeout = defaultMySQLDialTimeout
+	}
+	return cfg, nil
+}
+
+// OpenMySQLPlatformStore 创建、验证并默认持有新连接池。建表由部署方显式调用。
+func OpenMySQLPlatformStore(ctx context.Context, dsn string, cipher *Cipher, opts ...MySQLOption) (*MySQLPlatformStore, error) {
+	if strings.TrimSpace(dsn) == "" || cipher == nil {
+		return nil, ErrInvalidInput
+	}
+	cfg, err := parseMySQLPlatformDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
 	connector, err := mysqldriver.NewConnector(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid MySQL connector configuration", ErrInvalidInput)
@@ -325,11 +340,12 @@ func listPage[T any](ctx context.Context, db *sql.DB, page, size int, columns, f
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+from, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	if (page - 1) > math.MaxInt/size {
+	if total == 0 || (page-1) > math.MaxInt/size {
 		return []T{}, total, nil
 	}
 	query := "SELECT " + columns + " FROM " + from + " ORDER BY " + order + " LIMIT ? OFFSET ?"
-	rows, err := db.QueryContext(ctx, query, append(args, size, (page-1)*size)...)
+	pageArgs := append(slices.Clone(args), size, (page-1)*size)
+	rows, err := db.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return nil, 0, err
 	}

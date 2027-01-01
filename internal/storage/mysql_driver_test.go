@@ -465,10 +465,15 @@ func (c *testConn) QueryContext(ctx context.Context, q string, args []driver.Nam
 	c.db.mu.Lock()
 	defer c.db.mu.Unlock()
 	q = sqlText(q)
-	const metadata = "SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME, COLUMN_NAME) IN ("
-	if strings.HasPrefix(q, metadata) {
-		if len(args)%2 != 0 || strings.Count(q, "(?, ?)")*2 != len(args) {
-			return nil, errors.New("invalid information_schema column pairs")
+	const metadataPrefix = "SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND "
+	if strings.HasPrefix(q, metadataPrefix) {
+		rest := strings.TrimPrefix(q, metadataPrefix)
+		if strings.Contains(rest, "IN (") {
+			return nil, errors.New("tuple IN on information_schema.COLUMNS breaks MySQL 5.7")
+		}
+		const cond = "TABLE_NAME = ? AND COLUMN_NAME = ?"
+		if len(args) == 0 || len(args)%2 != 0 || strings.Count(rest, cond)*2 != len(args) {
+			return nil, errors.New("invalid information_schema column predicates")
 		}
 		result := &testRows{columns: []string{"TABLE_NAME", "COLUMN_NAME", "COLLATION_NAME"}}
 		for i := 0; i < len(args); i += 2 {

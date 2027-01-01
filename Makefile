@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check vet test build lint check
+.PHONY: fmt fmt-check vet test build lint check smoke-up smoke-test smoke-down smoke-api
 
 fmt:
 	gofmt -w .
@@ -26,3 +26,15 @@ lint:
 	fi
 
 check: fmt-check build vet test
+
+smoke-up:
+	./scripts/smoke-env.sh up
+
+smoke-test:
+	./scripts/smoke-test.sh
+
+smoke-down:
+	./scripts/smoke-env.sh down
+
+smoke-api:
+	@bash -c 'trap "./scripts/smoke-env.sh down" EXIT INT TERM; ./scripts/smoke-env.sh up && ./scripts/smoke-test.sh'

@@ -53,7 +53,7 @@ func validTestServeConfig(t *testing.T) config.Config {
 		},
 	}
 	cfg.DefaultProvider = "mu-xi"
-	cfg.DefaultModel = "gpt-4o-mini"
+	cfg.DefaultModel = "glm-5.3-flash"
 	return cfg
 }
 
@@ -595,7 +595,7 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
   assistant:
     description: 联调助手
     provider: mu-xi
-    model: gpt-4o-mini
+    model: glm-5.3-flash
     sandbox: true
     systemPrompt: 你是联调助手
 `), 0o600); err != nil {
@@ -605,7 +605,7 @@ func TestRunServerFullWiringAndShutdownOrder(t *testing.T) {
 			AppID:                 "app-1",
 			Name:                  "wire-app",
 			Token:                 "app-token-wire",
-			AllowedModels:         []string{"mu-xi/gpt-4o-mini"},
+			AllowedModels:         []string{"mu-xi/glm-5.3-flash"},
 			MaxQPS:                100,
 			MaxConcurrentRuns:     10,
 			MaxUserConcurrentRuns: 3,
@@ -1300,7 +1300,7 @@ func TestRunServerDeclaredAppsSync(t *testing.T) {
   demo_agent:
     description: 声明式接入助手
     provider: mu-xi
-    model: gpt-4o-mini
+    model: glm-5.3-flash
     systemPrompt: 你是声明式接入的助手
 `), 0o600); err != nil {
 		t.Fatal(err)
@@ -1312,7 +1312,7 @@ func TestRunServerDeclaredAppsSync(t *testing.T) {
 			AppID:         "demo-app",
 			Name:          "声明式 Demo",
 			Token:         "app-token-declared",
-			AllowedModels: []string{"mu-xi/gpt-4o-mini"},
+			AllowedModels: []string{"mu-xi/glm-5.3-flash"},
 			Config: config.DeclaredAppSourceConfig{
 				Mode: "file",
 				File: appFile,

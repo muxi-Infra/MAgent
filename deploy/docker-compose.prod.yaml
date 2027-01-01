@@ -7,10 +7,9 @@ services:
     image: ${ALIYUN_REGISTRY}/${ALIYUN_NAMESPACE}/magent:${MAGENT_VERSION}
     container_name: magent-server
     restart: unless-stopped
-    # 仅绑定本机回环端口，由宿主机 Nginx / Caddy 负责 HTTPS 与 SSE 反向代理；
-    # 若需直接暴露内网，可改为 "${MAGENT_PORT:-8080}:8080"。
+    # 默认监听 0.0.0.0 便于内网/联调直连；接入宿主机 Caddy/Nginx 反代后可在 .env 中设 MAGENT_BIND_ADDR=127.0.0.1 收敛回环。
     ports:
-      - "127.0.0.1:${MAGENT_PORT:-8080}:8080"
+      - "${MAGENT_BIND_ADDR:-0.0.0.0}:${MAGENT_PORT:-8080}:8080"
     env_file:
       - .env
     volumes:

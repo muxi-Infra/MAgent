@@ -30,7 +30,13 @@ const (
 	defaultRegistryCloseTimeout   = 5 * time.Second
 	defaultSandboxCleanupInterval = time.Hour
 	defaultSandboxCleanupTimeout  = time.Minute
+	defaultStartupProbeTimeout    = 10 * time.Second
 )
+
+// dependencyPinger 抽象支持启动期连通性探活的外部依赖（如 OSS OffloadRepo、ShellBerthProvider）。
+type dependencyPinger interface {
+	Ping(ctx context.Context) error
+}
 
 // staleAccountCleaner 抽象沉睡沙箱账号回收能力（*sandbox.ShellBerthProvider 与测试替身共用）。
 type staleAccountCleaner interface {
@@ -159,6 +165,9 @@ func runServer(sigCtx context.Context, cfg config.Config, deps serverDeps) error
 
 	wsProvider, cleaner, err := resolveSandbox(cfg, st, deps, logger)
 	if err != nil {
+		return err
+	}
+	if err := checkStartupDependencies(sigCtx, offload, wsProvider, logger); err != nil {
 		return err
 	}
 
@@ -532,6 +541,33 @@ func resolveSandbox(cfg config.Config, st storage.PlatformStore, deps serverDeps
 	default:
 		return nil, nil, fmt.Errorf("unsupported sandbox provider %q", cfg.Sandbox.Provider)
 	}
+}
+
+// checkStartupDependencies 在服务监听前对已启用且支持探活的外部依赖（OSS、ShellBerth）执行 fail-fast 连通性校验。
+func checkStartupDependencies(ctx context.Context, offload storage.OffloadService, wsProvider runtime.WorkspaceProvider, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	probe := func(name string, target any) error {
+		pinger, ok := target.(dependencyPinger)
+		if !ok || pinger == nil {
+			return nil
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, defaultStartupProbeTimeout)
+		defer cancel()
+		if err := pinger.Ping(probeCtx); err != nil {
+			return fmt.Errorf("startup dependency check (%s): %w", name, err)
+		}
+		logger.Info("startup dependency check passed", "dependency", name)
+		return nil
+	}
+	if err := probe("oss", offload); err != nil {
+		return err
+	}
+	if err := probe("shellberth", wsProvider); err != nil {
+		return err
+	}
+	return nil
 }
 
 func runSandboxCleanupLoop(ctx context.Context, cleaner staleAccountCleaner, idleDays int, interval time.Duration, nowFn func() time.Time, logger *slog.Logger) {

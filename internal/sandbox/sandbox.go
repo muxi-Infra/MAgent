@@ -176,6 +176,36 @@ func (p *ShellBerthProvider) SkillSandboxDir() string {
 	return p.officialDir
 }
 
+// Ping 校验 ShellBerth Gateway（GET /healthz）及已配置的 appsS3 桶连通性，供服务启动期 fail-fast 探活。
+func (p *ShellBerthProvider) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/healthz", nil)
+	if err != nil {
+		return fmt.Errorf("sandbox: build shellberth healthz request: %w", err)
+	}
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("sandbox: shellberth healthz unreachable: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("sandbox: shellberth healthz returned HTTP %d", resp.StatusCode)
+	}
+	if p.s3Client != nil {
+		if pinger, ok := p.s3Client.(interface{ Ping(context.Context) error }); ok {
+			if err := pinger.Ping(ctx); err != nil {
+				return fmt.Errorf("sandbox: shellberth appsS3 health check failed: %w", err)
+			}
+		} else if _, err := p.s3Client.ListKeysPage(ctx, p.s3Prefix, "", 1); err != nil {
+			return fmt.Errorf("sandbox: shellberth appsS3 health check failed: %w", err)
+		}
+	}
+	return nil
+}
+
 // EnsureApp 确保业务线在 ShellBerth 中已注册应用并取得有效 app_key（优先使用配置覆盖，其次读库，缺失时用 adminKey 自动创建）。
 // 遇 409 app_exists 绝不自动调用 rotate-key，避免误踢其他环境或在途令牌。
 func (p *ShellBerthProvider) EnsureApp(ctx context.Context, appID string) (storage.SandboxApp, error) {

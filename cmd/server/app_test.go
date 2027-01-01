@@ -230,6 +230,10 @@ func newTestS3Stub(t *testing.T, bucket string) (*httptest.Server, func() []stri
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		if trimmed == bucket && r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if trimmed == bucket && r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusOK)
@@ -1353,4 +1357,121 @@ func TestRunServerDeclaredAppsSync(t *testing.T) {
 	if err := <-doneCh; err != nil {
 		t.Fatalf("runServer returned error: %v", err)
 	}
+}
+
+func TestRunServerStartupDependencyFailFast(t *testing.T) {
+	newBrokenS3 := func(status int) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("OSS HeadBucket failure blocks startup", func(t *testing.T) {
+		badOSS := newBrokenS3(http.StatusForbidden)
+		cfg := validTestServeConfig(t)
+		cfg.OSS = config.OSSConfig{
+			Endpoint:        badOSS.URL,
+			Bucket:          "magent-offload",
+			AccessKeyID:     "bad-ak",
+			AccessKeySecret: "bad-sk",
+			Timeout:         2 * time.Second,
+		}
+		err := runServer(t.Context(), cfg, serverDeps{
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Store:        newFakeServerStore(),
+			SessionStore: memSessionProvider{persistent: memory.NewFactory()},
+		})
+		if err == nil || !strings.Contains(err.Error(), "startup dependency check (oss)") {
+			t.Fatalf("expected oss startup probe failure, got: %v", err)
+		}
+	})
+
+	t.Run("ShellBerth healthz failure blocks startup when enabled", func(t *testing.T) {
+		okOSS, _ := newTestS3Stub(t, "magent-offload")
+		okAppsS3, _ := newTestS3Stub(t, "sandbox-apps")
+		badSB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(badSB.Close)
+
+		cfg := validTestServeConfig(t)
+		cfg.OSS = config.OSSConfig{
+			Endpoint:        okOSS.URL,
+			Bucket:          "magent-offload",
+			AccessKeyID:     "ak",
+			AccessKeySecret: "sk",
+			Timeout:         2 * time.Second,
+		}
+		cfg.Sandbox.Provider = config.SandboxProviderShellBerth
+		cfg.Sandbox.ShellBerth = config.ShellBerthConfig{
+			BaseURL:         badSB.URL,
+			AdminKey:        "sb-admin",
+			OfficialDir:     "/official",
+			Timeout:         2 * time.Second,
+			IdleAccountDays: 30,
+			AppsS3: config.OSSConfig{
+				Endpoint:        okAppsS3.URL,
+				Bucket:          "sandbox-apps",
+				AccessKeyID:     "ak",
+				AccessKeySecret: "sk",
+				Timeout:         2 * time.Second,
+			},
+		}
+		err := runServer(t.Context(), cfg, serverDeps{
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Store:        newFakeServerStore(),
+			SessionStore: memSessionProvider{persistent: memory.NewFactory()},
+		})
+		if err == nil || !strings.Contains(err.Error(), "startup dependency check (shellberth)") {
+			t.Fatalf("expected shellberth healthz failure, got: %v", err)
+		}
+	})
+
+	t.Run("ShellBerth appsS3 HeadBucket failure blocks startup", func(t *testing.T) {
+		okOSS, _ := newTestS3Stub(t, "magent-offload")
+		badAppsS3 := newBrokenS3(http.StatusForbidden)
+		okSB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/healthz" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(okSB.Close)
+
+		cfg := validTestServeConfig(t)
+		cfg.OSS = config.OSSConfig{
+			Endpoint:        okOSS.URL,
+			Bucket:          "magent-offload",
+			AccessKeyID:     "ak",
+			AccessKeySecret: "sk",
+			Timeout:         2 * time.Second,
+		}
+		cfg.Sandbox.Provider = config.SandboxProviderShellBerth
+		cfg.Sandbox.ShellBerth = config.ShellBerthConfig{
+			BaseURL:         okSB.URL,
+			AdminKey:        "sb-admin",
+			OfficialDir:     "/official",
+			Timeout:         2 * time.Second,
+			IdleAccountDays: 30,
+			AppsS3: config.OSSConfig{
+				Endpoint:        badAppsS3.URL,
+				Bucket:          "sandbox-apps",
+				AccessKeyID:     "bad-ak",
+				AccessKeySecret: "bad-sk",
+				Timeout:         2 * time.Second,
+			},
+		}
+		err := runServer(t.Context(), cfg, serverDeps{
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Store:        newFakeServerStore(),
+			SessionStore: memSessionProvider{persistent: memory.NewFactory()},
+		})
+		if err == nil || !strings.Contains(err.Error(), "shellberth appsS3 health check failed") {
+			t.Fatalf("expected shellberth appsS3 failure, got: %v", err)
+		}
+	})
 }

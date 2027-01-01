@@ -100,6 +100,20 @@ func (c *S3ObjectClient) withTimeout(ctx context.Context) (context.Context, cont
 	return withFallbackTimeout(ctx, c.timeout)
 }
 
+// Ping 通过 S3 HeadBucket 校验端点连通性、AK/SK 签名与目标桶权限。
+func (c *S3ObjectClient) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	opCtx, cancel := c.withTimeout(ctx)
+	defer cancel()
+
+	_, err := c.client.HeadBucket(opCtx, &s3.HeadBucketInput{
+		Bucket: aws.String(c.bucket),
+	})
+	return err
+}
+
 func (c *S3ObjectClient) PutObject(ctx context.Context, key string, body io.Reader, size int64) error {
 	if err := ctx.Err(); err != nil {
 		return err

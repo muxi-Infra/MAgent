@@ -82,6 +82,24 @@ func WithOffloadTimeout(timeout time.Duration) OffloadOption {
 	}
 }
 
+// Ping 校验底层对象存储连通性与桶权限（生产 S3 客户端走 HeadBucket，自定义客户端回退单键列举）。
+func (r *OffloadRepo) Ping(ctx context.Context) error {
+	if r == nil || r.client == nil {
+		return ErrInvalidInput
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	opCtx, cancel := withFallbackTimeout(ctx, r.requestTimeout)
+	defer cancel()
+
+	if pinger, ok := r.client.(interface{ Ping(context.Context) error }); ok {
+		return pinger.Ping(opCtx)
+	}
+	_, err := r.client.ListKeysPage(opCtx, r.prefix, "", 1)
+	return err
+}
+
 // OffloadRepo 将 OSS 逻辑键布局、跨租户前缀防越权、流式检索读取与分页会话清理收口为单个深模块。
 type OffloadRepo struct {
 	client          ObjectClient

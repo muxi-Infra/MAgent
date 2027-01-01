@@ -958,3 +958,51 @@ func TestMySQLDeadlockRetryAndTenantAAD(t *testing.T) {
 		t.Fatalf("cross-tenant ciphertext swap = %v, want ErrInvalidCiphertext", err)
 	}
 }
+
+func TestListPagePreservesCallerArgsAndSkipsEmptySelect(t *testing.T) {
+	ctx := t.Context()
+	s, _ := testStore(t)
+
+	// 1. 空表查询时 COUNT(*) == 0，短路返回不触发第二次 SELECT（用非法 order 证明不会执行第二条查询）。
+	empty, total, err := listPage(ctx, s.DB(), 1, 20, sessionColumns, "platform_sessions WHERE "+ownerMatch,
+		"nonexistent_col DESC", []any{"app-empty", "user-empty"}, scanSession)
+	checkError(t, err, nil)
+	if total != 0 || len(empty) != 0 {
+		t.Fatalf("empty listPage = (%d, %d), want (0, 0)", len(empty), total)
+	}
+
+	// 2. 非空表查询时，listPage 不得原地覆写调用方带冗余容量的 args 底层数组。
+	_, err = s.CreatePersistentSession(ctx, SessionRecord{
+		SessionID: "sess-slice-1", AppID: "app-slice", UserID: "user-slice", AgentID: "agent-1",
+	}, store.SessionHeader{})
+	checkError(t, err, nil)
+
+	backing := []any{"app-slice", "user-slice", "sentinel-1", "sentinel-2"}
+	callerArgs := backing[:2]
+	items, total, err := listPage(ctx, s.DB(), 1, 10, sessionColumns, "platform_sessions WHERE "+ownerMatch,
+		"updated_at DESC, session_id DESC", callerArgs, scanSession)
+	checkError(t, err, nil)
+	if total != 1 || len(items) != 1 {
+		t.Fatalf("listPage = (%d, %d), want (1, 1)", len(items), total)
+	}
+	if backing[2] != "sentinel-1" || backing[3] != "sentinel-2" {
+		t.Fatalf("listPage mutated caller slice backing array: %v", backing)
+	}
+}
+
+func TestParseMySQLPlatformDSNDefaultTimeout(t *testing.T) {
+	cfg, err := parseMySQLPlatformDSN("user:pass@tcp(127.0.0.1:3306)/magent")
+	checkError(t, err, nil)
+	if cfg.Timeout != defaultMySQLDialTimeout {
+		t.Fatalf("default Timeout = %v, want %v", cfg.Timeout, defaultMySQLDialTimeout)
+	}
+	if !cfg.ParseTime || !cfg.ClientFoundRows || cfg.Loc != time.UTC {
+		t.Fatalf("unexpected forced flags: ParseTime=%v ClientFoundRows=%v Loc=%v", cfg.ParseTime, cfg.ClientFoundRows, cfg.Loc)
+	}
+
+	custom, err := parseMySQLPlatformDSN("user:pass@tcp(127.0.0.1:3306)/magent?timeout=3s")
+	checkError(t, err, nil)
+	if custom.Timeout != 3*time.Second {
+		t.Fatalf("explicit Timeout = %v, want 3s", custom.Timeout)
+	}
+}

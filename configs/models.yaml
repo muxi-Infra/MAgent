@@ -12,33 +12,6 @@
 # 上线前按实际网关校准窗口与单价；cost 单位为人民币元 / 1M tokens。
 models:
   - provider: mu-xi
-    id: deepseek-chat
-    name: DeepSeek Chat
-    api: openai-completions
-    input: [text]
-    contextWindow: 65536
-    maxTokens: 8192
-    reasoning: false
-
-  - provider: mu-xi
-    id: deepseek-reasoner
-    name: DeepSeek Reasoner
-    api: openai-completions
-    input: [text]
-    contextWindow: 65536
-    maxTokens: 8192
-    reasoning: true
-
-  - provider: mu-xi
-    id: gpt-4o-mini
-    name: GPT-4o mini
-    api: openai-completions
-    input: [text, image]
-    contextWindow: 128000
-    maxTokens: 16384
-    reasoning: false
-
-  - provider: mu-xi
     id: deepseek-v4.1-flash
     name: DeepSeek V4.1 Flash
     api: openai-completions

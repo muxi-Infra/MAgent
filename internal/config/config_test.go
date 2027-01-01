@@ -167,7 +167,7 @@ func TestServerDefaultsAndExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"deepseek-chat", "deepseek-reasoner", "gpt-4o-mini"} {
+	for _, id := range []string{"deepseek-v4.1-flash", "glm-5.3-flash", "glm-5.4"} {
 		model, ok := catalog.Find("mu-xi", id)
 		if !ok || model.API != "openai-completions" || model.BaseURL != "" {
 			t.Errorf("dictionary entry %s must be gateway-only (no baseUrl): %+v, %v", id, model, ok)

@@ -39,8 +39,10 @@ type watchedConfig struct {
 }
 
 type skillRef struct {
-	Namespace   string `json:"namespace"`
-	Group       string `json:"group"`
+	Source      string `json:"source,omitempty"`
+	Namespace   string `json:"namespace,omitempty"`
+	Group       string `json:"group,omitempty"`
+	LocalDir    string `json:"local_dir,omitempty"`
 	Name        string `json:"name"`
 	VersionHash string `json:"version_hash"`
 	CacheDir    string `json:"-"`
@@ -438,14 +440,21 @@ func (r *AppRegistry) reloadActiveConfig(ctx context.Context, appID string, kind
 }
 
 func (r *AppRegistry) maybeTriggerSkillTTL(appID string) {
-	if r.deps.SkillClient == nil {
-		return
-	}
 	triggerTTLCheck(
 		r, appID, r.deps.Config.Nacos.SkillTTL, watchKindSkill, true,
 		func(slot *appSlot) (*time.Time, *atomic.Bool) { return &slot.lastSkillCheck, &slot.skillChecking },
 		func(entry *runtimeEntry) []skillRef { return entry.skillRefs },
 		func(ctx context.Context, ref skillRef) (bool, error) {
+			if ref.Source == skillSourceLocal {
+				ver, err := hashLocalSkillDir(ref.LocalDir)
+				if err != nil {
+					return false, fmt.Errorf("hash local skill %q: %v", ref.Name, err)
+				}
+				return ver != ref.VersionHash, nil
+			}
+			if r.deps.SkillClient == nil {
+				return false, nil
+			}
 			ver, err := r.deps.SkillClient.ResolveVersion(ctx, ref.Namespace, ref.Group, ref.Name)
 			if err != nil {
 				return false, fmt.Errorf("resolve skill %q version: %v", ref.Name, err)

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -332,11 +333,17 @@ func (a DeclaredAppConfig) EffectiveSandboxAppID() string {
 	return strings.TrimSpace(a.AppID)
 }
 
+// SkillsConfig 描述平台本地 Skill 目录配置（供业务 skillSources(from: local) 引用）。
+type SkillsConfig struct {
+	LocalRootDir string `yaml:"localRootDir"`
+}
+
 // Config 描述中台进程启动所需的平台级静态配置。
 type Config struct {
 	Server          ServerConfig              `yaml:"server"`
 	MySQL           MySQLConfig               `yaml:"mysql"`
 	Nacos           NacosConfig               `yaml:"nacos"`
+	Skills          SkillsConfig              `yaml:"skills"`
 	OSS             OSSConfig                 `yaml:"oss"`
 	Sandbox         SandboxConfig             `yaml:"sandbox"`
 	SSRF            SSRFConfig                `yaml:"ssrf"`
@@ -723,6 +730,7 @@ func (c *Config) expandStringFields() {
 		&c.Nacos.IdentityKey,
 		&c.Nacos.IdentityValue,
 		&c.Nacos.CacheDir,
+		&c.Skills.LocalRootDir,
 		&c.OSS.Endpoint,
 		&c.OSS.Bucket,
 		&c.OSS.Region,
@@ -903,6 +911,9 @@ func (c *Config) ValidateForServe() error {
 	if strings.TrimSpace(c.Nacos.ServerAddr) != "" && strings.TrimSpace(c.Nacos.CacheDir) == "" {
 		return fmt.Errorf("config: nacos.cacheDir is required when nacos.serverAddr is set")
 	}
+	if err := c.Skills.validateForServe(); err != nil {
+		return err
+	}
 	// 平台托管网关是唯一模型入口：serve 模式下全平台默认模型必须指向托管 provider 且具备非空 apiKey，缺失即启动 fail-fast。
 	defaultProvider := strings.TrimSpace(c.DefaultProvider)
 	if defaultProvider == "" || strings.TrimSpace(c.DefaultModel) == "" {
@@ -919,6 +930,31 @@ func (c *Config) ValidateForServe() error {
 		if strings.TrimSpace(app.Config.Mode) == "nacos" && strings.TrimSpace(c.Nacos.ServerAddr) == "" {
 			return fmt.Errorf("config: nacos.serverAddr is required when apps.%s.config.mode is nacos", app.AppID)
 		}
+	}
+	return nil
+}
+
+func (s SkillsConfig) validateForServe() error {
+	raw := strings.TrimSpace(s.LocalRootDir)
+	if raw == "" {
+		return nil
+	}
+	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return fmt.Errorf("config: invalid skills.localRootDir")
+	}
+	absDir, err := filepath.Abs(raw)
+	if err != nil {
+		return fmt.Errorf("config: resolve skills.localRootDir: %w", err)
+	}
+	info, err := os.Lstat(absDir)
+	if err != nil {
+		return fmt.Errorf("config: skills.localRootDir %q is not accessible: %w", raw, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("config: skills.localRootDir %q must not be a symlink", raw)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("config: skills.localRootDir %q must be a directory", raw)
 	}
 	return nil
 }

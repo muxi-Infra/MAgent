@@ -88,6 +88,58 @@ type StreamOptions struct {
 	Hooks      StreamHooks       `json:"-"`
 }
 
+// DiagnosticCodeCacheRetentionDowngraded 标识缓存保留策略因模型能力或端点限制被安全降级。
+const DiagnosticCodeCacheRetentionDowngraded = "cache_retention_downgraded"
+
+// ValidCacheRetention 判断缓存保留策略取值是否合法（空串表示沿用默认）。
+func ValidCacheRetention(r CacheRetention) bool {
+	switch r {
+	case "", CacheRetentionNone, CacheRetentionShort, CacheRetentionLong:
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveCacheRetention 按 model.PromptCache 能力解析生效的缓存保留策略，超限时安全降级并返回可见诊断。
+// 双零 ModelPromptCache 视为未声明（未知）原样透传；仅声明长缓存时不会将 short 静默升级为更贵的 long。
+func ResolveCacheRetention(model *Model, retention CacheRetention) (CacheRetention, *Diagnostic) {
+	if model == nil || retention == "" || retention == CacheRetentionNone {
+		return retention, nil
+	}
+	hasShort := model.PromptCache.Short > 0
+	hasLong := model.PromptCache.Long > 0
+	if !hasShort && !hasLong {
+		return retention, nil
+	}
+	switch retention {
+	case CacheRetentionLong:
+		if hasLong {
+			return CacheRetentionLong, nil
+		}
+		return CacheRetentionShort, &Diagnostic{
+			Code: DiagnosticCodeCacheRetentionDowngraded,
+			Message: fmt.Sprintf(
+				"ai: model %q does not declare long prompt cache support; downgraded cache retention from %q to %q",
+				model.ID, CacheRetentionLong, CacheRetentionShort,
+			),
+		}
+	case CacheRetentionShort:
+		if hasShort {
+			return CacheRetentionShort, nil
+		}
+		return CacheRetentionNone, &Diagnostic{
+			Code: DiagnosticCodeCacheRetentionDowngraded,
+			Message: fmt.Sprintf(
+				"ai: model %q does not declare short prompt cache support; downgraded cache retention from %q to %q",
+				model.ID, CacheRetentionShort, CacheRetentionNone,
+			),
+		}
+	default:
+		return retention, nil
+	}
+}
+
 // ValidateStreamRequest 校验单次模型调用的基础参数合法性与 JSON 结构。
 // 校验失败统一返回 *ModelsError{Code: ModelsErrorValidation, Retryable: false}。
 func ValidateStreamRequest(model *Model, reqCtx RequestContext, opts StreamOptions) error {
@@ -105,12 +157,16 @@ func ValidateStreamRequest(model *Model, reqCtx RequestContext, opts StreamOptio
 			Message: fmt.Sprintf("ai: unsupported transport %q", opts.Transport.Mode),
 		}
 	}
-	switch opts.Cache.Retention {
-	case "", CacheRetentionNone, CacheRetentionShort, CacheRetentionLong:
-	default:
+	if !ValidCacheRetention(opts.Cache.Retention) {
 		return &ModelsError{
 			Code:    ModelsErrorValidation,
 			Message: fmt.Sprintf("ai: invalid cache retention %q", opts.Cache.Retention),
+		}
+	}
+	if model.PromptCache.Short < 0 || model.PromptCache.Long < 0 {
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: "ai: model promptCache duration must be non-negative",
 		}
 	}
 	if !isStandardThinkingLevel(opts.Generation.ThinkingLevel) && !isMappedThinkingTarget(model, opts.Generation.ThinkingLevel) {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -337,5 +338,241 @@ func TestAnthropicContextOverflowAndNonOverflowErrors(t *testing.T) {
 				t.Fatalf("expected OnResponse to preserve untruncated body, got len=%d", len(respCopy))
 			}
 		})
+	}
+}
+
+func minimalAnthropicSSE() string {
+	return "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":0}}}` + "\n\n" +
+		"event: content_block_start\ndata: " + `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+		"event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}` + "\n\n" +
+		"event: message_stop\ndata: " + `{"type":"message_stop"}` + "\n\n"
+}
+
+func captureAnthropicRequest(t *testing.T, mdl *ai.Model, reqCtx ai.RequestContext, retention ai.CacheRetention) (map[string]json.RawMessage, *ai.AssistantMessage) {
+	t.Helper()
+	var gotBody map[string]json.RawMessage
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			return sseResponse(minimalAnthropicSSE()), nil
+		}),
+	}
+	msg, err := anthropic.New(anthropic.WithHTTPClient(client)).Stream(mdl, reqCtx, ai.StreamOptions{
+		Ctx: context.Background(), APIKey: "sk-ant-test", Cache: ai.CacheOptions{Retention: retention},
+	}).Result()
+	if err != nil {
+		t.Fatalf("Result error: %v", err)
+	}
+	return gotBody, msg
+}
+
+func TestAnthropicPromptCachingBreakpointsAndTTL(t *testing.T) {
+	baseTools := []ai.Tool{
+		{Name: "alpha", Description: "first", Parameters: json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}}}`)},
+		{Name: "beta", Description: "second", Parameters: json.RawMessage(`{"type":"object","properties":{"b":{"type":"number"}}}`)},
+	}
+	baseMsgs := []ai.Message{
+		ai.NewUserText("first turn"),
+		&ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: "reply"}}},
+		ai.NewUserText("second turn"),
+	}
+	fullCtx := ai.RequestContext{System: ai.SystemState{Text: "sys", Tools: baseTools}, Messages: baseMsgs}
+
+	assertCC := func(t *testing.T, got any, wantTTL string, wantPresent bool) {
+		t.Helper()
+		if !wantPresent {
+			if got != nil {
+				t.Fatalf("expected no cache_control, got %v", got)
+			}
+			return
+		}
+		cc, ok := got.(map[string]any)
+		if !ok || cc["type"] != "ephemeral" {
+			t.Fatalf("cache_control = %v, want ephemeral", got)
+		}
+		if wantTTL == "" {
+			if _, hasTTL := cc["ttl"]; hasTTL {
+				t.Fatalf("cache_control = %v, want no ttl", cc)
+			}
+		} else if cc["ttl"] != wantTTL {
+			t.Fatalf("cache_control.ttl = %v, want %q", cc["ttl"], wantTTL)
+		}
+	}
+
+	cases := []struct {
+		name           string
+		promptCache    ai.ModelPromptCache
+		retention      ai.CacheRetention
+		reqCtx         ai.RequestContext
+		wantPresent    bool
+		wantTTL        string
+		wantToolCC     bool
+		wantSysCC      bool
+		wantMsgIdx     int // -1 表示不期望任何消息含 cache_control
+		wantBlockIdx   int
+		wantDowngraded bool
+	}{
+		{name: "none", retention: ai.CacheRetentionNone, reqCtx: fullCtx, wantMsgIdx: -1},
+		{name: "empty", retention: "", reqCtx: fullCtx, wantMsgIdx: -1},
+		{name: "short 3 breakpoints", retention: ai.CacheRetentionShort, reqCtx: fullCtx, wantPresent: true, wantToolCC: true, wantSysCC: true, wantMsgIdx: 2},
+		{name: "long 1h 3 breakpoints", retention: ai.CacheRetentionLong, reqCtx: fullCtx, wantPresent: true, wantTTL: "1h", wantToolCC: true, wantSysCC: true, wantMsgIdx: 2},
+		{name: "short-only downgrades long", promptCache: ai.ModelPromptCache{Short: 5 * time.Minute}, retention: ai.CacheRetentionLong, reqCtx: fullCtx, wantPresent: true, wantToolCC: true, wantSysCC: true, wantMsgIdx: 2, wantDowngraded: true},
+		{
+			name: "skips trailing thinking and redacted_thinking to prior message", retention: ai.CacheRetentionLong,
+			reqCtx: ai.RequestContext{
+				System: ai.SystemState{Text: "sys"},
+				Messages: []ai.Message{
+					ai.NewUserText("q"),
+					&ai.AssistantMessage{Content: []ai.Content{
+						ai.ThinkingContent{Thinking: "internal", Signature: "s1"},
+						ai.ThinkingContent{Signature: "enc", Redacted: true},
+					}},
+				},
+			},
+			wantPresent: true, wantTTL: "1h", wantSysCC: true, wantMsgIdx: 0,
+		},
+		{
+			name: "skips trailing thinking within same message onto text", retention: ai.CacheRetentionShort,
+			reqCtx: ai.RequestContext{
+				System: ai.SystemState{Text: "sys"},
+				Messages: []ai.Message{
+					ai.NewUserText("q"),
+					&ai.AssistantMessage{Content: []ai.Content{ai.TextContent{Text: "visible"}, ai.ThinkingContent{Thinking: "after", Signature: "s3"}}},
+				},
+			},
+			wantPresent: true, wantSysCC: true, wantMsgIdx: 1,
+		},
+		{name: "empty tools and system still mark message", retention: ai.CacheRetentionShort, reqCtx: ai.RequestContext{Messages: []ai.Message{ai.NewUserText("only")}}, wantPresent: true, wantMsgIdx: 0},
+		{
+			name: "only thinking messages skip breakpoint safely", retention: ai.CacheRetentionShort,
+			reqCtx:      ai.RequestContext{System: ai.SystemState{Text: "sys"}, Messages: []ai.Message{&ai.AssistantMessage{Content: []ai.Content{ai.ThinkingContent{Thinking: "only", Signature: "s"}}}}},
+			wantPresent: true, wantSysCC: true, wantMsgIdx: -1,
+		},
+		{
+			name: "marks trailing merged tool_result", retention: ai.CacheRetentionLong,
+			reqCtx: ai.RequestContext{
+				System: ai.SystemState{Text: "sys", Tools: baseTools},
+				Messages: []ai.Message{
+					ai.NewUserText("run"),
+					&ai.AssistantMessage{Content: []ai.Content{
+						ai.ToolCall{ID: "tc_1", Name: "alpha", Arguments: json.RawMessage(`{"a":"1"}`)},
+						ai.ToolCall{ID: "tc_2", Name: "beta", Arguments: json.RawMessage(`{"b":2}`)},
+					}},
+					&ai.ToolResultMessage{ToolCallID: "tc_1", Content: []ai.Content{ai.TextContent{Text: "r1"}}},
+					&ai.ToolResultMessage{ToolCallID: "tc_2", Content: []ai.Content{ai.TextContent{Text: "r2"}}},
+				},
+			},
+			wantPresent: true, wantTTL: "1h", wantToolCC: true, wantSysCC: true, wantMsgIdx: 2, wantBlockIdx: 1,
+		},
+		{
+			name: "skips trailing thinking onto assistant tool_use", retention: ai.CacheRetentionShort,
+			reqCtx: ai.RequestContext{
+				System: ai.SystemState{Text: "sys"},
+				Messages: []ai.Message{
+					ai.NewUserText("call"),
+					&ai.AssistantMessage{Content: []ai.Content{
+						ai.ToolCall{ID: "tc_1", Name: "alpha", Arguments: json.RawMessage(`{"a":"x"}`)},
+						ai.ThinkingContent{Thinking: "after", Signature: "st"},
+					}},
+				},
+			},
+			wantPresent: true, wantSysCC: true, wantMsgIdx: 1,
+		},
+		{
+			name: "marks trailing user image", retention: ai.CacheRetentionLong,
+			reqCtx: ai.RequestContext{
+				System: ai.SystemState{Text: "sys"},
+				Messages: []ai.Message{&ai.UserMessage{Content: []ai.Content{
+					ai.TextContent{Text: "inspect"},
+					ai.ImageContent{Data: []byte{0x89, 0x50, 0x4e, 0x47}, MIMEType: "image/png"},
+				}}},
+			},
+			wantPresent: true, wantTTL: "1h", wantSysCC: true, wantMsgIdx: 0, wantBlockIdx: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mdl := &ai.Model{
+				BaseModel:   ai.BaseModel{ID: "claude-sonnet-4-20250514", Provider: "anthropic", API: ai.APIAnthropicMessages, BaseURL: "https://api.anthropic.com"},
+				PromptCache: tc.promptCache,
+			}
+			rawBody, msg := captureAnthropicRequest(t, mdl, tc.reqCtx, tc.retention)
+
+			var tools, sysBlocks, msgs []map[string]any
+			_ = json.Unmarshal(rawBody["tools"], &tools)
+			_ = json.Unmarshal(rawBody["system"], &sysBlocks)
+			_ = json.Unmarshal(rawBody["messages"], &msgs)
+
+			if tc.wantPresent && tc.wantToolCC && len(tools) == 0 {
+				t.Fatalf("expected non-empty tools, got %s", rawBody["tools"])
+			}
+			for i, tm := range tools {
+				assertCC(t, tm["cache_control"], tc.wantTTL, tc.wantPresent && tc.wantToolCC && i == len(tools)-1)
+			}
+			if tc.wantPresent && tc.wantSysCC && len(sysBlocks) == 0 {
+				t.Fatalf("expected non-empty system, got %s", rawBody["system"])
+			}
+			for i, sb := range sysBlocks {
+				assertCC(t, sb["cache_control"], tc.wantTTL, tc.wantPresent && tc.wantSysCC && i == len(sysBlocks)-1)
+			}
+
+			msgHits := 0
+			for mi, mm := range msgs {
+				for bi, rawBlk := range mm["content"].([]any) {
+					bm := rawBlk.(map[string]any)
+					if bm["type"] == "thinking" || bm["type"] == "redacted_thinking" {
+						if bm["cache_control"] != nil {
+							t.Fatalf("thinking block at msg[%d][%d] carries cache_control: %v", mi, bi, bm)
+						}
+						continue
+					}
+					wantHere := tc.wantPresent && mi == tc.wantMsgIdx && bi == tc.wantBlockIdx
+					assertCC(t, bm["cache_control"], tc.wantTTL, wantHere)
+					if wantHere {
+						msgHits++
+					}
+				}
+			}
+			if tc.wantPresent && tc.wantMsgIdx >= 0 && msgHits != 1 {
+				t.Fatalf("expected hit at msg[%d][%d], got %d hits", tc.wantMsgIdx, tc.wantBlockIdx, msgHits)
+			}
+			if tc.wantDowngraded {
+				if len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+					t.Fatalf("Diagnostics = %+v, want 1 downgrade diagnostic", msg.Diagnostics)
+				}
+			} else if len(msg.Diagnostics) != 0 {
+				t.Fatalf("unexpected Diagnostics: %+v", msg.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestAnthropicSystemAndToolsOrderStability(t *testing.T) {
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text:     "base preamble",
+			Sections: []ai.PromptSection{{Name: "rules", Text: "rule one"}, {Name: "skills", Text: "skill index"}},
+			Tools: []ai.Tool{
+				{Name: "zebra", Description: "z", Parameters: json.RawMessage(`{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"},"m":{"type":"boolean"}},"required":["z","a"]}`)},
+				{Name: "alpha", Description: "a", Parameters: json.RawMessage(`{"type":"object","properties":{"k2":{"type":"string"},"k1":{"type":"string"}}}`)},
+			},
+		},
+		Messages: []ai.Message{ai.NewUserText("ping")},
+	}
+	mdl := &ai.Model{BaseModel: ai.BaseModel{ID: "claude-sonnet-4-20250514", Provider: "anthropic", API: ai.APIAnthropicMessages, BaseURL: "https://api.anthropic.com"}}
+
+	var firstSys, firstTools string
+	for i := range 20 {
+		gotBody, _ := captureAnthropicRequest(t, mdl, reqCtx, ai.CacheRetentionLong)
+		curSys, curTools := string(gotBody["system"]), string(gotBody["tools"])
+		if i == 0 {
+			firstSys, firstTools = curSys, curTools
+		} else if curSys != firstSys || curTools != firstTools {
+			t.Fatalf("iter %d drifted:\nsys=%s\ntools=%s", i, curSys, curTools)
+		}
 	}
 }

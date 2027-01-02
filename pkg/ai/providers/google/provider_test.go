@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/google"
@@ -276,6 +277,53 @@ func TestGoogleContextOverflowAndNonOverflowErrors(t *testing.T) {
 			diag := partial.Diagnostics[0]
 			if diag.Overflow != tc.wantOverflow || diag.Code != string(tc.wantCode) {
 				t.Fatalf("Diagnostic = %+v, want Overflow=%v Code=%q", diag, tc.wantOverflow, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestGoogleCacheDowngradeConsistencyAndImplicitCacheUsage(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			sse := "data: " + `{"responseId":"resp_cache","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"cached ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"candidatesTokenCount":50,"totalTokenCount":1050}}` + "\n\n"
+			return sseResponse(sse), nil
+		}),
+	}
+	p := google.New(google.WithHTTPClient(client))
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+	mdl := &ai.Model{
+		BaseModel: ai.BaseModel{
+			ID:       "gemini-2.5-pro",
+			Provider: "google",
+			API:      ai.APIGoogleGenAI,
+			BaseURL:  "https://generativelanguage.googleapis.com",
+		},
+		PromptCache: ai.ModelPromptCache{Short: 5 * time.Minute},
+	}
+	reqCtx := ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}}
+	opts := ai.StreamOptions{
+		Ctx:    context.Background(),
+		APIKey: "AIza-test",
+		Cache:  ai.CacheOptions{Retention: ai.CacheRetentionLong},
+	}
+
+	for _, tc := range []struct {
+		name string
+		call func() *ai.AssistantMessageEventStream
+	}{
+		{name: "direct Provider.Stream", call: func() *ai.AssistantMessageEventStream { return p.Stream(mdl, reqCtx, opts) }},
+		{name: "Models.StreamSimple", call: func() *ai.AssistantMessageEventStream { return models.StreamSimple(mdl, reqCtx, opts) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := tc.call().Result()
+			if err != nil {
+				t.Fatalf("Result error: %v", err)
+			}
+			if msg.Usage.Input != 600 || msg.Usage.CacheRead != 400 || msg.Usage.Output != 50 {
+				t.Fatalf("unexpected implicit cache usage: %+v", msg.Usage)
+			}
+			if len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+				t.Fatalf("Diagnostics = %+v, want exactly 1 %q diagnostic", msg.Diagnostics, ai.DiagnosticCodeCacheRetentionDowngraded)
 			}
 		})
 	}

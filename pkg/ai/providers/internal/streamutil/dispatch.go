@@ -57,7 +57,7 @@ func Dispatch(
 	}
 	tr, ok := translators[api]
 	if !ok {
-		return RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *Emitter) {
+		return RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *Emitter, _ ai.StreamOptions) {
 			emitter.Fail(ctx, &ai.ModelsError{
 				Code:    ai.ModelsErrorValidation,
 				Message: fmt.Sprintf("%s: unsupported API %q", providerID, api),
@@ -67,12 +67,12 @@ func Dispatch(
 	return tr.Stream(model, reqCtx, opts)
 }
 
-// RunStream 统一管理异步事件流创建、消费端关闭监听与基础请求参数校验。
+// RunStream 统一管理异步事件流创建、消费端关闭监听、基础请求参数校验与模型缓存能力降级。
 func RunStream(
 	model *ai.Model,
 	reqCtx ai.RequestContext,
 	opts ai.StreamOptions,
-	fn func(ctx context.Context, emitter *Emitter),
+	fn func(ctx context.Context, emitter *Emitter, opts ai.StreamOptions),
 ) *ai.AssistantMessageEventStream {
 	outStream, sink := ai.NewAssistantMessageEventStream()
 	go func() {
@@ -96,7 +96,12 @@ func RunStream(
 			emitter.Fail(ctx, err, ai.Usage{})
 			return
 		}
-		fn(ctx, emitter)
+		effectiveRetention, diag := ai.ResolveCacheRetention(model, opts.Cache.Retention)
+		opts.Cache.Retention = effectiveRetention
+		if diag != nil {
+			emitter.AddDiagnostic(*diag)
+		}
+		fn(ctx, emitter, opts)
 	}()
 	return outStream
 }

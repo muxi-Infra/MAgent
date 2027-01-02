@@ -1,9 +1,14 @@
 package openai
 
 import (
+	"fmt"
+	"net/url"
+	"os"
 	"strings"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
+	"github.com/muxi-Infra/MAgent/pkg/ai/providers/internal/streamutil"
+	"github.com/openai/openai-go/option"
 )
 
 // 本文件承载 OpenAI 兼容端点的方言开关
@@ -122,4 +127,97 @@ func orDefault(v *bool, def bool) *bool {
 		return v
 	}
 	return &def
+}
+
+// cacheRequestPolicy 收口 OpenAI Chat Completions 与 Responses 共用的缓存请求参数决策。
+type cacheRequestPolicy struct {
+	sendKey        bool
+	retentionValue string // "" 或 "24h"
+	diagnostic     *ai.Diagnostic
+}
+
+func resolveCacheRequestPolicy(model *ai.Model, opts ai.StreamOptions, compat Compat) cacheRequestPolicy {
+	if opts.Cache.Retention == ai.CacheRetentionNone {
+		return cacheRequestPolicy{}
+	}
+
+	resolvedBase := strings.TrimSpace(streamutil.ResolveBaseURL(model, opts, "OPENAI_BASE_URL"))
+	if resolvedBase == "" {
+		// 对齐 openai-go DefaultClientOptions 对进程级 OPENAI_BASE_URL 的兜底解析，避免误把第三方网关当成官方端点。
+		resolvedBase = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
+	}
+	endpointSupportsCache := false
+	switch compat.PromptCacheKeyMode {
+	case PromptCacheKeyEnabled:
+		endpointSupportsCache = true
+	case PromptCacheKeyDisabled:
+		endpointSupportsCache = false
+	default: // PromptCacheKeyAuto: 仅对确认支持的 OpenAI 官方端点默认发送
+		endpointSupportsCache = isOfficialOpenAIEndpoint(resolvedBase)
+	}
+
+	switch opts.Cache.Retention {
+	case ai.CacheRetentionLong:
+		if endpointSupportsCache {
+			return cacheRequestPolicy{
+				sendKey:        opts.SessionID != "",
+				retentionValue: "24h",
+			}
+		}
+		target := sanitizeEndpointForDiagnostic(resolvedBase)
+		return cacheRequestPolicy{
+			diagnostic: &ai.Diagnostic{
+				Code: ai.DiagnosticCodeCacheRetentionDowngraded,
+				Message: fmt.Sprintf(
+					"openai: prompt_cache_retention=%q is not supported for endpoint %q (prompt_cache_key_mode=%s); downgraded to default",
+					"24h", target, compat.PromptCacheKeyMode,
+				),
+			},
+		}
+	default: // "" 或 short：沿用默认短期缓存，不发送可能被兼容网关拒收的 prompt_cache_retention
+		return cacheRequestPolicy{
+			sendKey: endpointSupportsCache && opts.SessionID != "",
+		}
+	}
+}
+
+func isOfficialOpenAIEndpoint(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return (scheme == "http" || scheme == "https") && strings.EqualFold(u.Hostname(), "api.openai.com")
+}
+
+// sanitizeEndpointForDiagnostic 剥离 URL 中的凭据、查询参数与片段，避免降级诊断随会话落盘泄露敏感信息。
+func sanitizeEndpointForDiagnostic(raw string) string {
+	if raw == "" {
+		return "default"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid-url>"
+	}
+	clean := url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+		Path:   u.Path,
+	}
+	return clean.String()
+}
+
+func buildCacheRequestOptions(model *ai.Model, opts ai.StreamOptions, compat Compat) ([]option.RequestOption, *ai.Diagnostic) {
+	policy := resolveCacheRequestPolicy(model, opts, compat)
+	var extraOpts []option.RequestOption
+	if policy.sendKey {
+		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", opts.SessionID))
+	}
+	if policy.retentionValue != "" {
+		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_retention", policy.retentionValue))
+	}
+	return extraOpts, policy.diagnostic
 }

@@ -50,13 +50,14 @@ func TestNormalizeOptions(t *testing.T) {
 func TestInvalidOptions(t *testing.T) {
 	negative := -1
 	for name, change := range map[string]func(*Options){
-		"missing models":   func(o *Options) { o.Models = nil },
-		"missing model":    func(o *Options) { o.Model = nil },
-		"missing store":    func(o *Options) { o.Store = nil },
-		"negative tokens":  func(o *Options) { o.Compaction = &CompactionPolicy{KeepRecentTokens: -1} },
-		"negative context": func(o *Options) { o.Context = &ContextPolicy{OffloadThresholdChars: -1} },
-		"invalid ratio":    func(o *Options) { o.Context = &ContextPolicy{PruneTriggerRatio: 1.0} },
-		"negative retries": func(o *Options) { o.Retry = &RetryPolicy{MaxRunRetries: &negative} },
+		"missing models":          func(o *Options) { o.Models = nil },
+		"missing model":           func(o *Options) { o.Model = nil },
+		"missing store":           func(o *Options) { o.Store = nil },
+		"negative tokens":         func(o *Options) { o.Compaction = &CompactionPolicy{KeepRecentTokens: -1} },
+		"negative context":        func(o *Options) { o.Context = &ContextPolicy{OffloadThresholdChars: -1} },
+		"invalid ratio":           func(o *Options) { o.Context = &ContextPolicy{PruneTriggerRatio: 1.0} },
+		"negative retries":        func(o *Options) { o.Retry = &RetryPolicy{MaxRunRetries: &negative} },
+		"invalid cache retention": func(o *Options) { o.StreamDefaults.Cache.Retention = ai.CacheRetention("medium") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts := testOptions()

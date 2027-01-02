@@ -42,8 +42,8 @@ func NewTranslator(opts ...Option) *Translator {
 
 // Stream 执行 Google Gemini 协议流式调用。
 func (t *Translator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
-		t.runStream(ctx, emitter, model, reqCtx, opts)
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter, resolvedOpts ai.StreamOptions) {
+		t.runStream(ctx, emitter, model, reqCtx, resolvedOpts)
 	})
 }
 

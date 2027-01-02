@@ -308,6 +308,15 @@ func (e *Emitter) StatusTracker() *StatusTracker {
 	return &e.statusTracker
 }
 
+// AddDiagnostic 记录单次调用过程中产生的非致命诊断信息（如缓存策略降级），
+// 并在流正常结束（Done）或异常失败（Fail）时一并输出到 AssistantMessage.Diagnostics。
+func (e *Emitter) AddDiagnostic(d ai.Diagnostic) {
+	if e.stopped {
+		return
+	}
+	e.partial.Diagnostics = append(e.partial.Diagnostics, d)
+}
+
 // Fail 关闭已产出块并按契约发送 StreamErrorEvent，同时将错误归一化为 *ai.ModelsError。
 func (e *Emitter) Fail(ctx context.Context, err error, usage ai.Usage) {
 	e.FailWithDetail(ctx, err, ErrorDetail{}, usage)

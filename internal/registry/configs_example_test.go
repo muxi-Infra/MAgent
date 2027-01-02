@@ -2,7 +2,9 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -97,5 +99,52 @@ func TestAppExampleYAML(t *testing.T) {
 	}
 	if _, err := mcp.FormatToolName("order_api", "get_order"); err != nil {
 		t.Fatalf("invalid example mcp tool name: %v", err)
+	}
+}
+
+func TestRegistryCacheRetentionValidation(t *testing.T) {
+	startWithYAML := func(appID, body string) (*testRig, error) {
+		p := filepath.Join(t.TempDir(), appID+".yaml")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rig := newTestRig(t, func(d *RegistryDependencies) {
+			d.Config.ModelsFile = "../../configs/models.yaml"
+			d.Config.DefaultProvider = "mu-xi"
+			d.Config.DefaultModel = "glm-5.3-flash"
+			d.Config.Providers = map[string]config.ProviderConfig{
+				"mu-xi": {API: "openai-completions", BaseURL: "https://llm-gw.internal/v1", APIKey: "test-gw-key", DefaultContextWindow: 128000, DefaultMaxTokens: 16384},
+			}
+			d.Config.Apps = []config.DeclaredAppConfig{{
+				AppID: appID, Name: appID, Token: "tok-" + appID,
+				AllowedModels: []string{"mu-xi/glm-5.3-flash"},
+				Config:        config.DeclaredAppSourceConfig{Mode: "file", File: p},
+			}}
+		})
+		return rig, rig.reg.Start(context.Background())
+	}
+
+	if _, err := startWithYAML("bad-app", "profiles:\n  helper:\n    cacheRetention: medium\n    systemPrompt: hi\n"); !errors.Is(err, ErrConfigValidation) {
+		t.Fatalf("expected ErrConfigValidation for invalid cacheRetention, got: %v", err)
+	}
+
+	rig, err := startWithYAML("ok-app", `profiles:
+  p_empty: { systemPrompt: hi }
+  p_none:  { cacheRetention: none,  systemPrompt: hi }
+  p_short: { cacheRetention: short, systemPrompt: hi }
+  p_long:  { cacheRetention: long,  systemPrompt: hi }
+`)
+	if err != nil {
+		t.Fatalf("valid cacheRetention config failed to start: %v", err)
+	}
+	rt, release, err := rig.reg.AcquireRuntime("ok-app")
+	if err != nil {
+		t.Fatalf("AcquireRuntime(ok-app): %v", err)
+	}
+	defer release()
+	for name, want := range map[string]string{"p_empty": "", "p_none": "none", "p_short": "short", "p_long": "long"} {
+		if prof, ok := rt.Profile(name); !ok || string(prof.CacheRetention) != want {
+			t.Fatalf("profile %s CacheRetention = %q (ok=%v), want %q", name, prof.CacheRetention, ok, want)
+		}
 	}
 }

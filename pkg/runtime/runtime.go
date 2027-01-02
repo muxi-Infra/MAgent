@@ -290,6 +290,9 @@ func (r *Runtime) compileProfile(profile *AgentProfile) (*compiledProfile, error
 	if !validThinkingLevel(profile.ThinkingLevel) {
 		return nil, fmt.Errorf("%w: invalid thinking level %q", ErrInvalidConfig, profile.ThinkingLevel)
 	}
+	if !ai.ValidCacheRetention(profile.CacheRetention) {
+		return nil, fmt.Errorf("%w: invalid cache retention %q", ErrInvalidConfig, profile.CacheRetention)
+	}
 	if profile.MaxTurns < 0 || profile.MaxToolCalls < 0 {
 		return nil, fmt.Errorf("%w: negative limit for profile %q", ErrInvalidConfig, profile.Name)
 	}

@@ -16,15 +16,16 @@ import (
 
 // 类型别名：pkg/session 不建立第二套工具、思考级别、错误或视图契约。
 type (
-	ThinkingLevel = ai.ThinkingLevel
-	Tool          = agent.Tool
-	ToolCall      = agent.ToolCall
-	ToolResult    = agent.ToolResult
-	PartialResult = agent.PartialResult
-	RunErrorKind  = agent.RunErrorKind
-	RunError      = agent.RunError
-	Entries       = store.Entries
-	TreeNode      = store.TreeNode
+	ThinkingLevel   = ai.ThinkingLevel
+	Tool            = agent.Tool
+	ToolCall        = agent.ToolCall
+	ToolResult      = agent.ToolResult
+	PartialResult   = agent.PartialResult
+	RequestSnapshot = agent.RequestSnapshot
+	RunErrorKind    = agent.RunErrorKind
+	RunError        = agent.RunError
+	Entries         = store.Entries
+	TreeNode        = store.TreeNode
 )
 
 // Options 定义创建或恢复 Session 所需的配置与扩展插槽。
@@ -46,7 +47,8 @@ type Options struct {
 	Extensions            []Extension
 	Approver              Approver
 	MessageRoles          []MessageRole
-	BeforeNextTurn        func(ctx context.Context, turn agent.TurnSnapshot) error // 进入下一轮前的外部检查点（如日配额熔断）
+	BeforeNextTurn        func(ctx context.Context, turn agent.TurnSnapshot) error                // 进入下一轮前的外部检查点（如日配额熔断）
+	PrepareRequest        func(ctx context.Context, req RequestSnapshot) (RequestSnapshot, error) // 单次模型请求前覆盖参数（如缓存策略）
 
 	// 模型调用默认参数与凭证
 	StreamDefaults agent.StreamDefaults
@@ -151,6 +153,9 @@ func normalizeOptions(opts Options) (Options, error) {
 	case "", agent.QueueAll, agent.QueueOneAtATime:
 	default:
 		return Options{}, fmt.Errorf("%w: invalid follow-up mode %q", ErrInvalidOptions, opts.FollowUpMode)
+	}
+	if !ai.ValidCacheRetention(opts.StreamDefaults.Cache.Retention) {
+		return Options{}, fmt.Errorf("%w: invalid cache retention %q", ErrInvalidOptions, opts.StreamDefaults.Cache.Retention)
 	}
 	opts.StreamDefaults = cloneStreamDefaults(opts.StreamDefaults)
 	opts.ProviderEnv = maps.Clone(opts.ProviderEnv)

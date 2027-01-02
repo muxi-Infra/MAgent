@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/openai"
@@ -631,6 +632,159 @@ func TestOpenAIContextOverflowAndNonOverflowErrors(t *testing.T) {
 			diag := partial.Diagnostics[0]
 			if diag.Overflow != tc.wantOverflow || diag.Code != string(tc.wantCode) {
 				t.Fatalf("Diagnostic = %+v, want Overflow=%v Code=%q", diag, tc.wantOverflow, tc.wantCode)
+			}
+		})
+	}
+}
+
+func minimalOpenAISSE(api ai.API) string {
+	if api == ai.APIOpenAIResponses {
+		return "event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-5","status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}` + "\n\n"
+	}
+	return "data: " + `{"id":"c_ok","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\n" + "data: [DONE]\n\n"
+}
+
+func captureOpenAIRequest(t *testing.T, mdl *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions, viaModels bool) (map[string]json.RawMessage, *ai.AssistantMessage) {
+	t.Helper()
+	var gotBody map[string]json.RawMessage
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotBody)
+			return sseResponse(minimalOpenAISSE(mdl.API)), nil
+		}),
+	}
+	p := openai.New(openai.WithHTTPClient(client))
+	var stream *ai.AssistantMessageEventStream
+	if viaModels {
+		stream = ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}}).StreamSimple(mdl, reqCtx, opts)
+	} else {
+		stream = p.Stream(mdl, reqCtx, opts)
+	}
+	msg, err := stream.Result()
+	if err != nil {
+		t.Fatalf("Result error: %v", err)
+	}
+	return gotBody, msg
+}
+
+func TestOpenAIPromptCachingAcrossCompletionsAndResponses(t *testing.T) {
+	const official = "https://api.openai.com/v1"
+	const proxy = "https://llmproxy.muxixyz.com/v1"
+	shortOnly := ai.ModelPromptCache{Short: 5 * time.Minute}
+
+	cases := []struct {
+		name           string
+		baseURL        string
+		envBaseURL     string
+		promptCache    ai.ModelPromptCache
+		sessionID      string
+		retention      ai.CacheRetention
+		wantKey        string
+		wantRetention  string
+		wantDowngraded bool
+		checkViaModels bool
+	}{
+		{name: "none official", baseURL: official, sessionID: "s-none", retention: ai.CacheRetentionNone},
+		{name: "empty official", baseURL: official, sessionID: "s-empty", wantKey: "s-empty"},
+		{name: "short official", baseURL: official, sessionID: "s-short", retention: ai.CacheRetentionShort, wantKey: "s-short"},
+		{name: "long official", baseURL: official, sessionID: "s-long", retention: ai.CacheRetentionLong, wantKey: "s-long", wantRetention: "24h"},
+		{name: "long official without SessionID", baseURL: official, retention: ai.CacheRetentionLong, wantRetention: "24h"},
+		{name: "empty third-party", baseURL: "https://api.deepseek.com/v1", sessionID: "s-3p"},
+		{name: "short third-party", baseURL: "https://api.deepseek.com/v1", sessionID: "s-3p", retention: ai.CacheRetentionShort},
+		{name: "long third-party downgrades", baseURL: proxy, sessionID: "s-3p", retention: ai.CacheRetentionLong, wantDowngraded: true},
+		{name: "long third-party env downgrades", envBaseURL: "https://gateway.internal.example/v1", sessionID: "s-env", retention: ai.CacheRetentionLong, wantDowngraded: true},
+		{name: "short-only official downgrades once", baseURL: official, promptCache: shortOnly, sessionID: "s-md", retention: ai.CacheRetentionLong, wantKey: "s-md", wantDowngraded: true, checkViaModels: true},
+		{name: "short-only third-party downgrades once", baseURL: proxy, promptCache: shortOnly, sessionID: "s-md3", retention: ai.CacheRetentionLong, wantDowngraded: true, checkViaModels: true},
+	}
+
+	assertField := func(t *testing.T, body map[string]json.RawMessage, field, want string) {
+		t.Helper()
+		raw, exists := body[field]
+		if want == "" {
+			if exists {
+				t.Fatalf("unexpected %s=%s", field, raw)
+			}
+			return
+		}
+		var got string
+		if !exists || json.Unmarshal(raw, &got) != nil || got != want {
+			t.Fatalf("%s = %s, want %q", field, raw, want)
+		}
+	}
+
+	for _, api := range []ai.API{ai.APIOpenAICompletions, ai.APIOpenAIResponses} {
+		for _, tc := range cases {
+			t.Run(string(api)+"/"+tc.name, func(t *testing.T) {
+				mdl := &ai.Model{
+					BaseModel:   ai.BaseModel{ID: "gpt-5", Provider: "openai", API: api, BaseURL: tc.baseURL},
+					PromptCache: tc.promptCache,
+				}
+				var env map[string]string
+				if tc.envBaseURL != "" {
+					env = map[string]string{"OPENAI_BASE_URL": tc.envBaseURL}
+				}
+				opts := ai.StreamOptions{
+					Ctx: context.Background(), APIKey: "sk-test", SessionID: tc.sessionID,
+					Cache: ai.CacheOptions{Retention: tc.retention}, Transport: ai.TransportOptions{Env: env},
+				}
+				reqCtx := ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}}
+
+				paths := []bool{false}
+				if tc.checkViaModels {
+					paths = append(paths, true)
+				}
+				for _, viaModels := range paths {
+					gotBody, msg := captureOpenAIRequest(t, mdl, reqCtx, opts, viaModels)
+					assertField(t, gotBody, "prompt_cache_key", tc.wantKey)
+					assertField(t, gotBody, "prompt_cache_retention", tc.wantRetention)
+					if tc.wantDowngraded {
+						if len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+							t.Fatalf("viaModels=%v Diagnostics = %+v, want 1 downgrade diagnostic", viaModels, msg.Diagnostics)
+						}
+					} else if len(msg.Diagnostics) != 0 {
+						t.Fatalf("viaModels=%v unexpected Diagnostics: %+v", viaModels, msg.Diagnostics)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAISystemAndToolsOrderStability(t *testing.T) {
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text:     "base preamble",
+			Sections: []ai.PromptSection{{Name: "rules", Text: "rule one"}, {Name: "skills", Text: "skill index"}},
+			Tools: []ai.Tool{
+				{Name: "zebra", Description: "z", Parameters: json.RawMessage(`{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"},"m":{"type":"boolean"}},"required":["z","a"]}`)},
+				{Name: "alpha", Description: "a", Parameters: json.RawMessage(`{"type":"object","properties":{"k2":{"type":"string"},"k1":{"type":"string"}}}`)},
+			},
+		},
+		Messages: []ai.Message{ai.NewUserText("ping")},
+	}
+	opts := ai.StreamOptions{Ctx: context.Background(), APIKey: "sk-test", SessionID: "sess-stable", Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong}}
+
+	for _, api := range []ai.API{ai.APIOpenAICompletions, ai.APIOpenAIResponses} {
+		t.Run(string(api), func(t *testing.T) {
+			mdl := &ai.Model{BaseModel: ai.BaseModel{ID: "gpt-5", Provider: "openai", API: api, BaseURL: "https://api.openai.com/v1"}}
+			var firstSys, firstTools string
+			for i := range 20 {
+				gotBody, _ := captureOpenAIRequest(t, mdl, reqCtx, opts, false)
+				curSys := string(gotBody["instructions"])
+				if api == ai.APIOpenAICompletions {
+					var msgs []json.RawMessage
+					_ = json.Unmarshal(gotBody["messages"], &msgs)
+					if len(msgs) > 0 {
+						curSys = string(msgs[0])
+					}
+				}
+				curTools := string(gotBody["tools"])
+				if i == 0 {
+					firstSys, firstTools = curSys, curTools
+				} else if curSys != firstSys || curTools != firstTools {
+					t.Fatalf("iter %d drifted:\nsys=%s\ntools=%s", i, curSys, curTools)
+				}
 			}
 		})
 	}

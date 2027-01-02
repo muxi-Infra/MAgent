@@ -43,8 +43,8 @@ func NewTranslator(opts ...Option) *Translator {
 
 // Stream 执行 Anthropic Messages 协议流式调用。
 func (t *Translator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
-		t.runStream(ctx, emitter, model, reqCtx, opts)
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter, resolvedOpts ai.StreamOptions) {
+		t.runStream(ctx, emitter, model, reqCtx, resolvedOpts)
 	})
 }
 
@@ -215,12 +215,18 @@ func buildMessageParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Strea
 		Messages:  msgs,
 	}
 
+	cacheControl, enableCache := buildCacheControl(opts.Cache.Retention)
+
 	if sysText := reqCtx.System.FullText(); sysText != "" {
 		sysBlock := sdk.TextBlockParam{Text: sysText}
-		if opts.Cache.Retention != "" && opts.Cache.Retention != ai.CacheRetentionNone {
-			sysBlock.CacheControl = sdk.NewCacheControlEphemeralParam()
+		if enableCache {
+			sysBlock.CacheControl = cacheControl
 		}
 		params.System = []sdk.TextBlockParam{sysBlock}
+	}
+
+	if enableCache {
+		applyMessageCacheBreakpoint(params.Messages, cacheControl)
 	}
 
 	if opts.Generation.Temperature != nil {
@@ -269,10 +275,64 @@ func buildMessageParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Strea
 			}
 			tools = append(tools, sdk.ToolUnionParam{OfTool: &tp})
 		}
+		if enableCache {
+			if last := tools[len(tools)-1].OfTool; last != nil {
+				last.CacheControl = cacheControl
+			}
+		}
 		params.Tools = tools
 	}
 
 	return params, nil
+}
+
+// buildCacheControl 将生效的 CacheRetention 映射为 Anthropic ephemeral cache_control 参数。
+// short 省略 ttl（沿用服务端默认 5m，兼顾兼容代理），long 显式设置 1h。
+func buildCacheControl(retention ai.CacheRetention) (sdk.CacheControlEphemeralParam, bool) {
+	switch retention {
+	case ai.CacheRetentionShort:
+		return sdk.NewCacheControlEphemeralParam(), true
+	case ai.CacheRetentionLong:
+		cc := sdk.NewCacheControlEphemeralParam()
+		cc.TTL = sdk.CacheControlEphemeralTTLTTL1h
+		return cc, true
+	default:
+		return sdk.CacheControlEphemeralParam{}, false
+	}
+}
+
+// applyMessageCacheBreakpoint 从消息列表末尾向前查找最后一个可缓存内容块并打断点，
+// 跳过 Anthropic 协议禁止设置 cache_control 的 thinking / redacted_thinking 块。
+func applyMessageCacheBreakpoint(msgs []sdk.MessageParam, cc sdk.CacheControlEphemeralParam) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		for j := len(msgs[i].Content) - 1; j >= 0; j-- {
+			if setBlockCacheControl(&msgs[i].Content[j], cc) {
+				return
+			}
+		}
+	}
+}
+
+func setBlockCacheControl(block *sdk.ContentBlockParamUnion, cc sdk.CacheControlEphemeralParam) bool {
+	if block == nil {
+		return false
+	}
+	switch {
+	case block.OfText != nil:
+		block.OfText.CacheControl = cc
+		return true
+	case block.OfImage != nil:
+		block.OfImage.CacheControl = cc
+		return true
+	case block.OfToolUse != nil:
+		block.OfToolUse.CacheControl = cc
+		return true
+	case block.OfToolResult != nil:
+		block.OfToolResult.CacheControl = cc
+		return true
+	default:
+		return false
+	}
 }
 
 func convertMessages(msgs []ai.Message) ([]sdk.MessageParam, error) {

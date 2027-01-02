@@ -32,10 +32,13 @@ func streamCompletions(
 		return
 	}
 
-	params, extraOpts, err := buildCompletionParams(model, reqCtx, opts, compat)
+	params, extraOpts, cacheDiag, err := buildCompletionParams(model, reqCtx, opts, compat)
 	if err != nil {
 		emitter.Fail(ctx, err, ai.Usage{})
 		return
+	}
+	if cacheDiag != nil {
+		emitter.AddDiagnostic(*cacheDiag)
 	}
 
 	reqOpts := append(append([]option.RequestOption{}, baseOpts...), extraOpts...)
@@ -94,12 +97,12 @@ func streamCompletions(
 	emitter.Done(stopReason, rawFinish, usage)
 }
 
-func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions, compat Compat) (sdk.ChatCompletionNewParams, []option.RequestOption, error) {
+func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions, compat Compat) (sdk.ChatCompletionNewParams, []option.RequestOption, *ai.Diagnostic, error) {
 	var extraOpts []option.RequestOption
 
 	messages, msgOpts, err := convertCompletionMessages(reqCtx.System.FullText(), reqCtx.Messages, compat)
 	if err != nil {
-		return sdk.ChatCompletionNewParams{}, nil, err
+		return sdk.ChatCompletionNewParams{}, nil, nil, err
 	}
 	extraOpts = append(extraOpts, msgOpts...)
 
@@ -134,7 +137,7 @@ func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.St
 		for _, t := range reqCtx.System.Tools {
 			schemaMap, err := streamutil.DecodeToolSchema("openai", t)
 			if err != nil {
-				return sdk.ChatCompletionNewParams{}, nil, err
+				return sdk.ChatCompletionNewParams{}, nil, nil, err
 			}
 			fn := shared.FunctionDefinitionParam{
 				Name:       t.Name,
@@ -150,11 +153,10 @@ func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.St
 
 	extraOpts = append(extraOpts, applyCompletionThinking(&params, opts.Generation.ThinkingLevel, compat)...)
 
-	if shouldSendPromptCacheKey(model, opts, compat) {
-		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", opts.SessionID))
-	}
+	cacheOpts, cacheDiag := buildCacheRequestOptions(model, opts, compat)
+	extraOpts = append(extraOpts, cacheOpts...)
 
-	return params, extraOpts, nil
+	return params, extraOpts, cacheDiag, nil
 }
 
 func convertCompletionMessages(
@@ -337,21 +339,6 @@ func mapCompletionUsage(u sdk.CompletionUsage) ai.Usage {
 		CacheRead: cached,
 		Reasoning: reasoning,
 		Total:     int(u.TotalTokens),
-	}
-}
-
-func shouldSendPromptCacheKey(model *ai.Model, opts ai.StreamOptions, compat Compat) bool {
-	if opts.SessionID == "" {
-		return false
-	}
-	switch compat.PromptCacheKeyMode {
-	case PromptCacheKeyEnabled:
-		return true
-	case PromptCacheKeyDisabled:
-		return false
-	default: // PromptCacheKeyAuto: 仅对确认支持的 OpenAI 官方端点默认发送
-		base := strings.ToLower(strings.TrimSpace(model.BaseURL))
-		return base == "" || strings.Contains(base, "api.openai.com")
 	}
 }
 

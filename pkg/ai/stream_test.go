@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
@@ -358,6 +359,22 @@ func TestValidateStreamRequest(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "negative model promptCache short",
+			model: &ai.Model{
+				BaseModel:   baseModel.BaseModel,
+				PromptCache: ai.ModelPromptCache{Short: -time.Second},
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative model promptCache long",
+			model: &ai.Model{
+				BaseModel:   baseModel.BaseModel,
+				PromptCache: ai.ModelPromptCache{Long: -time.Minute},
+			},
+			wantErr: true,
+		},
+		{
 			name:  "invalid thinking level",
 			model: baseModel,
 			opts: ai.StreamOptions{
@@ -564,4 +581,233 @@ func TestModelsStreamSimpleDegradesThinkingWhenNonReasoning(t *testing.T) {
 	if got := models.ChatModels("custom"); len(got) != 0 {
 		t.Fatalf("ChatModels = %+v, want empty", got)
 	}
+}
+
+func TestValidAndResolveCacheRetention(t *testing.T) {
+	validCases := []struct {
+		r    ai.CacheRetention
+		want bool
+	}{
+		{"", true},
+		{ai.CacheRetentionNone, true},
+		{ai.CacheRetentionShort, true},
+		{ai.CacheRetentionLong, true},
+		{ai.CacheRetention("medium"), false},
+		{ai.CacheRetention("forever"), false},
+	}
+	for _, tc := range validCases {
+		if got := ai.ValidCacheRetention(tc.r); got != tc.want {
+			t.Errorf("ValidCacheRetention(%q) = %v, want %v", tc.r, got, tc.want)
+		}
+	}
+
+	resolveCases := []struct {
+		name          string
+		promptCache   ai.ModelPromptCache
+		retention     ai.CacheRetention
+		wantRetention ai.CacheRetention
+		wantDiag      bool
+	}{
+		{
+			name:          "zero promptCache passes through long",
+			promptCache:   ai.ModelPromptCache{},
+			retention:     ai.CacheRetentionLong,
+			wantRetention: ai.CacheRetentionLong,
+			wantDiag:      false,
+		},
+		{
+			name:          "zero promptCache passes through short",
+			promptCache:   ai.ModelPromptCache{},
+			retention:     ai.CacheRetentionShort,
+			wantRetention: ai.CacheRetentionShort,
+			wantDiag:      false,
+		},
+		{
+			name:          "short only keeps short",
+			promptCache:   ai.ModelPromptCache{Short: 5 * time.Minute},
+			retention:     ai.CacheRetentionShort,
+			wantRetention: ai.CacheRetentionShort,
+			wantDiag:      false,
+		},
+		{
+			name:          "short only downgrades long to short",
+			promptCache:   ai.ModelPromptCache{Short: 5 * time.Minute},
+			retention:     ai.CacheRetentionLong,
+			wantRetention: ai.CacheRetentionShort,
+			wantDiag:      true,
+		},
+		{
+			name:          "long only keeps long",
+			promptCache:   ai.ModelPromptCache{Long: time.Hour},
+			retention:     ai.CacheRetentionLong,
+			wantRetention: ai.CacheRetentionLong,
+			wantDiag:      false,
+		},
+		{
+			name:          "long only downgrades short to none without upgrading",
+			promptCache:   ai.ModelPromptCache{Long: time.Hour},
+			retention:     ai.CacheRetentionShort,
+			wantRetention: ai.CacheRetentionNone,
+			wantDiag:      true,
+		},
+		{
+			name:          "both declared keeps short and long",
+			promptCache:   ai.ModelPromptCache{Short: 5 * time.Minute, Long: time.Hour},
+			retention:     ai.CacheRetentionLong,
+			wantRetention: ai.CacheRetentionLong,
+			wantDiag:      false,
+		},
+		{
+			name:          "none and empty never downgrade",
+			promptCache:   ai.ModelPromptCache{Short: 5 * time.Minute},
+			retention:     ai.CacheRetentionNone,
+			wantRetention: ai.CacheRetentionNone,
+			wantDiag:      false,
+		},
+	}
+
+	for _, tc := range resolveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mdl := &ai.Model{
+				BaseModel:   ai.BaseModel{ID: "m1"},
+				PromptCache: tc.promptCache,
+			}
+			got, diag := ai.ResolveCacheRetention(mdl, tc.retention)
+			if got != tc.wantRetention {
+				t.Fatalf("ResolveCacheRetention() retention = %q, want %q", got, tc.wantRetention)
+			}
+			if tc.wantDiag {
+				if diag == nil || diag.Code != ai.DiagnosticCodeCacheRetentionDowngraded || diag.Overflow || diag.Message == "" {
+					t.Fatalf("ResolveCacheRetention() diag = %+v, want non-overflow %q diagnostic", diag, ai.DiagnosticCodeCacheRetentionDowngraded)
+				}
+				// 幂等性：对降级结果再次解析不再产生诊断
+				again, diagAgain := ai.ResolveCacheRetention(mdl, got)
+				if again != got || diagAgain != nil {
+					t.Fatalf("second ResolveCacheRetention(%q) = (%q, %+v), want (%q, nil)", got, again, diagAgain, got)
+				}
+			} else if diag != nil {
+				t.Fatalf("ResolveCacheRetention() unexpected diag: %+v", diag)
+			}
+		})
+	}
+}
+
+func TestModelsStreamCacheDowngradeDiagnosticsAndCancel(t *testing.T) {
+	t.Run("StreamSimple and Stream downgrade and attach diagnostic on Done", func(t *testing.T) {
+		var seenRetentions []ai.CacheRetention
+		p := &stubProvider{
+			id: "custom",
+			streamFn: func(model *ai.Model, _ ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+				seenRetentions = append(seenRetentions, opts.Cache.Retention)
+				s, sink := ai.NewAssistantMessageEventStream()
+				go func() {
+					partial := &ai.AssistantMessage{Model: model.ID, StopReason: ai.StopReasonPending}
+					sink.Send(ai.StreamStartEvent{Partial: partial})
+					sink.Send(ai.TextStartEvent{Index: 0})
+					sink.Send(ai.TextDeltaEvent{Index: 0, Delta: "ok"})
+					sink.Send(ai.TextEndEvent{Index: 0, Content: "ok"})
+					partial.Content = []ai.Content{ai.TextContent{Text: "ok"}}
+					partial.StopReason = ai.StopReasonStop
+					sink.Done(partial)
+				}()
+				return s
+			},
+		}
+		models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+		mdl := &ai.Model{
+			BaseModel:   ai.BaseModel{ID: "short-only", Provider: "custom"},
+			PromptCache: ai.ModelPromptCache{Short: 5 * time.Minute},
+		}
+
+		for _, call := range []func() *ai.AssistantMessageEventStream{
+			func() *ai.AssistantMessageEventStream {
+				return models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
+					Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong},
+				})
+			},
+			func() *ai.AssistantMessageEventStream {
+				return models.Stream(mdl, ai.RequestContext{}, ai.StreamOptions{
+					Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong},
+				})
+			},
+		} {
+			msg, err := call().Result()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if msg == nil || len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+				t.Fatalf("Diagnostics = %+v, want 1 %q diagnostic", msg.Diagnostics, ai.DiagnosticCodeCacheRetentionDowngraded)
+			}
+		}
+		if len(seenRetentions) != 2 || seenRetentions[0] != ai.CacheRetentionShort || seenRetentions[1] != ai.CacheRetentionShort {
+			t.Fatalf("seenRetentions = %+v, want [short short]", seenRetentions)
+		}
+	})
+
+	t.Run("downgrade diagnostic preserved before provider error diagnostic on Fail", func(t *testing.T) {
+		p := &stubProvider{
+			id: "custom",
+			streamFn: func(model *ai.Model, _ ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
+				s, sink := ai.NewAssistantMessageEventStream()
+				go func() {
+					partial := &ai.AssistantMessage{
+						Model:      model.ID,
+						StopReason: ai.StopReasonError,
+						Diagnostics: []ai.Diagnostic{{
+							Code:    string(ai.ModelsErrorProvider),
+							Message: "upstream failed",
+						}},
+					}
+					sink.Fail(partial, &ai.ModelsError{Code: ai.ModelsErrorProvider, Message: "upstream failed"})
+				}()
+				return s
+			},
+		}
+		models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+		mdl := &ai.Model{
+			BaseModel:   ai.BaseModel{ID: "short-only", Provider: "custom"},
+			PromptCache: ai.ModelPromptCache{Short: 5 * time.Minute},
+		}
+		partial, err := models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
+			Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong},
+		}).Result()
+		if err == nil || partial == nil {
+			t.Fatalf("expected error partial, got partial=%+v err=%v", partial, err)
+		}
+		if len(partial.Diagnostics) != 2 ||
+			partial.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded ||
+			partial.Diagnostics[1].Code != string(ai.ModelsErrorProvider) {
+			t.Fatalf("Diagnostics = %+v, want [downgraded, provider]", partial.Diagnostics)
+		}
+	})
+
+	t.Run("closing wrapped stream propagates cancellation to upstream provider stream", func(t *testing.T) {
+		upstreamClosed := make(chan struct{})
+		p := &stubProvider{
+			id: "custom",
+			streamFn: func(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
+				s, sink := ai.NewAssistantMessageEventStream()
+				go func() {
+					defer sink.Close()
+					<-s.Closed()
+					close(upstreamClosed)
+				}()
+				return s
+			},
+		}
+		models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+		mdl := &ai.Model{
+			BaseModel:   ai.BaseModel{ID: "short-only", Provider: "custom"},
+			PromptCache: ai.ModelPromptCache{Short: 5 * time.Minute},
+		}
+		stream := models.StreamSimple(mdl, ai.RequestContext{}, ai.StreamOptions{
+			Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong},
+		})
+		stream.Close()
+		select {
+		case <-upstreamClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("closing wrapped stream did not close upstream provider stream")
+		}
+	})
 }

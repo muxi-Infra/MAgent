@@ -260,3 +260,38 @@ func TestSlowSubscriberCoalescesUpdates(t *testing.T) {
 		}
 	})
 }
+
+func TestRunForwardsPrepareRequestAndStreamDefaultsCache(t *testing.T) {
+	opts, _ := sessionOptions(t)
+	opts.StreamDefaults.Cache.Retention = ai.CacheRetentionShort
+	hookCalled := false
+	opts.PrepareRequest = func(_ context.Context, req RequestSnapshot) (RequestSnapshot, error) {
+		hookCalled = true
+		req.Cache.Retention = ai.CacheRetentionLong
+		return req, nil
+	}
+	s := openSession(t, opts)
+	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
+		if req.StreamDefaults.Cache.Retention != ai.CacheRetentionShort {
+			t.Errorf("StreamDefaults.Cache.Retention = %q, want short", req.StreamDefaults.Cache.Retention)
+		}
+		if req.PrepareRequest == nil {
+			t.Error("expected PrepareRequest to be forwarded to agent.RunRequest")
+		} else {
+			snap, err := req.PrepareRequest(ctx, RequestSnapshot{Model: req.Model, Cache: req.StreamDefaults.Cache})
+			if err != nil || snap.Cache.Retention != ai.CacheRetentionLong {
+				t.Errorf("PrepareRequest result = (%+v, %v), want long", snap, err)
+			}
+		}
+		return playEvents(ctx, req, agent.AgentStart{}, agent.MessageEnd{Message: agent.WrapMessage(reply("ok"))}, agent.AgentEnd{})
+	}
+	if _, err := s.Prompt(t.Context(), Input{Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WaitForIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !hookCalled {
+		t.Fatal("expected PrepareRequest hook to be invoked")
+	}
+}

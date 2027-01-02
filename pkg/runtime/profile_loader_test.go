@@ -80,6 +80,7 @@ systemPrompt: |
 			{name: "both systemPrompt and systemPromptFile set", ext: ".yaml", raw: "name: a\nsystemPrompt: inline\nsystemPromptFile: a.md", defaultName: "a"},
 			{name: "absolute systemPromptFile", ext: ".yaml", raw: "name: a\nsystemPromptFile: /etc/passwd", defaultName: "a"},
 			{name: "escaping systemPromptFile", ext: ".yaml", raw: "name: a\nsystemPromptFile: ../secret.txt", defaultName: "a"},
+			{name: "invalid cacheRetention", ext: ".yaml", raw: "name: a\ncacheRetention: medium", defaultName: "a"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -87,6 +88,22 @@ systemPrompt: |
 					t.Fatalf("expected ErrInvalidConfig, got %v", err)
 				}
 			})
+		}
+	})
+
+	t.Run("valid cacheRetention values parse and preserve value", func(t *testing.T) {
+		for _, want := range []ai.CacheRetention{"", ai.CacheRetentionNone, ai.CacheRetentionShort, ai.CacheRetentionLong} {
+			raw := "name: a\n"
+			if want != "" {
+				raw += "cacheRetention: " + string(want) + "\n"
+			}
+			p, err := ParseAgentProfile(".yaml", []byte(raw), "a")
+			if err != nil {
+				t.Fatalf("ParseAgentProfile(%q) failed: %v", want, err)
+			}
+			if p.CacheRetention != want {
+				t.Fatalf("CacheRetention = %q, want %q", p.CacheRetention, want)
+			}
 		}
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/openai"
@@ -633,5 +634,313 @@ func TestOpenAIContextOverflowAndNonOverflowErrors(t *testing.T) {
 				t.Fatalf("Diagnostic = %+v, want Overflow=%v Code=%q", diag, tc.wantOverflow, tc.wantCode)
 			}
 		})
+	}
+}
+
+func minimalOpenAISSE(api ai.API) string {
+	if api == ai.APIOpenAIResponses {
+		return "event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-5","status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}` + "\n\n"
+	}
+	return "data: " + `{"id":"c_ok","object":"chat.completion.chunk","created":1,"model":"gpt-5","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\n" + "data: [DONE]\n\n"
+}
+
+func TestOpenAIPromptCachingAcrossCompletionsAndResponses(t *testing.T) {
+	apis := []ai.API{ai.APIOpenAICompletions, ai.APIOpenAIResponses}
+	cases := []struct {
+		name           string
+		baseURL        string
+		envBaseURL     string
+		promptCache    ai.ModelPromptCache
+		sessionID      string
+		retention      ai.CacheRetention
+		wantKey        string
+		wantRetention  string
+		wantDowngraded bool
+	}{
+		{
+			name:          "none suppresses prompt_cache_key and prompt_cache_retention on official endpoint",
+			baseURL:       "https://api.openai.com/v1",
+			sessionID:     "sess-none",
+			retention:     ai.CacheRetentionNone,
+			wantKey:       "",
+			wantRetention: "",
+		},
+		{
+			name:          "empty retention keeps historical prompt_cache_key on official endpoint",
+			baseURL:       "https://api.openai.com/v1",
+			sessionID:     "sess-empty",
+			retention:     "",
+			wantKey:       "sess-empty",
+			wantRetention: "",
+		},
+		{
+			name:          "short sends prompt_cache_key without prompt_cache_retention on official endpoint",
+			baseURL:       "https://api.openai.com/v1",
+			sessionID:     "sess-short",
+			retention:     ai.CacheRetentionShort,
+			wantKey:       "sess-short",
+			wantRetention: "",
+		},
+		{
+			name:          "long sends prompt_cache_key and 24h retention on official endpoint",
+			baseURL:       "https://api.openai.com/v1",
+			sessionID:     "sess-long",
+			retention:     ai.CacheRetentionLong,
+			wantKey:       "sess-long",
+			wantRetention: "24h",
+		},
+		{
+			name:          "long without SessionID still sends 24h retention on official endpoint",
+			baseURL:       "https://api.openai.com/v1",
+			sessionID:     "",
+			retention:     ai.CacheRetentionLong,
+			wantKey:       "",
+			wantRetention: "24h",
+		},
+		{
+			name:          "empty retention does not send prompt_cache_key to third-party endpoint",
+			baseURL:       "https://api.deepseek.com/v1",
+			sessionID:     "sess-3p-empty",
+			retention:     "",
+			wantKey:       "",
+			wantRetention: "",
+		},
+		{
+			name:          "short does not send prompt_cache_key to third-party endpoint",
+			baseURL:       "https://api.deepseek.com/v1",
+			sessionID:     "sess-3p-short",
+			retention:     ai.CacheRetentionShort,
+			wantKey:       "",
+			wantRetention: "",
+		},
+		{
+			name:           "long on third-party endpoint omits retention and emits downgrade diagnostic",
+			baseURL:        "https://llmproxy.muxixyz.com/v1",
+			sessionID:      "sess-3p-long",
+			retention:      ai.CacheRetentionLong,
+			wantKey:        "",
+			wantRetention:  "",
+			wantDowngraded: true,
+		},
+		{
+			name:           "long on third-party OPENAI_BASE_URL env omits retention and emits downgrade diagnostic",
+			baseURL:        "",
+			envBaseURL:     "https://gateway.internal.example/v1",
+			sessionID:      "sess-env-long",
+			retention:      ai.CacheRetentionLong,
+			wantKey:        "",
+			wantRetention:  "",
+			wantDowngraded: true,
+		},
+		{
+			name:           "short-only official model downgrades long to short with single diagnostic",
+			baseURL:        "https://api.openai.com/v1",
+			promptCache:    ai.ModelPromptCache{Short: 5 * time.Minute},
+			sessionID:      "sess-model-downgrade",
+			retention:      ai.CacheRetentionLong,
+			wantKey:        "sess-model-downgrade",
+			wantRetention:  "",
+			wantDowngraded: true,
+		},
+		{
+			name:           "short-only third-party model downgrades once without duplicate diagnostic",
+			baseURL:        "https://llmproxy.muxixyz.com/v1",
+			promptCache:    ai.ModelPromptCache{Short: 5 * time.Minute},
+			sessionID:      "sess-3p-model-downgrade",
+			retention:      ai.CacheRetentionLong,
+			wantKey:        "",
+			wantRetention:  "",
+			wantDowngraded: true,
+		},
+	}
+
+	for _, api := range apis {
+		for _, tc := range cases {
+			t.Run(string(api)+"/"+tc.name, func(t *testing.T) {
+				var gotBody map[string]any
+				client := &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						raw, _ := io.ReadAll(r.Body)
+						_ = json.Unmarshal(raw, &gotBody)
+						return sseResponse(minimalOpenAISSE(api)), nil
+					}),
+				}
+				p := openai.New(openai.WithHTTPClient(client))
+				mdl := &ai.Model{
+					BaseModel: ai.BaseModel{
+						ID:       "gpt-5",
+						Provider: "openai",
+						API:      api,
+						BaseURL:  tc.baseURL,
+					},
+					PromptCache: tc.promptCache,
+				}
+				var env map[string]string
+				if tc.envBaseURL != "" {
+					env = map[string]string{"OPENAI_BASE_URL": tc.envBaseURL}
+				}
+				msg, err := p.Stream(
+					mdl,
+					ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
+					ai.StreamOptions{
+						Ctx:       context.Background(),
+						APIKey:    "sk-test",
+						SessionID: tc.sessionID,
+						Cache:     ai.CacheOptions{Retention: tc.retention},
+						Transport: ai.TransportOptions{Env: env},
+					},
+				).Result()
+				if err != nil {
+					t.Fatalf("Result error: %v", err)
+				}
+
+				if tc.wantKey == "" {
+					if _, exists := gotBody["prompt_cache_key"]; exists {
+						t.Fatalf("unexpected prompt_cache_key=%v", gotBody["prompt_cache_key"])
+					}
+				} else if gotBody["prompt_cache_key"] != tc.wantKey {
+					t.Fatalf("prompt_cache_key = %v, want %q", gotBody["prompt_cache_key"], tc.wantKey)
+				}
+
+				if tc.wantRetention == "" {
+					if _, exists := gotBody["prompt_cache_retention"]; exists {
+						t.Fatalf("unexpected prompt_cache_retention=%v", gotBody["prompt_cache_retention"])
+					}
+				} else if gotBody["prompt_cache_retention"] != tc.wantRetention {
+					t.Fatalf("prompt_cache_retention = %v, want %q", gotBody["prompt_cache_retention"], tc.wantRetention)
+				}
+
+				if tc.wantDowngraded {
+					if len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+						t.Fatalf("Diagnostics = %+v, want exactly 1 downgrade diagnostic", msg.Diagnostics)
+					}
+				} else if len(msg.Diagnostics) != 0 {
+					t.Fatalf("unexpected Diagnostics: %+v", msg.Diagnostics)
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAISystemAndToolsOrderStability(t *testing.T) {
+	reqCtx := ai.RequestContext{
+		System: ai.SystemState{
+			Text: "base preamble",
+			Sections: []ai.PromptSection{
+				{Name: "rules", Text: "rule one"},
+				{Name: "skills", Text: "skill index"},
+			},
+			Tools: []ai.Tool{
+				{Name: "zebra", Description: "z", Parameters: json.RawMessage(`{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"number"},"m":{"type":"boolean"}},"required":["z","a"]}`)},
+				{Name: "alpha", Description: "a", Parameters: json.RawMessage(`{"type":"object","properties":{"k2":{"type":"string"},"k1":{"type":"string"}}}`)},
+			},
+		},
+		Messages: []ai.Message{ai.NewUserText("ping")},
+	}
+
+	for _, api := range []ai.API{ai.APIOpenAICompletions, ai.APIOpenAIResponses} {
+		t.Run(string(api), func(t *testing.T) {
+			mdl := &ai.Model{
+				BaseModel: ai.BaseModel{ID: "gpt-5", Provider: "openai", API: api, BaseURL: "https://api.openai.com/v1"},
+			}
+			var firstSys, firstTools string
+			for i := range 20 {
+				var gotBody map[string]json.RawMessage
+				client := &http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						raw, _ := io.ReadAll(r.Body)
+						_ = json.Unmarshal(raw, &gotBody)
+						return sseResponse(minimalOpenAISSE(api)), nil
+					}),
+				}
+				p := openai.New(openai.WithHTTPClient(client))
+				if _, err := p.Stream(mdl, reqCtx, ai.StreamOptions{
+					Ctx:       context.Background(),
+					APIKey:    "sk-test",
+					SessionID: "sess-stable",
+					Cache:     ai.CacheOptions{Retention: ai.CacheRetentionLong},
+				}).Result(); err != nil {
+					t.Fatalf("iter %d Result error: %v", i, err)
+				}
+				var curSys string
+				if api == ai.APIOpenAIResponses {
+					curSys = string(gotBody["instructions"])
+				} else {
+					var msgs []json.RawMessage
+					_ = json.Unmarshal(gotBody["messages"], &msgs)
+					if len(msgs) > 0 {
+						curSys = string(msgs[0])
+					}
+				}
+				curTools := string(gotBody["tools"])
+				if i == 0 {
+					firstSys, firstTools = curSys, curTools
+					continue
+				}
+				if curSys != firstSys {
+					t.Fatalf("iter %d system drifted:\ngot:  %s\nwant: %s", i, curSys, firstSys)
+				}
+				if curTools != firstTools {
+					t.Fatalf("iter %d tools drifted:\ngot:  %s\nwant: %s", i, curTools, firstTools)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenAIModelsStreamDowngradeNoDuplicate(t *testing.T) {
+	apis := []ai.API{ai.APIOpenAICompletions, ai.APIOpenAIResponses}
+	endpoints := []struct {
+		name    string
+		baseURL string
+	}{
+		{name: "official", baseURL: "https://api.openai.com/v1"},
+		{name: "third-party", baseURL: "https://llmproxy.muxixyz.com/v1"},
+	}
+
+	for _, api := range apis {
+		for _, ep := range endpoints {
+			t.Run(string(api)+"/"+ep.name, func(t *testing.T) {
+				client := &http.Client{
+					Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+						return sseResponse(minimalOpenAISSE(api)), nil
+					}),
+				}
+				p := openai.New(openai.WithHTTPClient(client))
+				models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+				mdl := &ai.Model{
+					BaseModel: ai.BaseModel{
+						ID:       "gpt-short-only",
+						Provider: "openai",
+						API:      api,
+						BaseURL:  ep.baseURL,
+					},
+					PromptCache: ai.ModelPromptCache{Short: 5 * time.Minute},
+				}
+				reqCtx := ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}}
+				opts := ai.StreamOptions{
+					Ctx:       context.Background(),
+					APIKey:    "sk-test",
+					SessionID: "sess-dedup",
+					Cache:     ai.CacheOptions{Retention: ai.CacheRetentionLong},
+				}
+
+				for _, call := range []struct {
+					label string
+					fn    func() *ai.AssistantMessageEventStream
+				}{
+					{"Models.StreamSimple", func() *ai.AssistantMessageEventStream { return models.StreamSimple(mdl, reqCtx, opts) }},
+					{"Models.Stream", func() *ai.AssistantMessageEventStream { return models.Stream(mdl, reqCtx, opts) }},
+				} {
+					msg, err := call.fn().Result()
+					if err != nil {
+						t.Fatalf("%s error: %v", call.label, err)
+					}
+					if len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+						t.Fatalf("%s Diagnostics = %+v, want exactly 1 downgrade diagnostic", call.label, msg.Diagnostics)
+					}
+				}
+			})
+		}
 	}
 }

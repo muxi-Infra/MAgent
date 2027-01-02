@@ -63,6 +63,24 @@ func TestRuntimeProfileValidation(t *testing.T) {
 	}}); err == nil {
 		t.Fatal("负限额应由解析/校验拒绝")
 	}
+	if _, err := New(Config{Models: models, Profiles: []AgentProfile{
+		{Name: "a", Provider: "stub", Model: "m1", CacheRetention: ai.CacheRetention("forever")},
+	}}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("非法 CacheRetention 应返回 ErrInvalidConfig: %v", err)
+	}
+	for _, valid := range []ai.CacheRetention{"", ai.CacheRetentionNone, ai.CacheRetentionShort, ai.CacheRetentionLong} {
+		rtValid, err := New(Config{Models: models, Profiles: []AgentProfile{
+			{Name: "cache-" + string(valid), Provider: "stub", Model: "m1", CacheRetention: valid},
+		}})
+		if err != nil {
+			t.Fatalf("合法 CacheRetention=%q 不应报错: %v", valid, err)
+		}
+		gotProf, ok := rtValid.Profile("cache-" + string(valid))
+		if !ok || gotProf.CacheRetention != valid {
+			t.Fatalf("Profile CacheRetention = %q, want %q", gotProf.CacheRetention, valid)
+		}
+		_ = rtValid.Close(context.Background())
+	}
 	// 通过公开 CreateSession + OpenOption 校验审批器装配：nil Approval 不设置 approver，显式 Approval({}) 默认 fail-closed。
 	ctx := context.Background()
 	rt, err := New(Config{

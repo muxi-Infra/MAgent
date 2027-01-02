@@ -607,6 +607,9 @@ func (r *AppRegistry) compileProfiles(
 		if spec.MaxTurns < 0 || spec.MaxToolCalls < 0 || spec.ToolTimeout < 0 {
 			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s maxTurns, maxToolCalls and toolTimeout must be non-negative", ErrConfigValidation, name)
 		}
+		if !ai.ValidCacheRetention(spec.CacheRetention) {
+			return nil, nil, nil, nil, fmt.Errorf("%w: profiles.%s invalid cacheRetention %q", ErrConfigValidation, name, spec.CacheRetention)
+		}
 
 		for _, sk := range spec.Skills {
 			if trimmed := strings.TrimSpace(sk); trimmed != "" {

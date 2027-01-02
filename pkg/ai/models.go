@@ -264,7 +264,71 @@ func (m *Models) stream(model *Model, context RequestContext, opts StreamOptions
 	}
 	resolvedModel := modelWithBaseURL(model, providerBaseURL)
 	mergedOpts := mergeStreamOptions(providerHeaders, resolvedModel, opts, simple)
-	return p.Stream(resolvedModel, context, mergedOpts)
+	effectiveRetention, cacheDiag := ResolveCacheRetention(resolvedModel, mergedOpts.Cache.Retention)
+	mergedOpts.Cache.Retention = effectiveRetention
+	stream := p.Stream(resolvedModel, context, mergedOpts)
+	if cacheDiag != nil {
+		return attachStreamDiagnostics(stream, *cacheDiag)
+	}
+	return stream
+}
+
+// attachStreamDiagnostics 在流终态事件中前置并入调用前产生的非致命诊断，
+// 避免改写进行中的共享 Partial，并透传消费端 Close 取消信号。
+func attachStreamDiagnostics(src *AssistantMessageEventStream, diags ...Diagnostic) *AssistantMessageEventStream {
+	if src == nil || len(diags) == 0 {
+		return src
+	}
+	out, sink := NewAssistantMessageEventStream()
+	forwardDone := make(chan struct{})
+	go func() {
+		select {
+		case <-out.Closed():
+			src.Close()
+		case <-forwardDone:
+		}
+	}()
+	go func() {
+		defer close(forwardDone)
+		defer sink.Close()
+		for {
+			ev, ok := src.Next()
+			if !ok {
+				return
+			}
+			switch e := ev.(type) {
+			case StreamDoneEvent:
+				if e.Message != nil {
+					msg := *e.Message
+					msg.Diagnostics = prependDiagnostics(diags, e.Message.Diagnostics)
+					e.Message = &msg
+				}
+				sink.Done(e.Message)
+				return
+			case StreamErrorEvent:
+				if e.Partial != nil {
+					partial := *e.Partial
+					partial.Diagnostics = prependDiagnostics(diags, e.Partial.Diagnostics)
+					e.Partial = &partial
+				}
+				sink.Fail(e.Partial, e.Err)
+				return
+			default:
+				if !sink.Send(ev) {
+					src.Close()
+					return
+				}
+			}
+		}
+	}()
+	return out
+}
+
+func prependDiagnostics(prefix, existing []Diagnostic) []Diagnostic {
+	merged := make([]Diagnostic, 0, len(prefix)+len(existing))
+	merged = append(merged, prefix...)
+	merged = append(merged, existing...)
+	return merged
 }
 
 func modelWithBaseURL(model *Model, fallbackBaseURL string) *Model {

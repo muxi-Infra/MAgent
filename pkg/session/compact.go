@@ -280,6 +280,9 @@ func (c *compactor) summarizerStreamFunc() compaction.StreamFunc {
 		if opts.SessionID == "" {
 			opts.SessionID = c.history.SessionID()
 		}
+		if opts.Cache.Retention == "" && c.opts.StreamDefaults.Cache.Retention == ai.CacheRetentionNone {
+			opts.Cache.Retention = ai.CacheRetentionNone
+		}
 		if opts.Transport.Env == nil {
 			opts.Transport.Env = maps.Clone(c.opts.ProviderEnv)
 		}

@@ -507,3 +507,61 @@ func TestRewindBeforeFirstCommittedAssistantResetsCommitted(t *testing.T) {
 		t.Fatalf("expected no persisted config entries while uncommitted, before=%d after=%d err=%v", len(beforeRewind), len(afterConfig), err)
 	}
 }
+
+type captureCacheProvider struct {
+	id         ai.ProviderID
+	lastOpts   ai.StreamOptions
+	streamCall int
+}
+
+func (p *captureCacheProvider) ID() ai.ProviderID { return p.id }
+func (p *captureCacheProvider) Name() string      { return string(p.id) }
+func (p *captureCacheProvider) Stream(_ *ai.Model, _ ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
+	p.streamCall++
+	p.lastOpts = opts
+	s, sink := ai.NewAssistantMessageEventStream()
+	sink.Done(reply("summary text"))
+	return s
+}
+
+func TestSummarizerStreamFuncPreservesCacheRetentionNoneOnly(t *testing.T) {
+	cases := []struct {
+		name             string
+		sessionRetention ai.CacheRetention
+		wantSummaryRet   ai.CacheRetention
+	}{
+		{
+			name:             "explicit none propagates to compaction summarizer",
+			sessionRetention: ai.CacheRetentionNone,
+			wantSummaryRet:   ai.CacheRetentionNone,
+		},
+		{
+			name:             "long does not propagate to one-off compaction summarizer",
+			sessionRetention: ai.CacheRetentionLong,
+			wantSummaryRet:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &captureCacheProvider{id: "cap"}
+			opts, _ := sessionOptions(t)
+			opts.Models = ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{prov}})
+			opts.Model = &ai.Model{BaseModel: ai.BaseModel{ID: "m1", Provider: "cap"}}
+			opts.StreamDefaults.Cache.Retention = tc.sessionRetention
+			s := openSession(t, opts)
+
+			streamFn := s.compactor.summarizerStreamFunc()
+			_, err := streamFn(t.Context(), opts.Model, ai.RequestContext{Messages: []ai.Message{ai.NewUserText("summarize")}}, ai.StreamOptions{})
+			if err != nil {
+				t.Fatalf("summarizerStreamFunc error: %v", err)
+			}
+			if prov.streamCall != 1 {
+				t.Fatalf("streamCall = %d, want 1", prov.streamCall)
+			}
+			if prov.lastOpts.Cache.Retention != tc.wantSummaryRet {
+				t.Fatalf("summarizer opts.Cache.Retention = %q, want %q", prov.lastOpts.Cache.Retention, tc.wantSummaryRet)
+			}
+		})
+	}
+}

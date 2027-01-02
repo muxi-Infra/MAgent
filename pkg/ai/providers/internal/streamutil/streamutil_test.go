@@ -1,6 +1,7 @@
 package streamutil_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -9,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"github.com/muxi-Infra/MAgent/pkg/ai/providers/internal/streamutil"
@@ -150,4 +152,47 @@ func TestWrapHTTPClientSkipsRetryForNonRetryableError(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("calls=%d, want 1 (non-retryable error must not be retried)", calls)
 	}
+}
+
+func TestRunStreamDowngradesCacheRetentionAndPreservesDiagnostics(t *testing.T) {
+	mdl := &ai.Model{
+		BaseModel:   ai.BaseModel{ID: "short-only", Provider: "test", API: ai.APIOpenAICompletions},
+		PromptCache: ai.ModelPromptCache{Short: 5 * time.Minute},
+	}
+
+	t.Run("Done preserves downgrade diagnostic and passes resolved opts", func(t *testing.T) {
+		var gotRetention ai.CacheRetention
+		s := streamutil.RunStream(mdl, ai.RequestContext{}, ai.StreamOptions{
+			Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong},
+		}, func(_ context.Context, emitter *streamutil.Emitter, resolvedOpts ai.StreamOptions) {
+			gotRetention = resolvedOpts.Cache.Retention
+			emitter.AppendText("ok")
+			emitter.Done(ai.StopReasonStop, "stop", ai.Usage{})
+		})
+		msg, err := s.Result()
+		if err != nil {
+			t.Fatalf("Result error: %v", err)
+		}
+		if gotRetention != ai.CacheRetentionShort {
+			t.Fatalf("resolved retention = %q, want %q", gotRetention, ai.CacheRetentionShort)
+		}
+		if len(msg.Diagnostics) != 1 || msg.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+			t.Fatalf("Diagnostics = %+v, want 1 downgrade diagnostic", msg.Diagnostics)
+		}
+	})
+
+	t.Run("Fail preserves non-fatal diagnostic before failure diagnostic", func(t *testing.T) {
+		s := streamutil.RunStream(mdl, ai.RequestContext{}, ai.StreamOptions{
+			Cache: ai.CacheOptions{Retention: ai.CacheRetentionLong},
+		}, func(ctx context.Context, emitter *streamutil.Emitter, _ ai.StreamOptions) {
+			emitter.Fail(ctx, errors.New("boom"), ai.Usage{})
+		})
+		partial, err := s.Result()
+		if err == nil || partial == nil {
+			t.Fatalf("expected error partial, got partial=%+v err=%v", partial, err)
+		}
+		if len(partial.Diagnostics) != 2 || partial.Diagnostics[0].Code != ai.DiagnosticCodeCacheRetentionDowngraded {
+			t.Fatalf("Diagnostics = %+v, want downgrade diagnostic followed by error diagnostic", partial.Diagnostics)
+		}
+	})
 }

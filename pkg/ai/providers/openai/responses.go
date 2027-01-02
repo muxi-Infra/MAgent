@@ -25,10 +25,19 @@ func streamResponses(
 	emitter *streamutil.Emitter,
 ) {
 
-	params, extraOpts, err := buildResponseParams(model, reqCtx, opts)
+	compat, err := ResolveCompat(model)
+	if err != nil {
+		emitter.Fail(ctx, fmt.Errorf("openai responses: decode compat options: %w", err), ai.Usage{})
+		return
+	}
+
+	params, extraOpts, cacheDiag, err := buildResponseParams(model, reqCtx, opts, compat)
 	if err != nil {
 		emitter.Fail(ctx, err, ai.Usage{})
 		return
+	}
+	if cacheDiag != nil {
+		emitter.AddDiagnostic(*cacheDiag)
 	}
 
 	reqOpts := append(append([]option.RequestOption{}, baseOpts...), extraOpts...)
@@ -143,10 +152,10 @@ func failResponseStream(ctx context.Context, emitter *streamutil.Emitter, code, 
 	}, usage)
 }
 
-func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) (responses.ResponseNewParams, []option.RequestOption, error) {
+func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions, compat Compat) (responses.ResponseNewParams, []option.RequestOption, *ai.Diagnostic, error) {
 	items, err := convertResponseInput(reqCtx.Messages)
 	if err != nil {
-		return responses.ResponseNewParams{}, nil, err
+		return responses.ResponseNewParams{}, nil, nil, err
 	}
 
 	params := responses.ResponseNewParams{
@@ -177,7 +186,7 @@ func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Stre
 		for _, t := range reqCtx.System.Tools {
 			schemaMap, err := streamutil.DecodeToolSchema("openai responses", t)
 			if err != nil {
-				return responses.ResponseNewParams{}, nil, err
+				return responses.ResponseNewParams{}, nil, nil, err
 			}
 			tp := responses.ToolParamOfFunction(t.Name, schemaMap, false)
 			if t.Description != "" && tp.OfFunction != nil {
@@ -188,11 +197,8 @@ func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Stre
 		params.Tools = tools
 	}
 
-	var extraOpts []option.RequestOption
-	if opts.SessionID != "" {
-		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", opts.SessionID))
-	}
-	return params, extraOpts, nil
+	extraOpts, cacheDiag := buildCacheRequestOptions(model, opts, compat)
+	return params, extraOpts, cacheDiag, nil
 }
 
 func convertResponseInput(msgs []ai.Message) ([]responses.ResponseInputItemUnionParam, error) {

@@ -2,7 +2,9 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -97,5 +99,113 @@ func TestAppExampleYAML(t *testing.T) {
 	}
 	if _, err := mcp.FormatToolName("order_api", "get_order"); err != nil {
 		t.Fatalf("invalid example mcp tool name: %v", err)
+	}
+}
+
+func TestRegistryRejectsInvalidCacheRetention(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "bad-cache.yaml")
+	raw := `
+profiles:
+  helper:
+    provider: mu-xi
+    model: glm-5.3-flash
+    cacheRetention: medium
+    systemPrompt: "hi"
+`
+	if err := os.WriteFile(badPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.ModelsFile = "../../configs/models.yaml"
+		d.Config.DefaultProvider = "mu-xi"
+		d.Config.DefaultModel = "glm-5.3-flash"
+		d.Config.Providers = map[string]config.ProviderConfig{
+			"mu-xi": {
+				API:                  "openai-completions",
+				BaseURL:              "https://llm-gw.internal/v1",
+				APIKey:               "test-gw-key",
+				DefaultContextWindow: 128000,
+				DefaultMaxTokens:     16384,
+			},
+		}
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:         "bad-app",
+			Name:          "bad-app",
+			Token:         "tok-bad-app",
+			AllowedModels: []string{"mu-xi/glm-5.3-flash"},
+			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: badPath},
+		}}
+	})
+	err := rig.reg.Start(context.Background())
+	if !errors.Is(err, ErrConfigValidation) {
+		t.Fatalf("expected ErrConfigValidation for invalid cacheRetention, got: %v", err)
+	}
+
+	// 验证所有合法值（空串、none、short、long）均可正常编译并保留到 Profile。
+	validPath := filepath.Join(t.TempDir(), "valid-cache.yaml")
+	validRaw := `
+profiles:
+  p_empty:
+    provider: mu-xi
+    model: glm-5.3-flash
+    systemPrompt: "hi"
+  p_none:
+    provider: mu-xi
+    model: glm-5.3-flash
+    cacheRetention: none
+    systemPrompt: "hi"
+  p_short:
+    provider: mu-xi
+    model: glm-5.3-flash
+    cacheRetention: short
+    systemPrompt: "hi"
+  p_long:
+    provider: mu-xi
+    model: glm-5.3-flash
+    cacheRetention: long
+    systemPrompt: "hi"
+`
+	if err := os.WriteFile(validPath, []byte(validRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	validRig := newTestRig(t, func(d *RegistryDependencies) {
+		d.Config.ModelsFile = "../../configs/models.yaml"
+		d.Config.DefaultProvider = "mu-xi"
+		d.Config.DefaultModel = "glm-5.3-flash"
+		d.Config.Providers = map[string]config.ProviderConfig{
+			"mu-xi": {
+				API:                  "openai-completions",
+				BaseURL:              "https://llm-gw.internal/v1",
+				APIKey:               "test-gw-key",
+				DefaultContextWindow: 128000,
+				DefaultMaxTokens:     16384,
+			},
+		}
+		d.Config.Apps = []config.DeclaredAppConfig{{
+			AppID:         "ok-app",
+			Name:          "ok-app",
+			Token:         "tok-ok-app",
+			AllowedModels: []string{"mu-xi/glm-5.3-flash"},
+			Config:        config.DeclaredAppSourceConfig{Mode: "file", File: validPath},
+		}}
+	})
+	if err := validRig.reg.Start(context.Background()); err != nil {
+		t.Fatalf("valid cacheRetention config failed to start: %v", err)
+	}
+	rt, release, err := validRig.reg.AcquireRuntime("ok-app")
+	if err != nil {
+		t.Fatalf("AcquireRuntime(ok-app): %v", err)
+	}
+	defer release()
+	for name, want := range map[string]string{
+		"p_empty": "",
+		"p_none":  "none",
+		"p_short": "short",
+		"p_long":  "long",
+	} {
+		prof, ok := rt.Profile(name)
+		if !ok || string(prof.CacheRetention) != want {
+			t.Fatalf("profile %s CacheRetention = %q (ok=%v), want %q", name, prof.CacheRetention, ok, want)
+		}
 	}
 }

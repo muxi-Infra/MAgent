@@ -46,14 +46,14 @@ func NewCompletionsTranslator(opts ...Option) *CompletionsTranslator {
 
 // Stream 执行 OpenAI Chat Completions 流式调用。
 func (t *CompletionsTranslator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
-		reqOpts, err := buildRequestOptions(t.httpClient, model, opts, emitter.StatusTracker())
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter, resolvedOpts ai.StreamOptions) {
+		reqOpts, err := buildRequestOptions(t.httpClient, model, resolvedOpts, emitter.StatusTracker())
 		if err != nil {
 			emitter.Fail(ctx, err, ai.Usage{})
 			return
 		}
 		client := sdk.NewClient(reqOpts...)
-		streamCompletions(ctx, client, model, reqCtx, opts, reqOpts, emitter)
+		streamCompletions(ctx, client, model, reqCtx, resolvedOpts, reqOpts, emitter)
 	})
 }
 
@@ -75,14 +75,14 @@ func NewResponsesTranslator(opts ...Option) *ResponsesTranslator {
 
 // Stream 执行 OpenAI Responses 流式调用。
 func (t *ResponsesTranslator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
-		reqOpts, err := buildRequestOptions(t.httpClient, model, opts, emitter.StatusTracker())
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter, resolvedOpts ai.StreamOptions) {
+		reqOpts, err := buildRequestOptions(t.httpClient, model, resolvedOpts, emitter.StatusTracker())
 		if err != nil {
 			emitter.Fail(ctx, err, ai.Usage{})
 			return
 		}
 		client := sdk.NewClient(reqOpts...)
-		streamResponses(ctx, client, model, reqCtx, opts, reqOpts, emitter)
+		streamResponses(ctx, client, model, reqCtx, resolvedOpts, reqOpts, emitter)
 	})
 }
 

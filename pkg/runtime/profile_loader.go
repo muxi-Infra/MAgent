@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/muxi-Infra/MAgent/pkg/ai"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -60,6 +61,9 @@ func parseAgentProfileYAML(raw []byte, defaultName string) (AgentProfile, error)
 	}
 	if profile.MaxRepeatedToolCalls == 1 {
 		return AgentProfile{}, fmt.Errorf("%w: maxRepeatedToolCalls must not be 1", ErrInvalidConfig)
+	}
+	if !ai.ValidCacheRetention(profile.CacheRetention) {
+		return AgentProfile{}, fmt.Errorf("%w: invalid cacheRetention %q", ErrInvalidConfig, profile.CacheRetention)
 	}
 	return profile, nil
 }

@@ -479,13 +479,17 @@ func (r *Runtime) OpenSession(ctx context.Context, st store.Store, profileName s
 	r.mu.RUnlock()
 
 	streamDefaults := agent.StreamDefaults{
-		MaxTokens:      p.MaxTokens,
-		CacheRetention: p.CacheRetention,
-		SamplingParams: cloneRawMap(p.SamplingParams),
+		Generation: ai.GenerationOptions{
+			MaxTokens:      p.MaxTokens,
+			SamplingParams: cloneRawMap(p.SamplingParams),
+		},
+		Cache: ai.CacheOptions{
+			Retention: p.CacheRetention,
+		},
 	}
 	if p.Temperature != nil {
 		v := *p.Temperature
-		streamDefaults.Temperature = &v
+		streamDefaults.Generation.Temperature = &v
 	}
 
 	r.mu.Lock()

@@ -32,11 +32,15 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 	var gotBody map[string]any
 	var gotAuth string
 	var gotCustomHeader string
+	var gotDefaultHeader string
+	var gotDroppedHeader string
 
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			gotAuth = r.Header.Get("Authorization")
 			gotCustomHeader = r.Header.Get("X-Trace-ID")
+			gotDefaultHeader = r.Header.Get("X-Default")
+			gotDroppedHeader = r.Header.Get("X-Drop")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &gotBody)
 
@@ -64,6 +68,7 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 			Provider: "deepseek",
 			API:      ai.APIOpenAICompletions,
 			BaseURL:  "https://api.deepseek.com/v1",
+			Headers:  map[string]string{"X-Default": "keep", "X-Drop": "remove-me"},
 			Cost: ai.ModelCost{
 				Input:     2.0,
 				Output:    8.0,
@@ -92,18 +97,25 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 		},
 	}
 	traceVal := "trace-abc"
+	temp := 0.4
 	opts := ai.StreamOptions{
-		Ctx:            context.Background(),
-		APIKey:         "sk-test-123",
-		Headers:        map[string]*string{"X-Trace-ID": &traceVal},
-		ThinkingLevel:  ai.ThinkingHigh,
-		SessionID:      "sess-1",
-		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.9`)},
+		Ctx:       context.Background(),
+		APIKey:    "sk-test-123",
+		SessionID: "sess-1",
+		Generation: ai.GenerationOptions{
+			ThinkingLevel:  ai.ThinkingHigh,
+			Temperature:    &temp,
+			MaxTokens:      512,
+			SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.9`)},
+		},
+		Transport: ai.TransportOptions{
+			Headers: map[string]*string{"X-Trace-ID": &traceVal, "X-Drop": nil},
+		},
 	}
 
 	var sawThinkingStart, sawTextEnd, sawToolEnd bool
 	var final *ai.AssistantMessage
-	stream := p.StreamSimple(model, reqCtx, opts)
+	stream := p.Stream(model, reqCtx, opts)
 	for {
 		ev, ok := stream.Next()
 		if !ok {
@@ -133,8 +145,11 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 	if !sawThinkingStart || !sawTextEnd || !sawToolEnd || final == nil {
 		t.Fatalf("missing expected events: thinking=%v text=%v tool=%v final=%v", sawThinkingStart, sawTextEnd, sawToolEnd, final != nil)
 	}
-	if gotAuth != "Bearer sk-test-123" || gotCustomHeader != "trace-abc" {
-		t.Fatalf("unexpected headers: auth=%q trace=%q", gotAuth, gotCustomHeader)
+	if gotAuth != "Bearer sk-test-123" || gotCustomHeader != "trace-abc" || gotDefaultHeader != "keep" || gotDroppedHeader != "" {
+		t.Fatalf("unexpected headers: auth=%q trace=%q default=%q dropped=%q", gotAuth, gotCustomHeader, gotDefaultHeader, gotDroppedHeader)
+	}
+	if gotBody["temperature"] != 0.4 || gotBody["max_tokens"] != float64(512) {
+		t.Fatalf("unexpected temperature/max_tokens: temp=%v max_tokens=%v", gotBody["temperature"], gotBody["max_tokens"])
 	}
 	if gotBody["top_p"] != 0.9 {
 		t.Fatalf("SamplingParams top_p = %v, want 0.9", gotBody["top_p"])
@@ -165,11 +180,15 @@ func TestCompletionsStreamWithCompatAndCost(t *testing.T) {
 
 func TestResponsesStreamAndToolCall(t *testing.T) {
 	var gotBody map[string]any
+	var gotDefaultHeader string
+	var gotDroppedHeader string
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if !strings.HasSuffix(r.URL.Path, "/responses") {
 				t.Fatalf("unexpected path: %s", r.URL.Path)
 			}
+			gotDefaultHeader = r.Header.Get("X-Default")
+			gotDroppedHeader = r.Header.Get("X-Drop")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &gotBody)
 
@@ -199,6 +218,7 @@ func TestResponsesStreamAndToolCall(t *testing.T) {
 			Provider: "openai",
 			API:      ai.APIOpenAIResponses,
 			BaseURL:  "https://api.openai.com/v1",
+			Headers:  map[string]string{"X-Default": "keep", "X-Drop": "remove-me"},
 			Cost:     ai.ModelCost{Input: 10, Output: 30},
 		},
 	}
@@ -206,13 +226,21 @@ func TestResponsesStreamAndToolCall(t *testing.T) {
 		System:   ai.SystemState{Text: "sys"},
 		Messages: []ai.Message{ai.NewUserText("ping")},
 	}
+	temp := 0.3
 	opts := ai.StreamOptions{
-		Ctx:           context.Background(),
-		APIKey:        "sk-test",
-		ThinkingLevel: ai.ThinkingMedium,
+		Ctx:    context.Background(),
+		APIKey: "sk-test",
+		Generation: ai.GenerationOptions{
+			ThinkingLevel: ai.ThinkingMedium,
+			Temperature:   &temp,
+			MaxTokens:     300,
+		},
+		Transport: ai.TransportOptions{
+			Headers: map[string]*string{"X-Drop": nil},
+		},
 	}
 
-	msg, err := p.StreamSimple(model, reqCtx, opts).Result()
+	msg, err := p.Stream(model, reqCtx, opts).Result()
 	if err != nil {
 		t.Fatalf("Result error: %v", err)
 	}
@@ -225,8 +253,17 @@ func TestResponsesStreamAndToolCall(t *testing.T) {
 	if msg.Usage.Input != 400 || msg.Usage.CacheRead != 100 || msg.Usage.Output != 200 {
 		t.Fatalf("unexpected usage: %+v", msg.Usage)
 	}
+	if gotDefaultHeader != "keep" || gotDroppedHeader != "" {
+		t.Fatalf("unexpected headers: default=%q dropped=%q", gotDefaultHeader, gotDroppedHeader)
+	}
 	if gotBody["instructions"] != "sys" {
 		t.Fatalf("expected instructions=sys, got %v", gotBody["instructions"])
+	}
+	if gotBody["temperature"] != 0.3 || gotBody["max_output_tokens"] != float64(300) {
+		t.Fatalf("unexpected temperature/max_output_tokens: temp=%v max=%v", gotBody["temperature"], gotBody["max_output_tokens"])
+	}
+	if reasoning, ok := gotBody["reasoning"].(map[string]any); !ok || reasoning["effort"] != "medium" {
+		t.Fatalf("expected reasoning.effort=medium, got %v", gotBody["reasoning"])
 	}
 }
 
@@ -344,9 +381,13 @@ func TestTransportRetryOnPayloadAndInvalidSamplingParams(t *testing.T) {
 		Messages: []ai.Message{ai.NewUserText("hi")},
 	}
 	msg, err := tr.Stream(mdl, reqCtx, ai.StreamOptions{
-		Ctx:             context.Background(),
-		MaxRetryDelayMs: 5,
-		OnPayload:       func(raw json.RawMessage) { gotPayload = raw },
+		Ctx: context.Background(),
+		Transport: ai.TransportOptions{
+			MaxRetryDelayMs: 5,
+		},
+		Hooks: ai.StreamHooks{
+			OnPayload: func(raw json.RawMessage) { gotPayload = raw },
+		},
 	}).Result()
 	if err != nil {
 		t.Fatalf("expected retry to succeed, got %v", err)
@@ -363,8 +404,10 @@ func TestTransportRetryOnPayloadAndInvalidSamplingParams(t *testing.T) {
 
 	// 非法 SamplingParams 应显式返回 ModelsErrorValidation，而非静默吞错
 	_, err = tr.Stream(mdl, reqCtx, ai.StreamOptions{
-		Ctx:            context.Background(),
-		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`{invalid`)},
+		Ctx: context.Background(),
+		Generation: ai.GenerationOptions{
+			SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`{invalid`)},
+		},
 	}).Result()
 	if err == nil {
 		t.Fatal("expected error for invalid SamplingParams")
@@ -401,10 +444,14 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	reqCtx := ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}}
 
 	_, err := p.Stream(mdl, reqCtx, ai.StreamOptions{
-		Ctx:                   context.Background(),
-		Env:                   map[string]string{"OPENAI_API_KEY": "sk-from-env", "OPENAI_BASE_URL": "https://env.example.com/v1"},
-		OnProviderStreamEvent: func(json.RawMessage) { streamEvents++ },
-		OnResponse:            func(raw json.RawMessage) { gotResp = raw },
+		Ctx: context.Background(),
+		Transport: ai.TransportOptions{
+			Env: map[string]string{"OPENAI_API_KEY": "sk-from-env", "OPENAI_BASE_URL": "https://env.example.com/v1"},
+		},
+		Hooks: ai.StreamHooks{
+			OnProviderStreamEvent: func(json.RawMessage) { streamEvents++ },
+			OnResponse:            func(raw json.RawMessage) { gotResp = raw },
+		},
 	}).Result()
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -417,7 +464,9 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	}
 
 	// 不支持的 Transport 应显式返回 ModelsErrorValidation
-	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{Transport: ai.TransportWebSocket}).Result()
+	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{
+		Transport: ai.TransportOptions{Mode: ai.TransportWebSocket},
+	}).Result()
 	var me *ai.ModelsError
 	if !errors.As(err, &me) || me.Code != ai.ModelsErrorValidation {
 		t.Fatalf("expected ModelsErrorValidation for websocket, got %#v (%v)", me, err)
@@ -426,7 +475,9 @@ func TestStreamObserversEnvTransportAndAuthError(t *testing.T) {
 	// 401 响应应被 StatusTracker 归类为 ModelsErrorAuth (Retryable=false)
 	failVal := "401"
 	_, err = p.Stream(mdl, reqCtx, ai.StreamOptions{
-		Headers: map[string]*string{"X-Fail": &failVal},
+		Transport: ai.TransportOptions{
+			Headers: map[string]*string{"X-Fail": &failVal},
+		},
 	}).Result()
 	var authErr *ai.ModelsError
 	if !errors.As(err, &authErr) || authErr.Code != ai.ModelsErrorAuth || authErr.Retryable {
@@ -560,7 +611,11 @@ func TestOpenAIContextOverflowAndNonOverflowErrors(t *testing.T) {
 			partial, err := p.Stream(
 				mdl,
 				ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
-				ai.StreamOptions{Ctx: context.Background(), APIKey: "sk-test", MaxTransportRetries: &zero},
+				ai.StreamOptions{
+					Ctx:       context.Background(),
+					APIKey:    "sk-test",
+					Transport: ai.TransportOptions{MaxTransportRetries: &zero},
+				},
 			).Result()
 
 			var me *ai.ModelsError

@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"slices"
 )
 
@@ -38,12 +39,7 @@ func CloneModel(m *Model) *Model {
 		return nil
 	}
 	v := *m
-	if m.Headers != nil {
-		v.Headers = make(map[string]string, len(m.Headers))
-		for k, val := range m.Headers {
-			v.Headers[k] = val
-		}
-	}
+	v.Headers = maps.Clone(m.Headers)
 	v.Input = slices.Clone(m.Input)
 	v.Cost.Tiers = slices.Clone(m.Cost.Tiers)
 	if m.ThinkingLevelMap != nil {
@@ -108,6 +104,35 @@ func (u *Usage) Clone() *Usage {
 		v.Reasoning = clonePtr(v.Reasoning)
 	}
 	return v
+}
+
+// Clone 深拷贝生成与采样控制参数，隔离指针、map 与 RawMessage 切片。
+func (g GenerationOptions) Clone() GenerationOptions {
+	out := g
+	out.Temperature = clonePtr(g.Temperature)
+	out.ThinkingBudgets = maps.Clone(g.ThinkingBudgets)
+	if g.SamplingParams != nil {
+		out.SamplingParams = make(map[string]json.RawMessage, len(g.SamplingParams))
+		for k, raw := range g.SamplingParams {
+			out.SamplingParams[k] = bytes.Clone(raw)
+		}
+	}
+	return out
+}
+
+// Clone 深拷贝传输与运行时配置，保留 Headers 中的 nil 墓碑语义。
+func (t TransportOptions) Clone() TransportOptions {
+	out := t
+	out.Identity.Attribution = maps.Clone(t.Identity.Attribution)
+	if t.Headers != nil {
+		out.Headers = make(map[string]*string, len(t.Headers))
+		for k, v := range t.Headers {
+			out.Headers[k] = clonePtr(v)
+		}
+	}
+	out.Env = maps.Clone(t.Env)
+	out.MaxTransportRetries = clonePtr(t.MaxTransportRetries)
+	return out
 }
 
 func clonePtr[T any](p *T) *T {

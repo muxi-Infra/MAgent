@@ -108,10 +108,10 @@ func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.St
 		Messages: messages,
 	}
 
-	if opts.Temperature != nil {
-		params.Temperature = sdk.Float(*opts.Temperature)
+	if opts.Generation.Temperature != nil {
+		params.Temperature = sdk.Float(*opts.Generation.Temperature)
 	}
-	maxTokens := opts.MaxTokens
+	maxTokens := opts.Generation.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = model.MaxTokens
 	}
@@ -148,7 +148,7 @@ func buildCompletionParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.St
 		params.Tools = tools
 	}
 
-	extraOpts = append(extraOpts, applyCompletionThinking(&params, opts.ThinkingLevel, compat)...)
+	extraOpts = append(extraOpts, applyCompletionThinking(&params, opts.Generation.ThinkingLevel, compat)...)
 
 	if shouldSendPromptCacheKey(model, opts, compat) {
 		extraOpts = append(extraOpts, option.WithJSONSet("prompt_cache_key", opts.SessionID))

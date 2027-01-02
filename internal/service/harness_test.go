@@ -373,11 +373,9 @@ type scriptedProvider struct {
 	fallback func(ctx context.Context, call int, model *ai.Model, req ai.RequestContext, sink *ai.AssistantMessageEventSink)
 }
 
-func (p *scriptedProvider) ID() ai.ProviderID          { return p.id }
-func (p *scriptedProvider) Name() string               { return string(p.id) }
-func (p *scriptedProvider) BaseURL() string            { return "" }
-func (p *scriptedProvider) Headers() map[string]string { return nil }
-func (p *scriptedProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *scriptedProvider) ID() ai.ProviderID       { return p.id }
+func (p *scriptedProvider) Name() string            { return string(p.id) }
+func (p *scriptedProvider) ChatModels() []*ai.Model { return p.models }
 
 func (p *scriptedProvider) Stream(model *ai.Model, req ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
 	p.mu.Lock()
@@ -416,10 +414,6 @@ func (p *scriptedProvider) Stream(model *ai.Model, req ai.RequestContext, _ ai.S
 		})
 	}()
 	return stream
-}
-
-func (p *scriptedProvider) StreamSimple(model *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(model, req, opts)
 }
 
 // testEnv 组装完整 SessionService 与真实 pkg/runtime，方便按切片构造最小场景。

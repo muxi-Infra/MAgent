@@ -43,7 +43,7 @@ func NewTranslator(opts ...Option) *Translator {
 
 // Stream 执行 Anthropic Messages 协议流式调用。
 func (t *Translator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
 		t.runStream(ctx, emitter, model, reqCtx, opts)
 	})
 }
@@ -200,8 +200,8 @@ func buildMessageParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Strea
 	if model.MaxTokens > 0 {
 		maxTokens = int64(model.MaxTokens)
 	}
-	if opts.MaxTokens > 0 {
-		maxTokens = int64(opts.MaxTokens)
+	if opts.Generation.MaxTokens > 0 {
+		maxTokens = int64(opts.Generation.MaxTokens)
 	}
 
 	msgs, err := convertMessages(reqCtx.Messages)
@@ -217,20 +217,20 @@ func buildMessageParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Strea
 
 	if sysText := reqCtx.System.FullText(); sysText != "" {
 		sysBlock := sdk.TextBlockParam{Text: sysText}
-		if opts.CacheRetention != "" && opts.CacheRetention != ai.CacheRetentionNone {
+		if opts.Cache.Retention != "" && opts.Cache.Retention != ai.CacheRetentionNone {
 			sysBlock.CacheControl = sdk.NewCacheControlEphemeralParam()
 		}
 		params.System = []sdk.TextBlockParam{sysBlock}
 	}
 
-	if opts.Temperature != nil {
-		params.Temperature = sdk.Float(*opts.Temperature)
+	if opts.Generation.Temperature != nil {
+		params.Temperature = sdk.Float(*opts.Generation.Temperature)
 	}
 
-	if budget := streamutil.ThinkingBudget(opts.ThinkingLevel, opts.ThinkingBudgets); budget > 0 {
+	if budget := streamutil.ThinkingBudget(opts.Generation.ThinkingLevel, opts.Generation.ThinkingBudgets); budget > 0 {
 		// Anthropic 要求 max_tokens > budget_tokens
 		if params.MaxTokens <= budget {
-			if opts.MaxTokens <= 0 {
+			if opts.Generation.MaxTokens <= 0 {
 				params.MaxTokens = budget + 4096
 			} else if params.MaxTokens > 1024 {
 				budget = params.MaxTokens - 1024

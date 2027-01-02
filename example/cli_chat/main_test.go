@@ -15,16 +15,10 @@ type cliStubProvider struct {
 	models []*ai.Model
 }
 
-func (p *cliStubProvider) ID() ai.ProviderID          { return p.id }
-func (p *cliStubProvider) Name() string               { return string(p.id) }
-func (p *cliStubProvider) BaseURL() string            { return "" }
-func (p *cliStubProvider) Headers() map[string]string { return nil }
-func (p *cliStubProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *cliStubProvider) ID() ai.ProviderID       { return p.id }
+func (p *cliStubProvider) Name() string            { return string(p.id) }
+func (p *cliStubProvider) ChatModels() []*ai.Model { return p.models }
 func (p *cliStubProvider) Stream(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
-	stream, _ := ai.NewAssistantMessageEventStream()
-	return stream
-}
-func (p *cliStubProvider) StreamSimple(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
 	stream, _ := ai.NewAssistantMessageEventStream()
 	return stream
 }

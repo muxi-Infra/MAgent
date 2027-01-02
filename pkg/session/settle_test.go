@@ -58,7 +58,7 @@ func TestRetryReplaysInputOnce(t *testing.T) {
 	})
 	var limits []int
 	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
-		limits = append(limits, *req.StreamDefaults.MaxTransportRetries)
+		limits = append(limits, *req.StreamDefaults.Transport.MaxTransportRetries)
 		if len(limits) == 1 {
 			return modelFailure(ctx, req, false)
 		}
@@ -184,7 +184,7 @@ func TestLateQueueAfterRecovery(t *testing.T) {
 		}
 		if calls == 3 {
 			msgs := req.ConvertToLlm(req.Messages)
-			if len(msgs) != 3 || msgs[2].(*ai.UserMessage).Content[0].(ai.TextContent).Text != "later" || *req.StreamDefaults.MaxTransportRetries != 2 {
+			if len(msgs) != 3 || msgs[2].(*ai.UserMessage).Content[0].(ai.TextContent).Text != "later" || *req.StreamDefaults.Transport.MaxTransportRetries != 2 {
 				t.Error("迟到的追问未单独处理", msgs)
 			}
 		}
@@ -229,7 +229,7 @@ func TestOverflowRecovery(t *testing.T) {
 					return modelFailure(ctx, req, true)
 				}
 				visible := req.ConvertToLlm(req.Messages)
-				if len(visible) != 2 || visible[0].(*ai.UserMessage).Content[0].(ai.TextContent).Text != "earlier" || visible[1].(*ai.UserMessage).Content[0].(ai.TextContent).Text != "new" || *req.StreamDefaults.MaxTransportRetries != 0 {
+				if len(visible) != 2 || visible[0].(*ai.UserMessage).Content[0].(ai.TextContent).Text != "earlier" || visible[1].(*ai.UserMessage).Content[0].(ai.TextContent).Text != "new" || *req.StreamDefaults.Transport.MaxTransportRetries != 0 {
 					t.Error("溢出恢复上下文错误", visible)
 				}
 				return playEvents(ctx, req, agent.AgentStart{}, agent.MessageEnd{Message: agent.WrapMessage(reply("ok"))}, agent.AgentEnd{})

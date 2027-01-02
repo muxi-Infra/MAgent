@@ -1,8 +1,10 @@
 package ai
 
 import (
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // 本文件承载 Models 运行时注册表、Provider/Translator 接口与 ModelsError 错误体系
@@ -49,15 +51,22 @@ func (e *ModelsError) Unwrap() error {
 	return e.Cause
 }
 
-// Provider 是模型供应商适配器接口。
+// Provider 是模型供应商核心适配器接口。
 type Provider interface {
 	ID() ProviderID
 	Name() string
+	Stream(model *Model, context RequestContext, opts StreamOptions) *AssistantMessageEventStream
+}
+
+// ProviderDefaults 是可选扩展接口，供需要提供供应商级默认 BaseURL 或请求头的 Provider 实现。
+type ProviderDefaults interface {
 	BaseURL() string
 	Headers() map[string]string
+}
+
+// ModelCatalogProvider 是可选扩展接口，供内置静态模型目录的 Provider 实现。
+type ModelCatalogProvider interface {
 	ChatModels() []*Model
-	Stream(model *Model, context RequestContext, opts StreamOptions) *AssistantMessageEventStream
-	StreamSimple(model *Model, context RequestContext, opts StreamOptions) *AssistantMessageEventStream
 }
 
 // Translator 是按协议类型（API）处理请求转换与流式解析的底层适配器接口，由 Provider 内部路由调用。
@@ -168,7 +177,9 @@ func (m *Models) ChatModels(providerID ProviderID) []*Model {
 	p, ok := m.Provider(providerID)
 	var base []*Model
 	if ok {
-		base = p.ChatModels()
+		if catalog, hasCatalog := p.(ModelCatalogProvider); hasCatalog {
+			base = catalog.ChatModels()
+		}
 	}
 
 	m.refreshMu.RLock()
@@ -211,9 +222,9 @@ func (m *Models) ChatModel(providerID ProviderID, modelID ModelID) (*Model, bool
 	return nil, false
 }
 
-// Stream 透传发起流式调用；按契约不消费 opts.ThinkingLevel。
+// Stream 透传发起流式调用；按契约不消费 opts.Generation.ThinkingLevel。
 func (m *Models) Stream(model *Model, context RequestContext, opts StreamOptions) *AssistantMessageEventStream {
-	opts.ThinkingLevel = ""
+	opts.Generation.ThinkingLevel = ""
 	return m.stream(model, context, opts, false)
 }
 
@@ -224,23 +235,35 @@ func (m *Models) StreamSimple(model *Model, context RequestContext, opts StreamO
 
 func (m *Models) stream(model *Model, context RequestContext, opts StreamOptions, simple bool) *AssistantMessageEventStream {
 	if model == nil {
-		return errorEventStream(&ModelsError{
+		return validationErrorStream(nil, &ModelsError{
 			Code:    ModelsErrorValidation,
 			Message: "ai: model is nil",
 		})
 	}
 	p, ok := m.Provider(model.Provider)
 	if !ok {
-		return errorEventStream(&ModelsError{
+		return validationErrorStream(model, &ModelsError{
 			Code:    ModelsErrorValidation,
 			Message: fmt.Sprintf("ai: unknown provider %q", model.Provider),
 		})
 	}
-	resolvedModel := modelWithBaseURL(model, p.BaseURL())
-	mergedOpts := mergeStreamOptions(p.Headers(), resolvedModel, opts, simple)
-	if simple {
-		return p.StreamSimple(resolvedModel, context, mergedOpts)
+	if simple && !isStandardThinkingLevel(opts.Generation.ThinkingLevel) {
+		return validationErrorStream(model, &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: fmt.Sprintf("ai: invalid thinking level %q", opts.Generation.ThinkingLevel),
+		})
 	}
+	if err := ValidateStreamRequest(model, context, opts); err != nil {
+		return validationErrorStream(model, err)
+	}
+	var providerBaseURL string
+	var providerHeaders map[string]string
+	if defs, hasDefs := p.(ProviderDefaults); hasDefs {
+		providerBaseURL = defs.BaseURL()
+		providerHeaders = defs.Headers()
+	}
+	resolvedModel := modelWithBaseURL(model, providerBaseURL)
+	mergedOpts := mergeStreamOptions(providerHeaders, resolvedModel, opts, simple)
 	return p.Stream(resolvedModel, context, mergedOpts)
 }
 
@@ -253,24 +276,45 @@ func modelWithBaseURL(model *Model, fallbackBaseURL string) *Model {
 	return &cloned
 }
 
-func errorEventStream(err error) *AssistantMessageEventStream {
+// validationErrorStream 构造与协议层 Emitter.Fail 一致的校验失败事件流，
+// 附带填充好基础元数据、StopReasonError 与单条 Diagnostic 的 Partial。
+func validationErrorStream(model *Model, err error) *AssistantMessageEventStream {
 	s, sink := NewAssistantMessageEventStream()
-	sink.Fail(nil, err)
+	partial := &AssistantMessage{
+		StopReason:   StopReasonError,
+		ErrorMessage: err.Error(),
+		Timestamp:    time.Now(),
+	}
+	if model != nil {
+		partial.API = model.API
+		partial.Provider = model.Provider
+		partial.Model = model.ID
+	}
+	code := string(ModelsErrorValidation)
+	var me *ModelsError
+	if errors.As(err, &me) && me.Code != "" {
+		code = string(me.Code)
+	}
+	partial.Diagnostics = []Diagnostic{{
+		Code:    code,
+		Message: err.Error(),
+	}}
+	sink.Fail(partial, err)
 	return s
 }
 
-// mergeStreamOptions 合并 Provider 默认请求头（保留 opts.Headers 中的 nil 抑制标记），
+// mergeStreamOptions 合并 Provider 默认请求头（保留 opts.Transport.Headers 中的 nil 抑制标记），
 // 并处理 StreamSimple 的 MaxTokens/ThinkingLevelMap 裁剪。
 func mergeStreamOptions(providerHeaders map[string]string, model *Model, opts StreamOptions, simple bool) StreamOptions {
 	var modelHeaders map[string]string
 	if model != nil {
 		modelHeaders = model.Headers
 	}
-	if len(providerHeaders) > 0 || len(modelHeaders) > 0 || len(opts.Headers) > 0 {
-		mergedHeaders := make(map[string]*string, len(providerHeaders)+len(modelHeaders)+len(opts.Headers))
+	if len(providerHeaders) > 0 || len(modelHeaders) > 0 || len(opts.Transport.Headers) > 0 {
+		mergedHeaders := make(map[string]*string, len(providerHeaders)+len(modelHeaders)+len(opts.Transport.Headers))
 		mergeStringHeaders(mergedHeaders, providerHeaders)
 		mergeStringHeaders(mergedHeaders, modelHeaders)
-		for k, v := range opts.Headers {
+		for k, v := range opts.Transport.Headers {
 			if v == nil {
 				// 保留 nil 墓碑，供下游 Translator 抑制 model.Headers 中的同名默认请求头
 				mergedHeaders[k] = nil
@@ -279,17 +323,17 @@ func mergeStreamOptions(providerHeaders map[string]string, model *Model, opts St
 			val := *v
 			mergedHeaders[k] = &val
 		}
-		opts.Headers = mergedHeaders
+		opts.Transport.Headers = mergedHeaders
 	}
 
 	if simple {
 		// MaxTokens 兜底与上限裁剪（clamp）
-		if opts.MaxTokens <= 0 && model.MaxTokens > 0 {
-			opts.MaxTokens = model.MaxTokens
-		} else if model.MaxTokens > 0 && opts.MaxTokens > model.MaxTokens {
-			opts.MaxTokens = model.MaxTokens
+		if opts.Generation.MaxTokens <= 0 && model.MaxTokens > 0 {
+			opts.Generation.MaxTokens = model.MaxTokens
+		} else if model.MaxTokens > 0 && opts.Generation.MaxTokens > model.MaxTokens {
+			opts.Generation.MaxTokens = model.MaxTokens
 		}
-		opts.ThinkingLevel = resolveThinkingLevel(model, opts.ThinkingLevel)
+		opts.Generation.ThinkingLevel = resolveThinkingLevel(model, opts.Generation.ThinkingLevel)
 	}
 
 	return opts

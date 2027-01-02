@@ -49,12 +49,12 @@ func WrapHTTPClient(base *http.Client, opts ai.StreamOptions, tracker *StatusTra
 	}
 
 	maxRetries := 2
-	if opts.MaxTransportRetries != nil {
-		maxRetries = max(0, *opts.MaxTransportRetries)
+	if opts.Transport.MaxTransportRetries != nil {
+		maxRetries = max(0, *opts.Transport.MaxTransportRetries)
 	}
 	maxDelay := 4000 * time.Millisecond
-	if opts.MaxRetryDelayMs > 0 {
-		maxDelay = time.Duration(opts.MaxRetryDelayMs) * time.Millisecond
+	if opts.Transport.MaxRetryDelayMs > 0 {
+		maxDelay = time.Duration(opts.Transport.MaxRetryDelayMs) * time.Millisecond
 	}
 
 	return &http.Client{
@@ -87,17 +87,17 @@ func (t *observedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		if err != nil {
 			return nil, err
 		}
-		if t.opts.OnPayload != nil && json.Valid(bodyBytes) {
-			t.opts.OnPayload(json.RawMessage(bytes.Clone(bodyBytes)))
+		if t.opts.Hooks.OnPayload != nil && json.Valid(bodyBytes) {
+			t.opts.Hooks.OnPayload(json.RawMessage(bytes.Clone(bodyBytes)))
 		}
 	}
 
 	for attempt := 0; ; attempt++ {
 		cloned := req.Clone(req.Context())
-		if t.opts.Identity.UserAgent != "" && cloned.Header.Get("User-Agent") == "" {
-			cloned.Header.Set("User-Agent", t.opts.Identity.UserAgent)
+		if t.opts.Transport.Identity.UserAgent != "" && cloned.Header.Get("User-Agent") == "" {
+			cloned.Header.Set("User-Agent", t.opts.Transport.Identity.UserAgent)
 		}
-		for k, v := range t.opts.Identity.Attribution {
+		for k, v := range t.opts.Transport.Identity.Attribution {
 			if k != "" && v != "" && cloned.Header.Get(k) == "" {
 				cloned.Header.Set(k, v)
 			}
@@ -150,15 +150,15 @@ func (t *observedTransport) attachResponseObservers(resp *http.Response) error {
 	if resp == nil || resp.Body == nil {
 		return nil
 	}
-	if t.opts.OnResponse == nil && t.opts.OnProviderStreamEvent == nil {
+	if t.opts.Hooks.OnResponse == nil && t.opts.Hooks.OnProviderStreamEvent == nil {
 		return nil
 	}
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if isSSE {
-		resp.Body = newSSEObserver(resp.Body, t.opts.OnProviderStreamEvent, t.opts.OnResponse)
+		resp.Body = newSSEObserver(resp.Body, t.opts.Hooks.OnProviderStreamEvent, t.opts.Hooks.OnResponse)
 		return nil
 	}
-	if t.opts.OnResponse == nil {
+	if t.opts.Hooks.OnResponse == nil {
 		return nil
 	}
 	raw, err := io.ReadAll(resp.Body)
@@ -173,7 +173,7 @@ func (t *observedTransport) attachResponseObservers(resp *http.Response) error {
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(raw))
 	if json.Valid(raw) {
-		t.opts.OnResponse(json.RawMessage(bytes.Clone(raw)))
+		t.opts.Hooks.OnResponse(json.RawMessage(bytes.Clone(raw)))
 	}
 	return nil
 }

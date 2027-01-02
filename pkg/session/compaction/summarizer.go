@@ -91,9 +91,11 @@ func (s *defaultSummarizer) Summarize(ctx context.Context, in SummaryInput) (Sum
 	}
 
 	streamOpts := ai.StreamOptions{
-		Ctx:           ctx,
-		ThinkingLevel: s.thinkingLevel,
-		MaxTokens:     s.maxTokens,
+		Ctx: ctx,
+		Generation: ai.GenerationOptions{
+			ThinkingLevel: s.thinkingLevel,
+			MaxTokens:     s.maxTokens,
+		},
 	}
 
 	msg, err := s.streamFn(ctx, s.model, req, streamOpts)

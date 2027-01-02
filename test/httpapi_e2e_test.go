@@ -271,11 +271,9 @@ type e2eProvider struct {
 	fn     func(ctx context.Context, model *ai.Model, req ai.RequestContext, sink *ai.AssistantMessageEventSink)
 }
 
-func (p *e2eProvider) ID() ai.ProviderID          { return "openai" }
-func (p *e2eProvider) Name() string               { return "openai" }
-func (p *e2eProvider) BaseURL() string            { return "" }
-func (p *e2eProvider) Headers() map[string]string { return nil }
-func (p *e2eProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *e2eProvider) ID() ai.ProviderID       { return "openai" }
+func (p *e2eProvider) Name() string            { return "openai" }
+func (p *e2eProvider) ChatModels() []*ai.Model { return p.models }
 
 func (p *e2eProvider) Stream(model *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
 	stream, sink := ai.NewAssistantMessageEventStream()
@@ -297,10 +295,6 @@ func (p *e2eProvider) Stream(model *ai.Model, req ai.RequestContext, opts ai.Str
 		p.fn(streamCtx, model, req, sink)
 	}()
 	return stream
-}
-
-func (p *e2eProvider) StreamSimple(model *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(model, req, opts)
 }
 
 type e2eTool struct {

@@ -202,3 +202,71 @@ func TestNewProviderPropagatesHTTPClientErrors(t *testing.T) {
 		t.Fatalf("err = %v, want %v", err, sentinel)
 	}
 }
+
+func TestModelsStreamSimpleWithCustomThinkingLevelMap(t *testing.T) {
+	var gotBodies []map[string]any
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			gotBodies = append(gotBodies, body)
+			return sseResp("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"deepseek-reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	}
+	p := providers.New("deepseek", providers.WithHTTPClient(client))
+	models := ai.NewModels(ai.ModelsOptions{Providers: []ai.Provider{p}})
+
+	mappedFull := "full"
+	model := &ai.Model{
+		BaseModel: ai.BaseModel{
+			ID:       "deepseek-reasoner",
+			Provider: "deepseek",
+			API:      ai.APIOpenAICompletions,
+			BaseURL:  "https://api.deepseek.com/v1",
+		},
+		Reasoning: true,
+		ThinkingLevelMap: map[ai.ThinkingLevel]*string{
+			ai.ThinkingHigh:  &mappedFull,
+			ai.ThinkingXHigh: nil, // 不支持时向下 clamp 到 high -> "full"
+		},
+	}
+
+	// 1. 合法档位 high 映射为自定义字符串 "full" 后应顺利通过 streamutil.RunStream
+	if _, err := models.StreamSimple(model, ai.RequestContext{
+		Messages: []ai.Message{ai.NewUserText("hi")},
+	}, ai.StreamOptions{
+		Ctx:        context.Background(),
+		APIKey:     "test-key",
+		Generation: ai.GenerationOptions{ThinkingLevel: ai.ThinkingHigh},
+	}).Result(); err != nil {
+		t.Fatalf("StreamSimple with custom mapped ThinkingLevel failed: %v", err)
+	}
+
+	// 2. 不支持的 xhigh 向下 clamp 到 high -> "full" 也应正常通过
+	if _, err := models.StreamSimple(model, ai.RequestContext{
+		Messages: []ai.Message{ai.NewUserText("hi")},
+	}, ai.StreamOptions{
+		Ctx:        context.Background(),
+		APIKey:     "test-key",
+		Generation: ai.GenerationOptions{ThinkingLevel: ai.ThinkingXHigh},
+	}).Result(); err != nil {
+		t.Fatalf("StreamSimple with clamped custom ThinkingLevel failed: %v", err)
+	}
+	if len(gotBodies) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(gotBodies))
+	}
+
+	// 3. 调用方直接把非标准目标词 "full" 当原始档位传给 StreamSimple 仍应被入口校验拒绝
+	_, err := models.StreamSimple(model, ai.RequestContext{
+		Messages: []ai.Message{ai.NewUserText("hi")},
+	}, ai.StreamOptions{
+		Ctx:        context.Background(),
+		APIKey:     "test-key",
+		Generation: ai.GenerationOptions{ThinkingLevel: ai.ThinkingLevel("full")},
+	}).Result()
+	var me *ai.ModelsError
+	if !errors.As(err, &me) || me.Code != ai.ModelsErrorValidation {
+		t.Fatalf("raw non-standard ThinkingLevel to StreamSimple err = %v, want ModelsErrorValidation", err)
+	}
+}

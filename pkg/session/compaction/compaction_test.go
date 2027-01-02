@@ -219,15 +219,10 @@ type mockProvider struct {
 	model *ai.Model
 }
 
-func (p *mockProvider) ID() ai.ProviderID          { return p.model.Provider }
-func (p *mockProvider) Name() string               { return "mock" }
-func (p *mockProvider) BaseURL() string            { return "" }
-func (p *mockProvider) Headers() map[string]string { return nil }
-func (p *mockProvider) ChatModels() []*ai.Model    { return []*ai.Model{p.model} }
+func (p *mockProvider) ID() ai.ProviderID       { return p.model.Provider }
+func (p *mockProvider) Name() string            { return "mock" }
+func (p *mockProvider) ChatModels() []*ai.Model { return []*ai.Model{p.model} }
 func (p *mockProvider) Stream(_ *ai.Model, _ ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.emit()
-}
-func (p *mockProvider) StreamSimple(_ *ai.Model, _ ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
 	return p.emit()
 }
 func (p *mockProvider) emit() *ai.AssistantMessageEventStream {

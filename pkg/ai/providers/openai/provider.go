@@ -46,7 +46,7 @@ func NewCompletionsTranslator(opts ...Option) *CompletionsTranslator {
 
 // Stream 执行 OpenAI Chat Completions 流式调用。
 func (t *CompletionsTranslator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
 		reqOpts, err := buildRequestOptions(t.httpClient, model, opts, emitter.StatusTracker())
 		if err != nil {
 			emitter.Fail(ctx, err, ai.Usage{})
@@ -75,7 +75,7 @@ func NewResponsesTranslator(opts ...Option) *ResponsesTranslator {
 
 // Stream 执行 OpenAI Responses 流式调用。
 func (t *ResponsesTranslator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
 		reqOpts, err := buildRequestOptions(t.httpClient, model, opts, emitter.StatusTracker())
 		if err != nil {
 			emitter.Fail(ctx, err, ai.Usage{})

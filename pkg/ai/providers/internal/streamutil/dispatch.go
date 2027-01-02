@@ -36,23 +36,9 @@ func (p *TranslatorProvider) ID() ai.ProviderID { return p.id }
 // Name 返回供应商展示名称。
 func (p *TranslatorProvider) Name() string { return p.name }
 
-// BaseURL 返回供应商级默认 BaseURL（未配置时由模型或环境覆盖）。
-func (p *TranslatorProvider) BaseURL() string { return "" }
-
-// Headers 返回供应商级默认请求头。
-func (p *TranslatorProvider) Headers() map[string]string { return nil }
-
-// ChatModels 返回静态注册的对话模型列表。
-func (p *TranslatorProvider) ChatModels() []*ai.Model { return nil }
-
-// Stream 按契约透传调用（不消费 ThinkingLevel），并按 model.API 路由到 Translator。
+// Stream 按 model.API 路由到对应的 Translator；不清空 ThinkingLevel，
+// 由上层 Models.Stream / Models.StreamSimple 决定是否消费或归一化思考档位。
 func (p *TranslatorProvider) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	opts.ThinkingLevel = ""
-	return Dispatch(model, reqCtx, opts, p.defaultAPI, p.translators, p.id)
-}
-
-// StreamSimple 消费 ThinkingLevel 执行流式调用，并按 model.API 路由到 Translator。
-func (p *TranslatorProvider) StreamSimple(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
 	return Dispatch(model, reqCtx, opts, p.defaultAPI, p.translators, p.id)
 }
 
@@ -71,7 +57,7 @@ func Dispatch(
 	}
 	tr, ok := translators[api]
 	if !ok {
-		return RunStream(model, opts, func(ctx context.Context, emitter *Emitter) {
+		return RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *Emitter) {
 			emitter.Fail(ctx, &ai.ModelsError{
 				Code:    ai.ModelsErrorValidation,
 				Message: fmt.Sprintf("%s: unsupported API %q", providerID, api),
@@ -81,9 +67,10 @@ func Dispatch(
 	return tr.Stream(model, reqCtx, opts)
 }
 
-// RunStream 统一管理异步事件流创建、消费端关闭监听、传输协议校验与模型空指针校验。
+// RunStream 统一管理异步事件流创建、消费端关闭监听与基础请求参数校验。
 func RunStream(
 	model *ai.Model,
+	reqCtx ai.RequestContext,
 	opts ai.StreamOptions,
 	fn func(ctx context.Context, emitter *Emitter),
 ) *ai.AssistantMessageEventStream {
@@ -105,31 +92,11 @@ func RunStream(
 		}()
 
 		emitter := NewEmitter(model, sink)
-		if model == nil {
-			emitter.Fail(ctx, &ai.ModelsError{
-				Code:    ai.ModelsErrorValidation,
-				Message: "ai: model is nil",
-			}, ai.Usage{})
-			return
-		}
-		if err := ValidateTransport(opts.Transport); err != nil {
+		if err := ai.ValidateStreamRequest(model, reqCtx, opts); err != nil {
 			emitter.Fail(ctx, err, ai.Usage{})
 			return
 		}
 		fn(ctx, emitter)
 	}()
 	return outStream
-}
-
-// ValidateTransport 校验请求的传输协议是否受当前 HTTP/SSE 适配器支持。
-func ValidateTransport(t ai.Transport) error {
-	switch t {
-	case "", ai.TransportAuto, ai.TransportSSE:
-		return nil
-	default:
-		return &ai.ModelsError{
-			Code:    ai.ModelsErrorValidation,
-			Message: fmt.Sprintf("ai: unsupported transport %q", t),
-		}
-	}
 }

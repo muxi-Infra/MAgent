@@ -33,10 +33,14 @@ func sseResponse(body string) *http.Response {
 func TestAnthropicStreamThinkingTextToolAndCost(t *testing.T) {
 	var gotBody map[string]any
 	var gotAPIKey string
+	var gotDefaultHeader string
+	var gotDroppedHeader string
 
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			gotAPIKey = r.Header.Get("X-Api-Key")
+			gotDefaultHeader = r.Header.Get("X-Default")
+			gotDroppedHeader = r.Header.Get("X-Drop")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &gotBody)
 
@@ -74,6 +78,7 @@ func TestAnthropicStreamThinkingTextToolAndCost(t *testing.T) {
 			Provider: "anthropic",
 			API:      ai.APIAnthropicMessages,
 			BaseURL:  "https://api.anthropic.com",
+			Headers:  map[string]string{"X-Default": "keep", "X-Drop": "remove-me"},
 			Cost: ai.ModelCost{
 				Input:      20,
 				Output:     100,
@@ -103,19 +108,44 @@ func TestAnthropicStreamThinkingTextToolAndCost(t *testing.T) {
 			&ai.ToolResultMessage{ToolCallID: "t2", Content: []ai.Content{ai.TextContent{Text: "b"}}},
 		},
 	}
+	temp := 0.5
 	opts := ai.StreamOptions{
-		Ctx:            context.Background(),
-		APIKey:         "sk-ant-test",
-		CacheRetention: ai.CacheRetentionShort,
-		ThinkingLevel:  ai.ThinkingLow,
+		Ctx:    context.Background(),
+		APIKey: "sk-ant-test",
+		Generation: ai.GenerationOptions{
+			ThinkingLevel: ai.ThinkingLow,
+			Temperature:   &temp,
+			MaxTokens:     8192,
+		},
+		Cache: ai.CacheOptions{
+			Retention: ai.CacheRetentionShort,
+		},
+		Transport: ai.TransportOptions{
+			Headers: map[string]*string{"X-Drop": nil},
+		},
 	}
 
-	msg, err := p.StreamSimple(model, reqCtx, opts).Result()
+	msg, err := p.Stream(model, reqCtx, opts).Result()
 	if err != nil {
 		t.Fatalf("Result error: %v", err)
 	}
-	if gotAPIKey != "sk-ant-test" {
-		t.Fatalf("X-Api-Key = %q, want sk-ant-test", gotAPIKey)
+	if gotAPIKey != "sk-ant-test" || gotDefaultHeader != "keep" || gotDroppedHeader != "" {
+		t.Fatalf("unexpected headers: key=%q default=%q dropped=%q", gotAPIKey, gotDefaultHeader, gotDroppedHeader)
+	}
+	if gotBody["temperature"] != 0.5 || gotBody["max_tokens"] != float64(8192) {
+		t.Fatalf("unexpected temperature/max_tokens: temp=%v max_tokens=%v", gotBody["temperature"], gotBody["max_tokens"])
+	}
+	// 验证 system cache_control 与 thinking 请求体语义一致
+	sysBlocks, _ := gotBody["system"].([]any)
+	if len(sysBlocks) != 1 {
+		t.Fatalf("expected 1 system block, got %v", gotBody["system"])
+	}
+	sysBlock, _ := sysBlocks[0].(map[string]any)
+	if cc, ok := sysBlock["cache_control"].(map[string]any); !ok || cc["type"] != "ephemeral" {
+		t.Fatalf("expected system cache_control=ephemeral, got %v", sysBlock["cache_control"])
+	}
+	if thinking, ok := gotBody["thinking"].(map[string]any); !ok || thinking["type"] != "enabled" {
+		t.Fatalf("expected thinking.type=enabled, got %v", gotBody["thinking"])
 	}
 	// 两条连续的 ToolResultMessage 应合并成一条 user 消息
 	msgs, _ := gotBody["messages"].([]any)
@@ -267,13 +297,15 @@ func TestAnthropicContextOverflowAndNonOverflowErrors(t *testing.T) {
 				model,
 				ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
 				ai.StreamOptions{
-					Ctx:                 context.Background(),
-					APIKey:              "sk-ant-test",
-					MaxTransportRetries: &zero,
-					OnResponse: func(raw json.RawMessage) {
-						mu.Lock()
-						gotResp = raw
-						mu.Unlock()
+					Ctx:       context.Background(),
+					APIKey:    "sk-ant-test",
+					Transport: ai.TransportOptions{MaxTransportRetries: &zero},
+					Hooks: ai.StreamHooks{
+						OnResponse: func(raw json.RawMessage) {
+							mu.Lock()
+							gotResp = raw
+							mu.Unlock()
+						},
 					},
 				},
 			).Result()

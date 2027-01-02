@@ -12,6 +12,7 @@ build:
 
 vet:
 	go vet ./...
+	go vet -tags integration ./...
 	go vet -C example/cli_chat .
 
 test:

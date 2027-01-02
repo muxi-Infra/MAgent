@@ -52,10 +52,10 @@ func newHistoryStore(
 	return &historyStore{
 		store:           st,
 		models:          models,
-		defaultModel:    cloneModel(defaultModel),
+		defaultModel:    ai.CloneModel(defaultModel),
 		defaultThinking: defaultThinking,
 		roles:           roles,
-		model:           cloneModel(defaultModel),
+		model:           ai.CloneModel(defaultModel),
 		thinkingLevel:   defaultThinking,
 		tools:           slices.Clone(tools),
 	}
@@ -118,7 +118,7 @@ func (h *historyStore) Snapshot() historySnapshot {
 	return historySnapshot{
 		SessionID:     h.header.ID,
 		LeafID:        h.leafID,
-		Model:         cloneModel(h.model),
+		Model:         ai.CloneModel(h.model),
 		ThinkingLevel: h.thinkingLevel,
 		Tools:         slices.Clone(h.toolNames),
 	}
@@ -147,7 +147,7 @@ func (h *historyStore) LeafID() store.EntryID {
 func (h *historyStore) Model() *ai.Model {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return cloneModel(h.model)
+	return ai.CloneModel(h.model)
 }
 
 func (h *historyStore) ThinkingLevel() ThinkingLevel {
@@ -202,10 +202,10 @@ func (h *historyStore) SetModel(ctx context.Context, model *ai.Model) (*ai.Model
 	if model == nil {
 		return nil, fmt.Errorf("%w: nil model", ErrInvalidOptions)
 	}
-	next := cloneModel(model)
+	next := ai.CloneModel(model)
 	if h.HasCommittedAssistant() {
 		if err := h.AppendEntry(ctx, &store.ModelChangeEntry{
-			Provider: next.Provider, ModelID: next.ID, Snapshot: cloneModel(next),
+			Provider: next.Provider, ModelID: next.ID, Snapshot: ai.CloneModel(next),
 		}); err != nil {
 			return nil, err
 		}
@@ -213,7 +213,7 @@ func (h *historyStore) SetModel(ctx context.Context, model *ai.Model) (*ai.Model
 	h.mu.Lock()
 	h.model = next
 	h.mu.Unlock()
-	return cloneModel(next), nil
+	return ai.CloneModel(next), nil
 }
 
 func (h *historyStore) SetThinkingLevel(ctx context.Context, level ThinkingLevel) (bool, error) {
@@ -255,7 +255,7 @@ type branchState struct {
 func (h *historyStore) BranchState(leaf store.EntryID) (branchState, error) {
 	h.mu.RLock()
 	entries := slices.Clone(h.entries)
-	defaultModel := cloneModel(h.defaultModel)
+	defaultModel := ai.CloneModel(h.defaultModel)
 	defaultThinking := h.defaultThinking
 	h.mu.RUnlock()
 
@@ -271,16 +271,16 @@ func (h *historyStore) BranchState(leaf store.EntryID) (branchState, error) {
 		}
 	}
 	if h.overrideModel && defaultModel != nil {
-		state.model = cloneModel(defaultModel)
+		state.model = ai.CloneModel(defaultModel)
 	} else if modelChange != nil {
 		model, err := h.resolveModelChange(modelChange)
 		if err != nil {
 			return state, err
 		}
-		state.model = cloneModel(model)
+		state.model = ai.CloneModel(model)
 	} else if history.ModelID != "" {
 		if model, ok := h.models.ChatModel(history.Provider, history.ModelID); ok && model != nil {
-			state.model = cloneModel(model)
+			state.model = ai.CloneModel(model)
 		}
 	}
 	if history.ThinkingLevel != "" {
@@ -397,7 +397,7 @@ func (h *historyStore) BuildRunMessages() ([]agent.AgentMessage, error) {
 	leaf := h.leafID
 	committed := h.hasCommittedAssistant
 	uncommitted := slices.Clone(h.uncommitted)
-	model := cloneModel(h.model)
+	model := ai.CloneModel(h.model)
 	level := h.thinkingLevel
 	h.mu.RUnlock()
 
@@ -602,7 +602,7 @@ func (h *historyStore) firstChanges(history transcript.Result, model *ai.Model, 
 	}
 	var changes []store.Entry
 	if model != nil && (model.ID != id || model.Provider != provider) {
-		changes = append(changes, &store.ModelChangeEntry{Provider: model.Provider, ModelID: model.ID, Snapshot: cloneModel(model)})
+		changes = append(changes, &store.ModelChangeEntry{Provider: model.Provider, ModelID: model.ID, Snapshot: ai.CloneModel(model)})
 	}
 	if thinkingLevel != level {
 		changes = append(changes, &store.ThinkingLevelChangeEntry{Level: thinkingLevel})

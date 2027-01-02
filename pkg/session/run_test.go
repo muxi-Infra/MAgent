@@ -100,7 +100,7 @@ func TestRunRequest(t *testing.T) {
 	s := openSession(t, opts)
 	s.runAgent = func(ctx context.Context, req agent.RunRequest) (agent.RunResult, error) {
 		if req.Model.ID != "test" || req.ThinkingLevel != ai.ThinkingOff || len(req.Tools) != 1 || req.System.Tools[0].Name != "lookup" ||
-			req.StreamFn == nil || req.StreamDefaults.SessionID != "s1" || *req.StreamDefaults.MaxTransportRetries != 2 {
+			req.StreamFn == nil || req.StreamDefaults.SessionID != "s1" || *req.StreamDefaults.Transport.MaxTransportRetries != 2 {
 			t.Error("请求配置不符")
 		}
 		msgs, err := req.TransformContext(ctx, req.Messages)

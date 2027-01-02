@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -88,12 +87,9 @@ type ToolCallDecision struct {
 
 // RequestSnapshot 在每次模型请求前预填充当前运行时参数，仅对当次请求生效。
 type RequestSnapshot struct {
-	Model          *ai.Model
-	ThinkingLevel  ai.ThinkingLevel
-	Temperature    *float64
-	MaxTokens      int
-	CacheRetention ai.CacheRetention
-	SamplingParams map[string]json.RawMessage
+	Model      *ai.Model
+	Generation ai.GenerationOptions
+	Cache      ai.CacheOptions
 }
 
 // TurnSnapshot 封装本轮助手回复与工具执行结果，供 FinishTurn / PrepareNextTurn 消费。

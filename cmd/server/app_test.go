@@ -169,11 +169,9 @@ type mockModelProvider struct {
 	fn     func(ctx context.Context, model *ai.Model, req ai.RequestContext, sink *ai.AssistantMessageEventSink)
 }
 
-func (p *mockModelProvider) ID() ai.ProviderID          { return "openai" }
-func (p *mockModelProvider) Name() string               { return "openai" }
-func (p *mockModelProvider) BaseURL() string            { return "" }
-func (p *mockModelProvider) Headers() map[string]string { return nil }
-func (p *mockModelProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *mockModelProvider) ID() ai.ProviderID       { return "openai" }
+func (p *mockModelProvider) Name() string            { return "openai" }
+func (p *mockModelProvider) ChatModels() []*ai.Model { return p.models }
 
 func (p *mockModelProvider) Stream(model *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
 	stream, sink := ai.NewAssistantMessageEventStream()
@@ -195,10 +193,6 @@ func (p *mockModelProvider) Stream(model *ai.Model, req ai.RequestContext, opts 
 		p.fn(streamCtx, model, req, sink)
 	}()
 	return stream
-}
-
-func (p *mockModelProvider) StreamSimple(model *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(model, req, opts)
 }
 
 type noopControl struct{}

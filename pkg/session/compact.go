@@ -280,8 +280,8 @@ func (c *compactor) summarizerStreamFunc() compaction.StreamFunc {
 		if opts.SessionID == "" {
 			opts.SessionID = c.history.SessionID()
 		}
-		if opts.Env == nil {
-			opts.Env = maps.Clone(c.opts.ProviderEnv)
+		if opts.Transport.Env == nil {
+			opts.Transport.Env = maps.Clone(c.opts.ProviderEnv)
 		}
 		if opts.APIKey == "" {
 			key, err := c.resolveAPIKey(ctx, mdl)
@@ -290,9 +290,9 @@ func (c *compactor) summarizerStreamFunc() compaction.StreamFunc {
 			}
 			opts.APIKey = key
 		}
-		if opts.MaxTransportRetries == nil && c.opts.StreamDefaults.MaxTransportRetries != nil {
-			v := *c.opts.StreamDefaults.MaxTransportRetries
-			opts.MaxTransportRetries = &v
+		if opts.Transport.MaxTransportRetries == nil && c.opts.StreamDefaults.Transport.MaxTransportRetries != nil {
+			v := *c.opts.StreamDefaults.Transport.MaxTransportRetries
+			opts.Transport.MaxTransportRetries = &v
 		}
 		return c.opts.Models.StreamSimple(mdl, rc, opts).Result()
 	}

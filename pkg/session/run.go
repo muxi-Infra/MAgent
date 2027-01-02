@@ -122,9 +122,9 @@ func (s *Session) runOnce(r *sessionRun, input agent.AgentMessage, a *runAttempt
 		if a.recovery {
 			retries = 0
 		}
-		defaults.MaxTransportRetries = &retries
+		defaults.Transport.MaxTransportRetries = &retries
 	}
-	defaults.Env = maps.Clone(s.opts.ProviderEnv)
+	defaults.Transport.Env = maps.Clone(s.opts.ProviderEnv)
 	toolTimeout := s.opts.ToolTimeout
 	if toolTimeout < 0 {
 		toolTimeout = 0

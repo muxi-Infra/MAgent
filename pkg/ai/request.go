@@ -1,8 +1,10 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -44,26 +46,152 @@ type ClientIdentity struct {
 	Attribution map[string]string `json:"attribution,omitempty"`
 }
 
-// StreamOptions 是一次模型调用的可选控制参数与回调。
+// GenerationOptions 承载单次请求的推理与采样控制参数。
+type GenerationOptions struct {
+	ThinkingLevel   ThinkingLevel              `json:"thinkingLevel,omitempty"` // 仅被 Models.StreamSimple 消费；Models.Stream 会显式清空
+	ThinkingBudgets map[ThinkingLevel]int      `json:"thinkingBudgets,omitempty"`
+	Temperature     *float64                   `json:"temperature,omitempty"` // nil = 使用模型/provider 默认值
+	MaxTokens       int                        `json:"maxTokens,omitempty"`   // 0 = 使用 Model.MaxTokens；Models.StreamSimple 下上限裁剪
+	SamplingParams  map[string]json.RawMessage `json:"samplingParams,omitempty"`
+}
+
+// CacheOptions 承载提示缓存控制参数（后续扩展锚点）。
+type CacheOptions struct {
+	Retention CacheRetention `json:"retention,omitempty"`
+}
+
+// TransportOptions 承载传输模式、客户端身份、请求头、环境覆盖与传输重试策略。
+type TransportOptions struct {
+	Mode                Transport          `json:"mode,omitempty"` // 空 = TransportAuto
+	Identity            ClientIdentity     `json:"identity,omitempty"`
+	Headers             map[string]*string `json:"-"` // nil 值作为墓碑抑制同名默认请求头
+	Env                 map[string]string  `json:"-"` // provider 级环境覆盖
+	MaxRetryDelayMs     int                `json:"maxRetryDelayMs,omitempty"`
+	MaxTransportRetries *int               `json:"maxTransportRetries,omitempty"` // nil = 默认 2；*0 = 不重试
+}
+
+// StreamHooks 承载单次请求的观测回调（禁止序列化）。
+type StreamHooks struct {
+	OnPayload             func(json.RawMessage) `json:"-"`
+	OnResponse            func(json.RawMessage) `json:"-"`
+	OnProviderStreamEvent func(json.RawMessage) `json:"-"`
+}
+
+// StreamOptions 是一次模型调用的唯一可选控制参数与回调入口。
 type StreamOptions struct {
-	Ctx                   context.Context            `json:"-"` // nil = context.Background()
-	APIKey                string                     `json:"-"` // 空 = 由 Models 凭据解析
-	SessionID             string                     `json:"sessionId,omitempty"`
-	Identity              ClientIdentity             `json:"identity,omitempty"`
-	ThinkingLevel         ThinkingLevel              `json:"thinkingLevel,omitempty"` // 只被 StreamSimple 消费；"off" 或空表示关闭/不传
-	ThinkingBudgets       map[ThinkingLevel]int      `json:"thinkingBudgets,omitempty"`
-	Temperature           *float64                   `json:"temperature,omitempty"` // nil = 使用模型/provider 默认值
-	MaxTokens             int                        `json:"maxTokens,omitempty"`   // 0 = 使用 Model.MaxTokens
-	Transport             Transport                  `json:"transport,omitempty"`   // 空 = TransportAuto
-	CacheRetention        CacheRetention             `json:"cacheRetention,omitempty"`
-	SamplingParams        map[string]json.RawMessage `json:"samplingParams,omitempty"`
-	Headers               map[string]*string         `json:"-"` // nil 值抑制同名默认请求头
-	Env                   map[string]string          `json:"-"` // provider 级环境覆盖
-	MaxRetryDelayMs       int                        `json:"maxRetryDelayMs,omitempty"`
-	MaxTransportRetries   *int                       `json:"maxTransportRetries,omitempty"` // nil = 默认 2；*0 = 不重试
-	OnPayload             func(json.RawMessage)      `json:"-"`
-	OnResponse            func(json.RawMessage)      `json:"-"`
-	OnProviderStreamEvent func(json.RawMessage)      `json:"-"`
+	Ctx        context.Context   `json:"-"` // nil = context.Background()
+	APIKey     string            `json:"-"` // 空 = 由 Provider/Translator 按 APIKey > Transport.Env > SDK 默认解析
+	SessionID  string            `json:"sessionId,omitempty"`
+	Generation GenerationOptions `json:"generation,omitempty"`
+	Cache      CacheOptions      `json:"cache,omitempty"`
+	Transport  TransportOptions  `json:"transport,omitempty"`
+	Hooks      StreamHooks       `json:"-"`
+}
+
+// ValidateStreamRequest 校验单次模型调用的基础参数合法性与 JSON 结构。
+// 校验失败统一返回 *ModelsError{Code: ModelsErrorValidation, Retryable: false}。
+func ValidateStreamRequest(model *Model, reqCtx RequestContext, opts StreamOptions) error {
+	if model == nil {
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: "ai: model is nil",
+		}
+	}
+	switch opts.Transport.Mode {
+	case "", TransportAuto, TransportSSE:
+	default:
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: fmt.Sprintf("ai: unsupported transport %q", opts.Transport.Mode),
+		}
+	}
+	switch opts.Cache.Retention {
+	case "", CacheRetentionNone, CacheRetentionShort, CacheRetentionLong:
+	default:
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: fmt.Sprintf("ai: invalid cache retention %q", opts.Cache.Retention),
+		}
+	}
+	if !isStandardThinkingLevel(opts.Generation.ThinkingLevel) && !isMappedThinkingTarget(model, opts.Generation.ThinkingLevel) {
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: fmt.Sprintf("ai: invalid thinking level %q", opts.Generation.ThinkingLevel),
+		}
+	}
+	if opts.Generation.MaxTokens < 0 {
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: "ai: maxTokens must be non-negative",
+		}
+	}
+	if opts.Transport.MaxRetryDelayMs < 0 {
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: "ai: maxRetryDelayMs must be non-negative",
+		}
+	}
+	if opts.Transport.MaxTransportRetries != nil && *opts.Transport.MaxTransportRetries < 0 {
+		return &ModelsError{
+			Code:    ModelsErrorValidation,
+			Message: "ai: maxTransportRetries must be non-negative",
+		}
+	}
+	for k, raw := range model.SamplingParams {
+		if _, overridden := opts.Generation.SamplingParams[k]; overridden {
+			continue
+		}
+		if !json.Valid(raw) {
+			return &ModelsError{
+				Code:    ModelsErrorValidation,
+				Message: fmt.Sprintf("ai: invalid model sampling_param %q", k),
+			}
+		}
+	}
+	for k, raw := range opts.Generation.SamplingParams {
+		if !json.Valid(raw) {
+			return &ModelsError{
+				Code:    ModelsErrorValidation,
+				Message: fmt.Sprintf("ai: invalid sampling_param %q", k),
+			}
+		}
+	}
+	for _, tool := range reqCtx.System.Tools {
+		if len(tool.Parameters) == 0 {
+			continue
+		}
+		trimmed := bytes.TrimSpace(tool.Parameters)
+		if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+			return &ModelsError{
+				Code:    ModelsErrorValidation,
+				Message: fmt.Sprintf("ai: invalid tool schema for %q: parameters must be a JSON object", tool.Name),
+			}
+		}
+	}
+	return nil
+}
+
+func isStandardThinkingLevel(level ThinkingLevel) bool {
+	switch level {
+	case "", ThinkingOff, ThinkingMinimal, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh, ThinkingMax:
+		return true
+	default:
+		return false
+	}
+}
+
+// isMappedThinkingTarget 判断 level 是否命中模型 ThinkingLevelMap 中声明的非空目标字符串，
+// 用于允许 Models.StreamSimple 映射后的供应商自定义档位通过协议层校验。
+func isMappedThinkingTarget(model *Model, level ThinkingLevel) bool {
+	if model == nil || level == "" {
+		return false
+	}
+	for _, mapped := range model.ThinkingLevelMap {
+		if mapped != nil && *mapped != "" && ThinkingLevel(*mapped) == level {
+			return true
+		}
+	}
+	return false
 }
 
 // NormalizeContext 对系统状态与消息列表做防御性拷贝与契约规范化，

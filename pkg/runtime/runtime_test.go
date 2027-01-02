@@ -23,11 +23,9 @@ type stubProvider struct {
 	onStream func(ai.RequestContext)
 }
 
-func (p *stubProvider) ID() ai.ProviderID          { return p.id }
-func (p *stubProvider) Name() string               { return string(p.id) }
-func (p *stubProvider) BaseURL() string            { return "" }
-func (p *stubProvider) Headers() map[string]string { return nil }
-func (p *stubProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *stubProvider) ID() ai.ProviderID       { return p.id }
+func (p *stubProvider) Name() string            { return string(p.id) }
+func (p *stubProvider) ChatModels() []*ai.Model { return p.models }
 func (p *stubProvider) Stream(_ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
 	if p.onStream != nil {
 		p.onStream(req)
@@ -35,9 +33,6 @@ func (p *stubProvider) Stream(_ *ai.Model, req ai.RequestContext, _ ai.StreamOpt
 	stream, sink := ai.NewAssistantMessageEventStream()
 	sink.Done(&ai.AssistantMessage{StopReason: ai.StopReasonStop})
 	return stream
-}
-func (p *stubProvider) StreamSimple(_ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(nil, req, ai.StreamOptions{})
 }
 
 func runtimeTestModels() *ai.Models {
@@ -176,10 +171,8 @@ type toolCallOnceProvider struct {
 	turns *int
 }
 
-func (p *toolCallOnceProvider) ID() ai.ProviderID          { return "stub" }
-func (p *toolCallOnceProvider) Name() string               { return "stub" }
-func (p *toolCallOnceProvider) BaseURL() string            { return "" }
-func (p *toolCallOnceProvider) Headers() map[string]string { return nil }
+func (p *toolCallOnceProvider) ID() ai.ProviderID { return "stub" }
+func (p *toolCallOnceProvider) Name() string      { return "stub" }
 func (p *toolCallOnceProvider) ChatModels() []*ai.Model {
 	return []*ai.Model{{BaseModel: ai.BaseModel{Provider: "stub", ID: "m1"}, ContextWindow: 1000, MaxTokens: 100}}
 }
@@ -197,9 +190,6 @@ func (p *toolCallOnceProvider) Stream(_ *ai.Model, _ ai.RequestContext, _ ai.Str
 		sink.Done(&ai.AssistantMessage{StopReason: ai.StopReasonStop})
 	}
 	return stream
-}
-func (p *toolCallOnceProvider) StreamSimple(m *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(m, req, opts)
 }
 
 type stubEchoTool struct{}

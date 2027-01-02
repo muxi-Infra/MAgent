@@ -53,6 +53,12 @@ func DecodeToolSchema(providerName string, tool ai.Tool) (map[string]any, error)
 			Cause:   err,
 		}
 	}
+	if schemaMap == nil {
+		return nil, &ai.ModelsError{
+			Code:    ai.ModelsErrorValidation,
+			Message: fmt.Sprintf("%s: invalid tool schema for %q: parameters must be a JSON object", providerName, tool.Name),
+		}
+	}
 	return schemaMap, nil
 }
 
@@ -65,20 +71,20 @@ func firstNonEmptyEnv(env map[string]string, names ...string) string {
 	return ""
 }
 
-// ResolveAPIKey 优先使用 opts.APIKey，缺失时依次从 opts.Env 中按环境变量名读取。
+// ResolveAPIKey 优先使用 opts.APIKey，缺失时依次从 opts.Transport.Env 中按环境变量名读取。
 func ResolveAPIKey(opts ai.StreamOptions, envNames ...string) string {
 	if opts.APIKey != "" {
 		return opts.APIKey
 	}
-	return firstNonEmptyEnv(opts.Env, envNames...)
+	return firstNonEmptyEnv(opts.Transport.Env, envNames...)
 }
 
-// ResolveBaseURL 优先使用 model.BaseURL，缺失时依次从 opts.Env 中按环境变量名读取。
+// ResolveBaseURL 优先使用 model.BaseURL，缺失时依次从 opts.Transport.Env 中按环境变量名读取。
 func ResolveBaseURL(model *ai.Model, opts ai.StreamOptions, envNames ...string) string {
 	if model != nil && model.BaseURL != "" {
 		return model.BaseURL
 	}
-	return firstNonEmptyEnv(opts.Env, envNames...)
+	return firstNonEmptyEnv(opts.Transport.Env, envNames...)
 }
 
 // MergeHeaders 合并模型默认请求头与调用方覆盖请求头，nil 值显式抑制同名默认请求头。
@@ -89,7 +95,7 @@ func MergeHeaders(model *ai.Model, opts ai.StreamOptions) map[string]string {
 			out[k] = v
 		}
 	}
-	for k, v := range opts.Headers {
+	for k, v := range opts.Transport.Headers {
 		if v == nil {
 			delete(out, k)
 			continue
@@ -101,16 +107,16 @@ func MergeHeaders(model *ai.Model, opts ai.StreamOptions) map[string]string {
 
 // DecodeSamplingParams 合并并解码模型级与请求级 SamplingParams，遇到非法 JSON 显式返回校验错误。
 func DecodeSamplingParams(model *ai.Model, opts ai.StreamOptions) (map[string]any, error) {
-	if (model == nil || len(model.SamplingParams) == 0) && len(opts.SamplingParams) == 0 {
+	if (model == nil || len(model.SamplingParams) == 0) && len(opts.Generation.SamplingParams) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]any)
 	if model != nil {
-		if err := decodeSamplingMap(out, model.SamplingParams, opts.SamplingParams, "model sampling_param"); err != nil {
+		if err := decodeSamplingMap(out, model.SamplingParams, opts.Generation.SamplingParams, "model sampling_param"); err != nil {
 			return nil, err
 		}
 	}
-	if err := decodeSamplingMap(out, opts.SamplingParams, nil, "sampling_param"); err != nil {
+	if err := decodeSamplingMap(out, opts.Generation.SamplingParams, nil, "sampling_param"); err != nil {
 		return nil, err
 	}
 	return out, nil

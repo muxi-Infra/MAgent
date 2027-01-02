@@ -1,9 +1,7 @@
 package session
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -112,8 +110,8 @@ func normalizeOptions(opts Options) (Options, error) {
 	opts.Context = ctxPolicy
 
 	transport, runs := 2, 1
-	if opts.StreamDefaults.MaxTransportRetries != nil {
-		transport = *opts.StreamDefaults.MaxTransportRetries
+	if opts.StreamDefaults.Transport.MaxTransportRetries != nil {
+		transport = *opts.StreamDefaults.Transport.MaxTransportRetries
 	}
 	if opts.Retry != nil {
 		if opts.Retry.MaxTransportRetries != nil {
@@ -156,28 +154,15 @@ func normalizeOptions(opts Options) (Options, error) {
 	}
 	opts.StreamDefaults = cloneStreamDefaults(opts.StreamDefaults)
 	opts.ProviderEnv = maps.Clone(opts.ProviderEnv)
-	opts.Model = cloneModel(opts.Model)
+	opts.Model = ai.CloneModel(opts.Model)
 	opts.Tools = slices.Clone(opts.Tools)
 	return opts, nil
 }
 
 func cloneStreamDefaults(in agent.StreamDefaults) agent.StreamDefaults {
 	out := in
-	if in.Temperature != nil {
-		v := *in.Temperature
-		out.Temperature = &v
-	}
-	if in.MaxTransportRetries != nil {
-		v := *in.MaxTransportRetries
-		out.MaxTransportRetries = &v
-	}
-	out.ThinkingBudgets = maps.Clone(in.ThinkingBudgets)
-	if in.SamplingParams != nil {
-		out.SamplingParams = make(map[string]json.RawMessage, len(in.SamplingParams))
-		for k, raw := range in.SamplingParams {
-			out.SamplingParams[k] = bytes.Clone(raw)
-		}
-	}
+	out.Generation = in.Generation.Clone()
+	out.Transport = in.Transport.Clone()
 	return out
 }
 

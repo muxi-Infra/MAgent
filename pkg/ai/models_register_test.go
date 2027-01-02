@@ -11,15 +11,10 @@ type registerProvider struct {
 	models []*Model
 }
 
-func (p *registerProvider) ID() ProviderID             { return p.id }
-func (p *registerProvider) Name() string               { return string(p.id) }
-func (p *registerProvider) BaseURL() string            { return "" }
-func (p *registerProvider) Headers() map[string]string { return nil }
-func (p *registerProvider) ChatModels() []*Model       { return p.models }
+func (p *registerProvider) ID() ProviderID       { return p.id }
+func (p *registerProvider) Name() string         { return string(p.id) }
+func (p *registerProvider) ChatModels() []*Model { return p.models }
 func (p *registerProvider) Stream(*Model, RequestContext, StreamOptions) *AssistantMessageEventStream {
-	return nil
-}
-func (p *registerProvider) StreamSimple(*Model, RequestContext, StreamOptions) *AssistantMessageEventStream {
 	return nil
 }
 

@@ -199,11 +199,9 @@ type scriptedProvider struct {
 	idx     int
 }
 
-func (p *scriptedProvider) ID() ai.ProviderID          { return p.id }
-func (p *scriptedProvider) Name() string               { return string(p.id) }
-func (p *scriptedProvider) BaseURL() string            { return "" }
-func (p *scriptedProvider) Headers() map[string]string { return nil }
-func (p *scriptedProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *scriptedProvider) ID() ai.ProviderID       { return p.id }
+func (p *scriptedProvider) Name() string            { return string(p.id) }
+func (p *scriptedProvider) ChatModels() []*ai.Model { return p.models }
 
 func (p *scriptedProvider) Stream(_ *ai.Model, _ ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
 	p.mu.Lock()
@@ -216,10 +214,6 @@ func (p *scriptedProvider) Stream(_ *ai.Model, _ ai.RequestContext, _ ai.StreamO
 		sink.Done(msg)
 	}()
 	return stream
-}
-
-func (p *scriptedProvider) StreamSimple(m *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(m, req, opts)
 }
 
 func mustJSON(t *testing.T, v any) json.RawMessage {

@@ -16,10 +16,12 @@ func TestSessionDefaultsAndStreamPropagation(t *testing.T) {
 	opts, _ := sessionOptions(t)
 	temp := 0.25
 	opts.StreamDefaults = agent.StreamDefaults{
-		APIKey:         "default-key",
-		Temperature:    &temp,
-		MaxTokens:      321,
-		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.9`)},
+		APIKey: "default-key",
+		Generation: ai.GenerationOptions{
+			Temperature:    &temp,
+			MaxTokens:      321,
+			SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.9`)},
+		},
 	}
 	opts.ProviderEnv = map[string]string{"OPENAI_API_KEY": "env-key"}
 	opts.GetAPIKey = func(context.Context, ai.ProviderID) (string, error) { return "dynamic-key", nil }
@@ -41,16 +43,16 @@ func TestSessionDefaultsAndStreamPropagation(t *testing.T) {
 	if err := runPrompt(t, s, "hello"); err != nil {
 		t.Fatal(err)
 	}
-	if got.StreamDefaults.APIKey != "default-key" || got.StreamDefaults.MaxTokens != 321 ||
-		got.StreamDefaults.Temperature == nil || *got.StreamDefaults.Temperature != 0.25 ||
-		string(got.StreamDefaults.SamplingParams["top_p"]) != `0.9` {
+	if got.StreamDefaults.APIKey != "default-key" || got.StreamDefaults.Generation.MaxTokens != 321 ||
+		got.StreamDefaults.Generation.Temperature == nil || *got.StreamDefaults.Generation.Temperature != 0.25 ||
+		string(got.StreamDefaults.Generation.SamplingParams["top_p"]) != `0.9` {
 		t.Fatalf("StreamDefaults 未透传: %+v", got.StreamDefaults)
 	}
 	if got.GetAPIKey == nil {
 		t.Fatal("GetAPIKey 未透传")
 	}
-	if got.StreamDefaults.Env["OPENAI_API_KEY"] != "env-key" {
-		t.Fatalf("ProviderEnv 未透传: %+v", got.StreamDefaults.Env)
+	if got.StreamDefaults.Transport.Env["OPENAI_API_KEY"] != "env-key" {
+		t.Fatalf("ProviderEnv 未透传: %+v", got.StreamDefaults.Transport.Env)
 	}
 	if got.MaxTurns != 3 || got.MaxToolCalls != 7 || got.MaxParallel != 2 ||
 		got.MaxRepeatedToolCalls != 5 || got.ToolTimeout != 60*time.Second {

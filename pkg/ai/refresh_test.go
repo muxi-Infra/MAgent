@@ -34,18 +34,10 @@ type refreshProvider struct {
 	gotState  json.RawMessage
 }
 
-func (p *refreshProvider) ID() ai.ProviderID          { return p.id }
-func (p *refreshProvider) Name() string               { return string(p.id) }
-func (p *refreshProvider) BaseURL() string            { return "" }
-func (p *refreshProvider) Headers() map[string]string { return nil }
-func (p *refreshProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *refreshProvider) ID() ai.ProviderID       { return p.id }
+func (p *refreshProvider) Name() string            { return string(p.id) }
+func (p *refreshProvider) ChatModels() []*ai.Model { return p.models }
 func (p *refreshProvider) Stream(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
-	s, sink := ai.NewAssistantMessageEventStream()
-	sink.Close()
-	return s
-}
-
-func (p *refreshProvider) StreamSimple(*ai.Model, ai.RequestContext, ai.StreamOptions) *ai.AssistantMessageEventStream {
 	s, sink := ai.NewAssistantMessageEventStream()
 	sink.Close()
 	return s

@@ -20,10 +20,29 @@ func TestRequestAndNextTurnHooks(t *testing.T) {
 	retries := 3
 	var callbacks int
 	callback := func(json.RawMessage) { callbacks++ }
-	req.StreamDefaults = StreamDefaults{APIKey: "fallback", SessionID: "session", Transport: ai.TransportSSE,
-		Identity: ai.ClientIdentity{UserAgent: "client"}, ThinkingBudgets: map[ai.ThinkingLevel]int{ai.ThinkingHigh: 100},
-		Temperature: &temp, MaxTokens: 100, CacheRetention: ai.CacheRetentionShort, SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage("1")},
-		MaxTransportRetries: &retries, MaxRetryDelayMs: 123, OnPayload: callback, OnResponse: callback, OnProviderStreamEvent: callback}
+	req.StreamDefaults = StreamDefaults{
+		APIKey:    "fallback",
+		SessionID: "session",
+		Generation: ai.GenerationOptions{
+			ThinkingLevel:   ai.ThinkingMax, // 不得覆盖 RunRequest.ThinkingLevel
+			ThinkingBudgets: map[ai.ThinkingLevel]int{ai.ThinkingHigh: 100},
+			Temperature:     &temp,
+			MaxTokens:       100,
+			SamplingParams:  map[string]json.RawMessage{"top_p": json.RawMessage("1")},
+		},
+		Cache: ai.CacheOptions{Retention: ai.CacheRetentionShort},
+		Transport: ai.TransportOptions{
+			Mode:                ai.TransportSSE,
+			Identity:            ai.ClientIdentity{UserAgent: "client"},
+			MaxTransportRetries: &retries,
+			MaxRetryDelayMs:     123,
+		},
+		Hooks: ai.StreamHooks{
+			OnPayload:             callback,
+			OnResponse:            callback,
+			OnProviderStreamEvent: callback,
+		},
+	}
 	index := 0
 	var order []string
 	req.TransformContext = func(_ context.Context, m []AgentMessage) ([]AgentMessage, error) {
@@ -35,14 +54,16 @@ func TestRequestAndNextTurnHooks(t *testing.T) {
 	req.PrepareRequest = func(_ context.Context, s RequestSnapshot) (RequestSnapshot, error) {
 		order = append(order, "request")
 		if index == 0 {
+			// 首轮思考档位必须来自 RunRequest.ThinkingLevel，不被 StreamDefaults.Generation.ThinkingLevel 覆盖。
+			equal(t, s.Generation.ThinkingLevel, ai.ThinkingLow)
 			s.Model.ID = "once"
 			s.Model.Provider = "once"
-			s.ThinkingLevel = ai.ThinkingMax
+			s.Generation.ThinkingLevel = ai.ThinkingMax
 			once := 0.9
-			s.Temperature = &once
-			s.MaxTokens = 7
-			s.CacheRetention = ai.CacheRetentionLong
-			s.SamplingParams = map[string]json.RawMessage{"top_p": json.RawMessage("0")}
+			s.Generation.Temperature = &once
+			s.Generation.MaxTokens = 7
+			s.Cache.Retention = ai.CacheRetentionLong
+			s.Generation.SamplingParams = map[string]json.RawMessage{"top_p": json.RawMessage("0")}
 		}
 		return s, nil
 	}
@@ -85,34 +106,34 @@ func TestRequestAndNextTurnHooks(t *testing.T) {
 	ctx := t.Context()
 	req.StreamFn = func(m *ai.Model, c ai.RequestContext, o ai.StreamOptions) *ai.AssistantMessageEventStream {
 		order = append(order, "model")
-		if o.Ctx != ctx || o.Headers != nil || o.Env != nil {
+		if o.Ctx != ctx || o.Transport.Headers != nil || o.Transport.Env != nil {
 			t.Fatalf("unexpected options %+v", o)
 		}
 		equal(t, o.SessionID, "session")
-		equal(t, o.ThinkingBudgets, req.StreamDefaults.ThinkingBudgets)
-		equal(t, o.Identity, req.StreamDefaults.Identity)
-		equal(t, o.Transport, ai.TransportSSE)
-		equal(t, *o.MaxTransportRetries, 3)
-		equal(t, o.MaxRetryDelayMs, 123)
-		o.OnPayload(nil)
-		o.OnResponse(nil)
-		o.OnProviderStreamEvent(nil)
+		equal(t, o.Generation.ThinkingBudgets, req.StreamDefaults.Generation.ThinkingBudgets)
+		equal(t, o.Transport.Identity, req.StreamDefaults.Transport.Identity)
+		equal(t, o.Transport.Mode, ai.TransportSSE)
+		equal(t, *o.Transport.MaxTransportRetries, 3)
+		equal(t, o.Transport.MaxRetryDelayMs, 123)
+		o.Hooks.OnPayload(nil)
+		o.Hooks.OnResponse(nil)
+		o.Hooks.OnProviderStreamEvent(nil)
 		if index == 0 {
 			equal(t, m.ID, ai.ModelID("once"))
 			equal(t, o.APIKey, "override")
-			equal(t, *o.Temperature, 0.9)
-			equal(t, o.MaxTokens, 7)
-			equal(t, o.CacheRetention, ai.CacheRetentionLong)
-			equal(t, o.ThinkingLevel, ai.ThinkingMax)
-			equal(t, string(o.SamplingParams["top_p"]), "0")
+			equal(t, *o.Generation.Temperature, 0.9)
+			equal(t, o.Generation.MaxTokens, 7)
+			equal(t, o.Cache.Retention, ai.CacheRetentionLong)
+			equal(t, o.Generation.ThinkingLevel, ai.ThinkingMax)
+			equal(t, string(o.Generation.SamplingParams["top_p"]), "0")
 		} else {
 			equal(t, m.ID, ai.ModelID("next"))
 			equal(t, o.APIKey, "")
-			equal(t, *o.Temperature, 0.5)
-			equal(t, o.MaxTokens, 100)
-			equal(t, o.CacheRetention, ai.CacheRetentionShort)
-			equal(t, o.ThinkingLevel, high)
-			equal(t, string(o.SamplingParams["top_p"]), "1")
+			equal(t, *o.Generation.Temperature, 0.5)
+			equal(t, o.Generation.MaxTokens, 100)
+			equal(t, o.Cache.Retention, ai.CacheRetentionShort)
+			equal(t, o.Generation.ThinkingLevel, high)
+			equal(t, string(o.Generation.SamplingParams["top_p"]), "1")
 		}
 		// PrepareNextTurn 传入的 System（new / reset）不生效，单次 Run 内 System 保持初始值。
 		systems := []string{"initial", "initial", "initial", "initial"}
@@ -168,20 +189,23 @@ func TestPrepareRequestIsolation(t *testing.T) {
 		SamplingParams:   map[string]json.RawMessage{"a": json.RawMessage(`1`)},
 	}
 	temp := 0.5
-	req.StreamDefaults.Temperature = &temp
-	req.StreamDefaults.SamplingParams = map[string]json.RawMessage{"top_p": json.RawMessage(`1`)}
+	req.StreamDefaults.Generation.Temperature = &temp
+	req.StreamDefaults.Generation.ThinkingBudgets = map[ai.ThinkingLevel]int{ai.ThinkingLow: 1024}
+	req.StreamDefaults.Generation.SamplingParams = map[string]json.RawMessage{"top_p": json.RawMessage(`1`)}
 	turns := 0
 	req.PrepareRequest = func(_ context.Context, s RequestSnapshot) (RequestSnapshot, error) {
 		if turns > 0 {
 			// 上一轮钩子的就地修改不能泄漏到后续请求。
 			equal(t, s.Model, want)
-			equal(t, *s.Temperature, 0.5)
-			equal(t, string(s.SamplingParams["top_p"]), "1")
+			equal(t, *s.Generation.Temperature, 0.5)
+			equal(t, s.Generation.ThinkingBudgets[ai.ThinkingLow], 1024)
+			equal(t, string(s.Generation.SamplingParams["top_p"]), "1")
 			return s, nil
 		}
 		turns++
-		*s.Temperature = 9
-		s.SamplingParams["top_p"][0] = '9'
+		*s.Generation.Temperature = 9
+		s.Generation.ThinkingBudgets[ai.ThinkingLow] = 9999
+		s.Generation.SamplingParams["top_p"][0] = '9'
 		s.Model.Headers["h"] = "changed"
 		s.Model.Input[0] = ai.ModalityImage
 		s.Model.Cost.Tiers[0].Input = 9
@@ -202,24 +226,31 @@ func TestPrepareRequestIsolation(t *testing.T) {
 	equal(t, req.Model, want)
 	equal(t, level, "low")
 	equal(t, temp, 0.5)
-	equal(t, string(req.StreamDefaults.SamplingParams["top_p"]), "1")
+	equal(t, req.StreamDefaults.Generation.ThinkingBudgets[ai.ThinkingLow], 1024)
+	equal(t, string(req.StreamDefaults.Generation.SamplingParams["top_p"]), "1")
 }
 
 func TestDefaultAPIKeyScope(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		provider ai.ProviderID
-		baseURL  string
-		wantKey  string
+		name        string
+		provider    ai.ProviderID
+		baseURL     string
+		wantKey     string
+		wantHeaders bool
 	}{
-		{"same destination", "provider", "https://original.example", "default-key"},
-		{"different provider", "other", "https://original.example", ""},
-		{"different endpoint", "provider", "https://other.example", ""},
+		{"same destination", "provider", "https://original.example", "default-key", true},
+		{"different provider", "other", "https://original.example", "", false},
+		{"different endpoint", "provider", "https://other.example", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := requestFor(t)
 			req.Model.BaseURL = "https://original.example"
 			req.StreamDefaults.APIKey = "default-key"
+			authHeader := "Bearer secret-a"
+			req.StreamDefaults.Transport.Headers = map[string]*string{
+				"Authorization": &authHeader,
+				"X-Drop":        nil,
+			}
 			req.PrepareRequest = func(_ context.Context, s RequestSnapshot) (RequestSnapshot, error) {
 				s.Model.ID = "another-model"
 				s.Model.Provider = tc.provider
@@ -228,6 +259,16 @@ func TestDefaultAPIKeyScope(t *testing.T) {
 			}
 			req.StreamFn = func(_ *ai.Model, _ ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
 				equal(t, opts.APIKey, tc.wantKey)
+				if tc.wantHeaders {
+					if v := opts.Transport.Headers["Authorization"]; v == nil || *v != authHeader {
+						t.Fatalf("same destination should keep Authorization header, got %+v", opts.Transport.Headers)
+					}
+					if ptr, exists := opts.Transport.Headers["X-Drop"]; !exists || ptr != nil {
+						t.Fatalf("same destination should keep X-Drop nil tombstone, got exists=%v ptr=%v", exists, ptr)
+					}
+				} else if opts.Transport.Headers != nil {
+					t.Fatalf("switched destination must clear StreamDefaults.Transport.Headers, got %+v", opts.Transport.Headers)
+				}
 				return eventStream(ai.StreamDoneEvent{Message: assistant(ai.StopReasonStop)})
 			}
 			if _, err := Run(t.Context(), req); err != nil {

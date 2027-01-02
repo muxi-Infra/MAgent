@@ -42,7 +42,7 @@ func NewTranslator(opts ...Option) *Translator {
 
 // Stream 执行 Google Gemini 协议流式调用。
 func (t *Translator) Stream(model *ai.Model, reqCtx ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return streamutil.RunStream(model, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
+	return streamutil.RunStream(model, reqCtx, opts, func(ctx context.Context, emitter *streamutil.Emitter) {
 		t.runStream(ctx, emitter, model, reqCtx, opts)
 	})
 }
@@ -192,17 +192,17 @@ func buildGenerateConfig(model *ai.Model, reqCtx ai.RequestContext, opts ai.Stre
 	if sysText := reqCtx.System.FullText(); sysText != "" {
 		cfg.SystemInstruction = genai.NewContentFromText(sysText, genai.RoleUser)
 	}
-	if opts.Temperature != nil {
-		t := float32(*opts.Temperature)
+	if opts.Generation.Temperature != nil {
+		t := float32(*opts.Generation.Temperature)
 		cfg.Temperature = &t
 	}
-	if opts.MaxTokens > 0 {
-		cfg.MaxOutputTokens = int32(opts.MaxTokens)
+	if opts.Generation.MaxTokens > 0 {
+		cfg.MaxOutputTokens = int32(opts.Generation.MaxTokens)
 	} else if model.MaxTokens > 0 {
 		cfg.MaxOutputTokens = int32(model.MaxTokens)
 	}
 
-	if tc := buildThinkingConfig(opts.ThinkingLevel, opts.ThinkingBudgets); tc != nil {
+	if tc := buildThinkingConfig(opts.Generation.ThinkingLevel, opts.Generation.ThinkingBudgets); tc != nil {
 		cfg.ThinkingConfig = tc
 	}
 

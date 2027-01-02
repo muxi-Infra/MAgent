@@ -104,11 +104,13 @@ func TestModelIntegration_BasicStream(t *testing.T) {
 			)
 
 			stream := models.StreamSimple(tc.model, reqCtx, ai.StreamOptions{
-				Ctx:                 ctx,
-				MaxTokens:           64,
-				MaxTransportRetries: ptrInt(0),
-				OnPayload: func(raw json.RawMessage) {
-					t.Logf("request payload: %s", raw)
+				Ctx:        ctx,
+				Generation: ai.GenerationOptions{MaxTokens: 64},
+				Transport:  ai.TransportOptions{MaxTransportRetries: ptrInt(0)},
+				Hooks: ai.StreamHooks{
+					OnPayload: func(raw json.RawMessage) {
+						t.Logf("request payload: %s", raw)
+					},
 				},
 			})
 
@@ -184,8 +186,8 @@ func TestModelIntegration_ToolRoundTrip(t *testing.T) {
 			}
 
 			firstMsg, err := models.StreamSimple(tc.model, ai.NormalizeContext(sys, msgs), ai.StreamOptions{
-				Ctx:       ctx,
-				MaxTokens: 256,
+				Ctx:        ctx,
+				Generation: ai.GenerationOptions{MaxTokens: 256},
 			}).Result()
 			if err != nil {
 				t.Fatalf("第一轮调用失败: %v", err)
@@ -217,8 +219,8 @@ func TestModelIntegration_ToolRoundTrip(t *testing.T) {
 			})
 
 			secondMsg, err := models.StreamSimple(tc.model, ai.NormalizeContext(sys, msgs), ai.StreamOptions{
-				Ctx:       ctx,
-				MaxTokens: 256,
+				Ctx:        ctx,
+				Generation: ai.GenerationOptions{MaxTokens: 256},
 			}).Result()
 			if err != nil {
 				t.Fatalf("第二轮调用失败: %v", err)

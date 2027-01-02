@@ -4,33 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
 )
-
-func cloneModel(m *ai.Model) *ai.Model {
-	if m == nil {
-		return nil
-	}
-	v := *m
-	v.Headers = maps.Clone(m.Headers)
-	v.Input = slices.Clone(m.Input)
-	v.Cost.Tiers = slices.Clone(m.Cost.Tiers)
-	v.ThinkingLevelMap = maps.Clone(m.ThinkingLevelMap)
-	for k, p := range v.ThinkingLevelMap {
-		if p != nil {
-			level := *p
-			v.ThinkingLevelMap[k] = &level
-		}
-	}
-	v.SamplingParams = maps.Clone(m.SamplingParams)
-	for k, raw := range v.SamplingParams {
-		v.SamplingParams[k] = bytes.Clone(raw)
-	}
-	return &v
-}
 
 func cloneDeclarations(tools []ai.Tool) []ai.Tool {
 	out := slices.Clone(tools)

@@ -158,17 +158,17 @@ func buildResponseParams(model *ai.Model, reqCtx ai.RequestContext, opts ai.Stre
 	if sysText := reqCtx.System.FullText(); sysText != "" {
 		params.Instructions = sdk.String(sysText)
 	}
-	if opts.Temperature != nil {
-		params.Temperature = sdk.Float(*opts.Temperature)
+	if opts.Generation.Temperature != nil {
+		params.Temperature = sdk.Float(*opts.Generation.Temperature)
 	}
-	maxTokens := opts.MaxTokens
+	maxTokens := opts.Generation.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = model.MaxTokens
 	}
 	if maxTokens > 0 {
 		params.MaxOutputTokens = sdk.Int(int64(maxTokens))
 	}
-	if effort, ok := reasoningEffort(opts.ThinkingLevel); ok {
+	if effort, ok := reasoningEffort(opts.Generation.ThinkingLevel); ok {
 		params.Reasoning = shared.ReasoningParam{Effort: effort}
 	}
 

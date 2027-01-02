@@ -354,18 +354,13 @@ type scriptedSBProvider struct {
 	onStream func(ai.RequestContext) *ai.AssistantMessage
 }
 
-func (p *scriptedSBProvider) ID() ai.ProviderID          { return p.id }
-func (p *scriptedSBProvider) Name() string               { return string(p.id) }
-func (p *scriptedSBProvider) BaseURL() string            { return "" }
-func (p *scriptedSBProvider) Headers() map[string]string { return nil }
-func (p *scriptedSBProvider) ChatModels() []*ai.Model    { return p.models }
+func (p *scriptedSBProvider) ID() ai.ProviderID       { return p.id }
+func (p *scriptedSBProvider) Name() string            { return string(p.id) }
+func (p *scriptedSBProvider) ChatModels() []*ai.Model { return p.models }
 func (p *scriptedSBProvider) Stream(_ *ai.Model, req ai.RequestContext, _ ai.StreamOptions) *ai.AssistantMessageEventStream {
 	stream, sink := ai.NewAssistantMessageEventStream()
 	sink.Done(p.onStream(req))
 	return stream
-}
-func (p *scriptedSBProvider) StreamSimple(m *ai.Model, req ai.RequestContext, opts ai.StreamOptions) *ai.AssistantMessageEventStream {
-	return p.Stream(m, req, opts)
 }
 
 func mustWriteFile(t *testing.T, p, content string) {

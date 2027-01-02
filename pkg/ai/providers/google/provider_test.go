@@ -31,10 +31,14 @@ func sseResponse(body string) *http.Response {
 func TestGoogleStreamThinkingTextToolAndCost(t *testing.T) {
 	var gotBody map[string]any
 	var gotAPIKey string
+	var gotDefaultHeader string
+	var gotDroppedHeader string
 
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			gotAPIKey = r.Header.Get("X-Goog-Api-Key")
+			gotDefaultHeader = r.Header.Get("X-Default")
+			gotDroppedHeader = r.Header.Get("X-Drop")
 			raw, _ := io.ReadAll(r.Body)
 			_ = json.Unmarshal(raw, &gotBody)
 
@@ -58,6 +62,7 @@ func TestGoogleStreamThinkingTextToolAndCost(t *testing.T) {
 			Provider: "google",
 			API:      ai.APIGoogleGenAI,
 			BaseURL:  "https://generativelanguage.googleapis.com",
+			Headers:  map[string]string{"X-Default": "keep", "X-Drop": "remove-me"},
 			Cost: ai.ModelCost{
 				Input:     10,
 				Output:    40,
@@ -78,19 +83,27 @@ func TestGoogleStreamThinkingTextToolAndCost(t *testing.T) {
 			ai.NewUserText("search magent"),
 		},
 	}
+	temp := 0.25
 	opts := ai.StreamOptions{
-		Ctx:            context.Background(),
-		APIKey:         "AIza-test",
-		ThinkingLevel:  ai.ThinkingLow,
-		SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.85`)},
+		Ctx:    context.Background(),
+		APIKey: "AIza-test",
+		Generation: ai.GenerationOptions{
+			ThinkingLevel:  ai.ThinkingLow,
+			Temperature:    &temp,
+			MaxTokens:      1024,
+			SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.85`)},
+		},
+		Transport: ai.TransportOptions{
+			Headers: map[string]*string{"X-Drop": nil},
+		},
 	}
 
-	msg, err := p.StreamSimple(model, reqCtx, opts).Result()
+	msg, err := p.Stream(model, reqCtx, opts).Result()
 	if err != nil {
 		t.Fatalf("Result error: %v", err)
 	}
-	if gotAPIKey != "AIza-test" {
-		t.Fatalf("x-goog-api-key = %q, want AIza-test", gotAPIKey)
+	if gotAPIKey != "AIza-test" || gotDefaultHeader != "keep" || gotDroppedHeader != "" {
+		t.Fatalf("unexpected headers: key=%q default=%q dropped=%q", gotAPIKey, gotDefaultHeader, gotDroppedHeader)
 	}
 	if msg.StopReason != ai.StopReasonToolUse || msg.ResponseID != "resp_g1" || msg.ResponseModel != "gemini-2.5-pro" {
 		t.Fatalf("unexpected msg metadata: %+v", msg)
@@ -114,6 +127,13 @@ func TestGoogleStreamThinkingTextToolAndCost(t *testing.T) {
 	}
 	if genCfg, ok := gotBody["generationConfig"].(map[string]any); !ok || genCfg["topP"] == nil {
 		t.Fatalf("expected generationConfig.topP in request, got %v", gotBody["generationConfig"])
+	} else {
+		if genCfg["temperature"] != 0.25 || genCfg["maxOutputTokens"] != float64(1024) {
+			t.Fatalf("unexpected generationConfig temperature/maxOutputTokens: %v", genCfg)
+		}
+		if tc, ok := genCfg["thinkingConfig"].(map[string]any); !ok || tc["includeThoughts"] != true {
+			t.Fatalf("expected generationConfig.thinkingConfig.includeThoughts=true, got %v", genCfg["thinkingConfig"])
+		}
 	}
 }
 
@@ -141,9 +161,11 @@ func TestGoogleExtraSamplingParamsAndUnsupportedAPI(t *testing.T) {
 		ai.StreamOptions{
 			Ctx:    context.Background(),
 			APIKey: "AIza-test",
-			SamplingParams: map[string]json.RawMessage{
-				"top_p":       json.RawMessage(`0.9`),
-				"custom_flag": json.RawMessage(`"yes"`),
+			Generation: ai.GenerationOptions{
+				SamplingParams: map[string]json.RawMessage{
+					"top_p":       json.RawMessage(`0.9`),
+					"custom_flag": json.RawMessage(`"yes"`),
+				},
 			},
 		},
 	).Result()
@@ -234,7 +256,11 @@ func TestGoogleContextOverflowAndNonOverflowErrors(t *testing.T) {
 			partial, err := p.Stream(
 				mdl,
 				ai.RequestContext{Messages: []ai.Message{ai.NewUserText("hi")}},
-				ai.StreamOptions{Ctx: context.Background(), APIKey: "AIza-test", MaxTransportRetries: &zero},
+				ai.StreamOptions{
+					Ctx:       context.Background(),
+					APIKey:    "AIza-test",
+					Transport: ai.TransportOptions{MaxTransportRetries: &zero},
+				},
 			).Result()
 
 			var me *ai.ModelsError

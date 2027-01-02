@@ -1,6 +1,7 @@
 package ai_test
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -358,5 +359,52 @@ func TestMarshalMessageByValueIncludesRole(t *testing.T) {
 				t.Errorf("Role = %q，期望 %q", got.Role(), tc.wantRole)
 			}
 		})
+	}
+}
+
+func TestStreamOptionsMarshalOmitsSecretsAndHooks(t *testing.T) {
+	temp := 0.5
+	headerSecret := "secret-header-token"
+	retries := 1
+	opts := ai.StreamOptions{
+		Ctx:       context.Background(),
+		APIKey:    "sk-top-secret-key",
+		SessionID: "sess-42",
+		Generation: ai.GenerationOptions{
+			ThinkingLevel:  ai.ThinkingMedium,
+			Temperature:    &temp,
+			MaxTokens:      512,
+			SamplingParams: map[string]json.RawMessage{"top_p": json.RawMessage(`0.9`)},
+		},
+		Cache: ai.CacheOptions{Retention: ai.CacheRetentionShort},
+		Transport: ai.TransportOptions{
+			Mode:                ai.TransportSSE,
+			Identity:            ai.ClientIdentity{UserAgent: "magent-test"},
+			Headers:             map[string]*string{"Authorization": &headerSecret},
+			Env:                 map[string]string{"OPENAI_API_KEY": "env-secret-key"},
+			MaxRetryDelayMs:     500,
+			MaxTransportRetries: &retries,
+		},
+		Hooks: ai.StreamHooks{
+			OnPayload:             func(json.RawMessage) {},
+			OnResponse:            func(json.RawMessage) {},
+			OnProviderStreamEvent: func(json.RawMessage) {},
+		},
+	}
+
+	raw, err := json.Marshal(opts)
+	if err != nil {
+		t.Fatalf("StreamOptions 序列化不应因 Hooks 或 Ctx 报错: %v", err)
+	}
+	text := string(raw)
+	for _, secret := range []string{"sk-top-secret-key", "secret-header-token", "env-secret-key"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("序列化结果泄露敏感信息 %q: %s", secret, text)
+		}
+	}
+	for _, expected := range []string{`"sessionId":"sess-42"`, `"maxTokens":512`, `"retention":"short"`, `"mode":"sse"`} {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("序列化结果缺少公开字段 %s: %s", expected, text)
+		}
 	}
 }

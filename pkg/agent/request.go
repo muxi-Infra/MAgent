@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 
 	"github.com/muxi-Infra/MAgent/pkg/ai"
@@ -38,18 +36,17 @@ func (s *runState) buildRequest() (modelRequest, error) {
 		return modelRequest{}, err
 	}
 	defaults := s.req.StreamDefaults
+	gen := defaults.Generation.Clone()
+	gen.ThinkingLevel = s.thinking
 	snapshot := RequestSnapshot{
-		Model:          s.model,
-		ThinkingLevel:  s.thinking,
-		Temperature:    cloneValue(defaults.Temperature),
-		MaxTokens:      defaults.MaxTokens,
-		CacheRetention: defaults.CacheRetention,
-		SamplingParams: cloneRawMap(defaults.SamplingParams),
+		Model:      s.model,
+		Generation: gen,
+		Cache:      defaults.Cache,
 	}
 	if prepare := s.req.PrepareRequest; prepare != nil {
-		// 快照已深拷贝，钩子就地修改 Model 内的映射/切片、Temperature 指向的值或 SamplingParams
+		// 快照已深拷贝，钩子就地修改 Model 内的映射/切片或 Generation 内的指针/映射
 		// 也不会污染调用方的模型、默认值与后续请求。
-		snapshot.Model = cloneModel(s.model)
+		snapshot.Model = ai.CloneModel(s.model)
 		snapshot, err = invoke(RunErrorHook, func() (RequestSnapshot, error) { return prepare(s.ctx, snapshot) })
 		if err != nil {
 			return modelRequest{}, err
@@ -58,9 +55,10 @@ func (s *runState) buildRequest() (modelRequest, error) {
 			return modelRequest{}, &RunError{Kind: RunErrorHook, Cause: errors.New("PrepareRequest returned a nil model")}
 		}
 	}
-	// 默认密钥只用于初始模型的供应商和端点，不能随模型切换发送到其他目标。
+	// 默认密钥与默认请求头只用于初始模型的供应商和端点，不能随模型切换发送到其他目标。
+	sameDestination := snapshot.Model.Provider == s.req.Model.Provider && snapshot.Model.BaseURL == s.req.Model.BaseURL
 	var key string
-	if snapshot.Model.Provider == s.req.Model.Provider && snapshot.Model.BaseURL == s.req.Model.BaseURL {
+	if sameDestination {
 		key = defaults.APIKey
 	}
 	if get := s.req.GetAPIKey; get != nil {
@@ -72,63 +70,18 @@ func (s *runState) buildRequest() (modelRequest, error) {
 			key = override
 		}
 	}
+	transport := defaults.Transport.Clone()
+	if !sameDestination {
+		transport.Headers = nil
+	}
 	options := ai.StreamOptions{
-		Ctx:                   s.ctx,
-		APIKey:                key,
-		SessionID:             defaults.SessionID,
-		Identity:              defaults.Identity,
-		ThinkingBudgets:       defaults.ThinkingBudgets,
-		Transport:             defaults.Transport,
-		MaxRetryDelayMs:       defaults.MaxRetryDelayMs,
-		MaxTransportRetries:   defaults.MaxTransportRetries,
-		OnPayload:             defaults.OnPayload,
-		OnResponse:            defaults.OnResponse,
-		OnProviderStreamEvent: defaults.OnProviderStreamEvent,
-		ThinkingLevel:         snapshot.ThinkingLevel,
-		Temperature:           snapshot.Temperature,
-		MaxTokens:             snapshot.MaxTokens,
-		CacheRetention:        snapshot.CacheRetention,
-		SamplingParams:        snapshot.SamplingParams,
-		Env:                   maps.Clone(defaults.Env),
+		Ctx:        s.ctx,
+		APIKey:     key,
+		SessionID:  defaults.SessionID,
+		Generation: snapshot.Generation,
+		Cache:      snapshot.Cache,
+		Transport:  transport,
+		Hooks:      defaults.Hooks,
 	}
 	return modelRequest{model: snapshot.Model, context: rc, options: options}, nil
-}
-
-func cloneValue(v *float64) *float64 {
-	if v == nil {
-		return nil
-	}
-	c := *v
-	return &c
-}
-
-func cloneRawMap(m map[string]json.RawMessage) map[string]json.RawMessage {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]json.RawMessage, len(m))
-	for k, v := range m {
-		out[k] = slices.Clone(v)
-	}
-	return out
-}
-
-// cloneModel 深拷贝模型内的映射、切片与指针。
-func cloneModel(m *ai.Model) *ai.Model {
-	c := *m
-	c.Headers = maps.Clone(m.Headers)
-	c.Input = slices.Clone(m.Input)
-	c.Cost.Tiers = slices.Clone(m.Cost.Tiers)
-	if m.ThinkingLevelMap != nil {
-		c.ThinkingLevelMap = make(map[ai.ThinkingLevel]*string, len(m.ThinkingLevelMap))
-		for k, v := range m.ThinkingLevelMap {
-			c.ThinkingLevelMap[k] = v
-			if v != nil {
-				level := *v
-				c.ThinkingLevelMap[k] = &level
-			}
-		}
-	}
-	c.SamplingParams = cloneRawMap(m.SamplingParams)
-	return &c
 }

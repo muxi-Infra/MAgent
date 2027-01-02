@@ -40,8 +40,8 @@ func TestAgentIntegration_BasicRun(t *testing.T) {
 				ConvertToLlm: defaultConvertToLlm,
 				StreamFn:     models.StreamSimple,
 				StreamDefaults: agent.StreamDefaults{
-					MaxTokens:           64,
-					MaxTransportRetries: ptrInt(0),
+					Generation: ai.GenerationOptions{MaxTokens: 64},
+					Transport:  ai.TransportOptions{MaxTransportRetries: ptrInt(0)},
 				},
 				OnEvent: func(_ context.Context, ev agent.AgentEvent) error {
 					logAgentEvent(t, ev)
@@ -115,8 +115,8 @@ func TestAgentIntegration_ToolRoundTrip(t *testing.T) {
 				ConvertToLlm: defaultConvertToLlm,
 				StreamFn:     models.StreamSimple,
 				StreamDefaults: agent.StreamDefaults{
-					MaxTokens:           256,
-					MaxTransportRetries: ptrInt(0),
+					Generation: ai.GenerationOptions{MaxTokens: 256},
+					Transport:  ai.TransportOptions{MaxTransportRetries: ptrInt(0)},
 				},
 				BeforeToolCall: func(_ context.Context, call agent.ToolCall) (agent.ToolCallDecision, error) {
 					beforeCalls++
@@ -198,8 +198,8 @@ func TestAgentIntegration_BeforeToolCallBlock(t *testing.T) {
 				ConvertToLlm: defaultConvertToLlm,
 				StreamFn:     models.StreamSimple,
 				StreamDefaults: agent.StreamDefaults{
-					MaxTokens:           256,
-					MaxTransportRetries: ptrInt(0),
+					Generation: ai.GenerationOptions{MaxTokens: 256},
+					Transport:  ai.TransportOptions{MaxTransportRetries: ptrInt(0)},
 				},
 				BeforeToolCall: func(_ context.Context, call agent.ToolCall) (agent.ToolCallDecision, error) {
 					blocked = true

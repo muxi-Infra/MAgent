@@ -297,7 +297,7 @@ func snapshotEvent(event Event) Event {
 		e.Result.Usage = e.Result.Usage.Clone()
 		return e
 	case ModelChanged:
-		e.Model = cloneModel(e.Model)
+		e.Model = ai.CloneModel(e.Model)
 		return e
 	case ToolsChanged:
 		e.Tools = slices.Clone(e.Tools)
